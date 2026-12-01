@@ -27,3 +27,8 @@ Verified against `agent-browser 0.45.0` (`npm install -g agent-browser@0.45.0`):
 - **Total time (including approval wait):** 45.1 s (45,070 ms; ~13.4 s waiting for terminal approval)
 - **AI calls:** 6 (avg 2.36 s/call; zero retries)
 - **Result:** `done` — Order `WC-706787` confirmed for Grade-A English Willow Bat (Short Handle), shipping to 42 MG Road, Bengaluru 560001.
+
+### Tasks 6 & 7: Terminal + Stage Panel Live Run (`npm run demo`)
+
+- **AI run:** 45.9 s (45,885 ms, including approval wait), 6 AI calls — Order `WC-945583`
+- **Replay (`again`):** 6.3 s (6,309 ms, including approval wait; ~2 s active replay up to payment), 0 AI calls — Replayed cleanly with live panel steps, stopwatch, approval banner, and footer comparison.
