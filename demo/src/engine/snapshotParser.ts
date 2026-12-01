@@ -47,6 +47,9 @@ export function resolveStep(
   elements: PageElement[],
   step: Step,
 ): { ref: string } | { error: string } {
+  if (step.action !== "click" && step.action !== "fill" && step.action !== "select") {
+    return { error: `step action "${step.action}" does not target a DOM ref` };
+  }
   const matches = elements.filter((el) => el.ref && el.role === step.role && el.name === step.name);
   if (matches.length === 0) {
     return { error: `not found: ${step.role} "${step.name}"` };

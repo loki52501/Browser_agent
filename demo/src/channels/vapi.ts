@@ -1,7 +1,10 @@
 import crypto from "node:crypto";
 import express from "express";
 import type { Approvals } from "../approvals";
+import type { Engine } from "../engine/Engine";
 import type { EventBus } from "../events";
+import type { Handoffs } from "../handoff";
+import { createPortalRouter } from "../portal/router";
 import type { Runner } from "../runner";
 import type { TaskEvent } from "../types";
 
@@ -12,6 +15,7 @@ export const VAPI_SYSTEM_PROMPT = [
   "When the caller asks for something to be done, call start_task with their words and tell them you are on it.",
   "Never say a task is finished, and never invent a result, unless a system message has told you.",
   "When a system message asks for a decision, put the question to the caller in one sentence and call decide with approve or cancel.",
+  "When a system message says human verification, login, MFA, or a bot check is needed, tell the caller to open the Verification Portal link sent to their Telegram or screen, and if they tell you they finished or want to cancel, call decide with approve or cancel.",
   "If the caller asks for the same thing again, call run_again.",
   "If they ask how it is going, call task_status.",
   "Keep every reply under two sentences.",
@@ -52,14 +56,15 @@ export const VAPI_TOOLS: object[] = [
     type: "function",
     function: {
       name: "decide",
-      description: "Approve or cancel the browser action currently waiting for the caller's decision.",
+      description:
+        "Approve or cancel the browser action currently waiting for the caller's decision, or resume/cancel after human verification.",
       parameters: {
         type: "object",
         properties: {
           decision: {
             type: "string",
             enum: ["approve", "cancel"],
-            description: "Whether to approve or cancel the pending action.",
+            description: "Whether to approve/resume or cancel the pending action.",
           },
         },
         required: ["decision"],
@@ -71,7 +76,7 @@ export const VAPI_TOOLS: object[] = [
     type: "function",
     function: {
       name: "task_status",
-      description: "Check whether the browser assistant is idle, running a task, or waiting for approval.",
+      description: "Check whether the browser assistant is idle, running a task, or waiting for approval or verification.",
       parameters: {
         type: "object",
         properties: {},
@@ -85,6 +90,7 @@ export interface VapiDeps {
   secret: string;
   runner: Runner;
   approvals: Approvals;
+  handoffs?: Handoffs;
   setControlUrl(url: string): void;
 }
 
@@ -138,19 +144,25 @@ function runToolCall(name: unknown, rawArgs: unknown, deps: VapiDeps): string {
     }
 
     case "decide": {
-      const pending = deps.approvals.pending();
-      if (!pending) {
-        return "Nothing is waiting for a decision.";
-      }
       const decision = args.decision === "approve" || args.decision === "cancel" ? args.decision : null;
-      if (!decision) {
-        return "Please say approve or cancel.";
+      const pendingApproval = deps.approvals.pending();
+      if (pendingApproval) {
+        if (!decision) return "Please say approve or cancel.";
+        const resolved = deps.approvals.resolve(pendingApproval.approvalId, decision);
+        if (!resolved) return "Nothing is waiting for a decision.";
+        return decision === "approve" ? "Approved." : "Cancelled.";
       }
-      const resolved = deps.approvals.resolve(pending.approvalId, decision);
-      if (!resolved) {
-        return "Nothing is waiting for a decision.";
+
+      const pendingHandoff = deps.handoffs?.pending();
+      if (pendingHandoff && deps.handoffs) {
+        if (!decision) return "Please say approve to resume or cancel.";
+        const outcome = decision === "approve" ? "resumed" : "cancelled";
+        const resolved = deps.handoffs.resolve(pendingHandoff.handoffId, outcome);
+        if (!resolved) return "Nothing is waiting for a decision.";
+        return outcome === "resumed" ? "Resumed." : "Cancelled.";
       }
-      return decision === "approve" ? "Approved." : "Cancelled.";
+
+      return "Nothing is waiting for a decision.";
     }
 
     case "task_status": {
@@ -162,6 +174,11 @@ function runToolCall(name: unknown, rawArgs: unknown, deps: VapiDeps): string {
         return status.goal
           ? oneLine(`Waiting for your approval on: ${status.goal}.`)
           : "Waiting for your approval.";
+      }
+      if (status.state === "waiting-human") {
+        return status.goal
+          ? oneLine(`Waiting for you to complete verification in the portal for: ${status.goal}.`)
+          : "Waiting for you to complete verification in the portal.";
       }
       return status.goal
         ? oneLine(`Currently working on: ${status.goal}.`)
@@ -212,6 +229,11 @@ export function eventToCallMessage(e: TaskEvent): string | null {
     return `The browser is ready for the next step: ${e.summary}. Ask the caller whether to go ahead, then call decide with their answer.`;
   }
 
+  if (e.type === "handoff-requested") {
+    if (e.channel !== "phone") return null;
+    return `The website needs the caller's verification: ${e.reason}. Tell the caller to open the Verification Portal link sent to their Telegram or screen to complete login, MFA, or bot check, then tap Resume or tell you when done.`;
+  }
+
   if (e.type === "task-finished") {
     if (e.channel !== "phone") return null;
     const seconds = (e.ms / 1000).toFixed(1);
@@ -227,6 +249,8 @@ export function startVapi(
     secret: string;
     runner: Runner;
     approvals: Approvals;
+    handoffs?: Handoffs;
+    engine?: Engine;
     bus: EventBus;
     post?: (url: string, body: unknown) => Promise<void>;
   },
@@ -262,6 +286,10 @@ export function startVapi(
     });
   });
 
+  if (deps.handoffs && deps.engine) {
+    app.use("/portal", createPortalRouter({ handoffs: deps.handoffs, engine: deps.engine }));
+  }
+
   app.post("/vapi", async (req, res) => {
     const rawHeader = req.headers["x-demo-secret"];
     const secretHeader = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
@@ -269,6 +297,7 @@ export function startVapi(
       secret: deps.secret,
       runner: deps.runner,
       approvals: deps.approvals,
+      handoffs: deps.handoffs,
       setControlUrl(url: string) {
         controlUrl = url;
       },

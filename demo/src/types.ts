@@ -1,7 +1,12 @@
 export type Step =
   | { action: "click"; role: string; name: string }
   | { action: "fill"; role: string; name: string; value: string }
-  | { action: "select"; role: string; name: string; value: string };
+  | { action: "select"; role: string; name: string; value: string }
+  | { action: "navigate"; url: string }
+  | { action: "press"; key: string }
+  | { action: "scroll"; direction: "down" | "up" }
+  | { action: "back" }
+  | { action: "wait"; ms: number };
 
 export interface PageElement {
   ref: string;
@@ -13,6 +18,7 @@ export interface Snapshot {
   url: string;
   title: string;
   elements: PageElement[];
+  pageText?: string;
 }
 
 export interface StepOutcome {
@@ -25,6 +31,7 @@ export interface StepOutcome {
 export type Channel = "terminal" | "telegram" | "phone";
 export type TaskMode = "ai" | "replay";
 export type Decision = "approve" | "cancel" | "timeout";
+export type HandoffOutcome = "resumed" | "cancelled" | "timeout";
 export type TaskStatus = "done" | "cancelled" | "failed";
 
 export type TaskEvent =
@@ -33,4 +40,15 @@ export type TaskEvent =
   | { type: "step"; taskId: string; index: number; step: Step; ok: boolean; ms: number; at: number }
   | { type: "approval-requested"; taskId: string; approvalId: string; summary: string; channel: Channel; at: number }
   | { type: "approval-resolved"; taskId: string; approvalId: string; decision: Decision; at: number }
+  | {
+      type: "handoff-requested";
+      taskId: string;
+      handoffId: string;
+      reason: string;
+      url: string;
+      portalUrl: string;
+      channel: Channel;
+      at: number;
+    }
+  | { type: "handoff-resolved"; taskId: string; handoffId: string; outcome: HandoffOutcome; at: number }
   | { type: "task-finished"; taskId: string; status: TaskStatus; summary: string; aiCalls: number; ms: number; mode: TaskMode; channel: Channel; at: number };

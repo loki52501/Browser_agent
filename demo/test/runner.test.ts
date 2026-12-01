@@ -133,7 +133,7 @@ describe("Runner", () => {
     runner.start("buy the bat", "terminal");
     await runner.idle();
     expect(bus.history().at(-1)).toMatchObject({ type: "task-finished", status: "cancelled" });
-    expect(engine.ran.some((s) => s.name.startsWith("Pay"))).toBe(false);
+    expect(engine.ran.some((s) => "name" in s && s.name.startsWith("Pay"))).toBe(false);
   });
 
   it("does not pay when nobody answers the approval", async () => {
@@ -142,7 +142,7 @@ describe("Runner", () => {
     await runner.idle();
     expect(bus.history().filter((e) => e.type === "approval-resolved")).toMatchObject([{ decision: "timeout" }]);
     expect(bus.history().at(-1)).toMatchObject({ type: "task-finished", status: "cancelled" });
-    expect(engine.ran.some((s) => s.name.startsWith("Pay"))).toBe(false);
+    expect(engine.ran.some((s) => "name" in s && s.name.startsWith("Pay"))).toBe(false);
   });
 
   it("refuses a second request while one is running", async () => {

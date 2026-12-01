@@ -43,6 +43,9 @@ export class FakeEngine implements Engine {
   async act(steps: Step[]): Promise<StepOutcome[]> {
     const elements = this.pages[this.currentPath] ?? [];
     for (const step of steps) {
+      if (step.action !== "click" && step.action !== "fill" && step.action !== "select") {
+        continue;
+      }
       const matches = elements.filter((el) => el.role === step.role && el.name === step.name);
       if (matches.length === 0) {
         return [{ step, ok: false, error: `not found: ${step.role} "${step.name}"`, ms: 0 }];
@@ -61,6 +64,9 @@ export class FakeEngine implements Engine {
         if (next) {
           this.currentPath = next;
         }
+      } else if (step.action === "navigate") {
+        const parsed = new URL(step.url);
+        this.currentPath = parsed.pathname;
       }
       outcomes.push({ step, ok: true, ms: 0 });
     }

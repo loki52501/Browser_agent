@@ -1,5 +1,6 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
+import { z } from "zod";
 import {
   buildPrompt,
   PlanSchema,
@@ -9,6 +10,11 @@ import {
   type Planner,
   type PlanOutput,
 } from "./Planner";
+
+const AnthropicPlanSchema = PlanSchema.extend({
+  needsHuman: z.boolean(),
+  humanReason: z.string(),
+});
 
 export class AnthropicPlanner implements Planner {
   private readonly client: Anthropic;
@@ -25,7 +31,7 @@ export class AnthropicPlanner implements Planner {
       max_tokens: 4000,
       system: SYSTEM_PROMPT,
       messages: [{ role: "user", content: buildPrompt(input) }],
-      output_config: { effort: "low", format: zodOutputFormat(PlanSchema) },
+      output_config: { effort: "low", format: zodOutputFormat(AnthropicPlanSchema) },
     });
     if (response.stop_reason === "refusal" || !response.parsed_output) {
       throw new Error("planner returned no plan");

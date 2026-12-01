@@ -5,15 +5,22 @@ import { basename, join } from "node:path";
 import type { Approvals } from "../approvals";
 import type { Engine } from "../engine/Engine";
 import type { EventBus } from "../events";
+import type { Handoffs } from "../handoff";
 import type { Runner } from "../runner";
 import { interpret } from "./terminal";
+
+export interface TelegramButton {
+  text: string;
+  data?: string;
+  url?: string;
+}
 
 export interface TelegramApi {
   getUpdates(offset: number, timeoutSec: number): Promise<any[]>;
   sendMessage(
     chatId: string,
     text: string,
-    buttons?: { text: string; data: string }[],
+    buttons?: TelegramButton[],
   ): Promise<{ message_id: number }>;
   answerCallbackQuery(id: string): Promise<void>;
   sendPhoto(chatId: string, filePath: string, caption: string): Promise<void>;
@@ -44,12 +51,16 @@ export function httpTelegramApi(token: string): TelegramApi {
     async sendMessage(
       chatId: string,
       text: string,
-      buttons?: { text: string; data: string }[],
+      buttons?: TelegramButton[],
     ): Promise<{ message_id: number }> {
       const body: Record<string, unknown> = { chat_id: chatId, text };
       if (buttons && buttons.length > 0) {
         body.reply_markup = {
-          inline_keyboard: [buttons.map((b) => ({ text: b.text, callback_data: b.data }))],
+          inline_keyboard: [
+            buttons.map((b) =>
+              b.url ? { text: b.text, url: b.url } : { text: b.text, callback_data: b.data ?? "" },
+            ),
+          ],
         };
       }
       const result = await postJson<{ message_id: number }>("sendMessage", body);
@@ -92,9 +103,15 @@ async function replyReplay(chatId: string, api: TelegramApi, runner: Runner): Pr
 
 export async function handleUpdate(
   update: any,
-  deps: { api: TelegramApi; ownerChatId: string | undefined; runner: Runner; approvals: Approvals },
+  deps: {
+    api: TelegramApi;
+    ownerChatId: string | undefined;
+    runner: Runner;
+    approvals: Approvals;
+    handoffs?: Handoffs;
+  },
 ): Promise<void> {
-  const { api, ownerChatId, runner, approvals } = deps;
+  const { api, ownerChatId, runner, approvals, handoffs } = deps;
 
   if (update?.message) {
     const rawChatId = update.message.chat?.id;
@@ -149,6 +166,10 @@ export async function handleUpdate(
       approvals.resolve(data.slice("approve:".length), "approve");
     } else if (data.startsWith("cancel:")) {
       approvals.resolve(data.slice("cancel:".length), "cancel");
+    } else if (data.startsWith("resume:") && handoffs) {
+      handoffs.resolve(data.slice("resume:".length), "resumed");
+    } else if (data.startsWith("cancel-handoff:") && handoffs) {
+      handoffs.resolve(data.slice("cancel-handoff:".length), "cancelled");
     } else if (data === "again") {
       await replyReplay(chatId, api, runner);
     }
@@ -164,10 +185,11 @@ export function startTelegram(deps: {
   ownerChatId: string | undefined;
   runner: Runner;
   approvals: Approvals;
+  handoffs?: Handoffs;
   bus: EventBus;
   engine: Engine;
 }): { stop(): void } {
-  const { api, ownerChatId, runner, approvals, bus, engine } = deps;
+  const { api, ownerChatId, runner, approvals, handoffs, bus, engine } = deps;
   let stopped = false;
   let sleepTimer: ReturnType<typeof setTimeout> | null = null;
   let wakeSleep: (() => void) | null = null;
@@ -192,6 +214,24 @@ export function startTelegram(deps: {
           { text: "Cancel", data: `cancel:${event.approvalId}` },
         ])
         .catch(() => {});
+      return;
+    }
+
+    if (event.type === "handoff-requested") {
+      const buttons: TelegramButton[] = [];
+      if (event.portalUrl.startsWith("https://")) {
+        buttons.push({ text: "Open Verification Portal", url: event.portalUrl });
+      }
+      buttons.push({ text: "Resume Agent", data: `resume:${event.handoffId}` });
+      buttons.push({ text: "Cancel", data: `cancel-handoff:${event.handoffId}` });
+
+      const message = [
+        `Verification required: ${event.reason}`,
+        `Portal: ${event.portalUrl}`,
+        "Complete login, MFA, or bot check in the portal, then tap Resume.",
+      ].join("\n\n");
+
+      void api.sendMessage(ownerChatId, message, buttons).catch(() => {});
       return;
     }
 
@@ -237,7 +277,7 @@ export function startTelegram(deps: {
             offset = update.update_id + 1;
           }
           if (stopped) break;
-          await handleUpdate(update, { api, ownerChatId, runner, approvals });
+          await handleUpdate(update, { api, ownerChatId, runner, approvals, handoffs });
         }
       } catch {
         if (!stopped) {

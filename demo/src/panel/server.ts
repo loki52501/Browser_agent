@@ -3,7 +3,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import express from "express";
 import type { Response } from "express";
+import type { Engine } from "../engine/Engine";
 import type { EventBus } from "../events";
+import type { Handoffs } from "../handoff";
+import { createPortalRouter } from "../portal/router";
 import type { Channel, Step, TaskEvent, TaskMode, TaskStatus } from "../types";
 
 export interface PanelState {
@@ -14,6 +17,7 @@ export interface PanelState {
     steps: { text: string; ok: boolean; ms: number }[];
     aiCalls: number;
     waitingFor: string | null;
+    handoff?: { reason: string; url: string; portalUrl: string } | null;
     startedAt: number;
     finished: null | { status: TaskStatus; summary: string; ms: number };
   } | null;
@@ -29,6 +33,16 @@ function formatStep(step: Step): string {
       return `Fill "${step.name}" with "${step.value}"`;
     case "select":
       return `Select "${step.value}" in "${step.name}"`;
+    case "navigate":
+      return `Open ${step.url}`;
+    case "press":
+      return `Press "${step.key}"`;
+    case "scroll":
+      return `Scroll ${step.direction}`;
+    case "back":
+      return "Go back";
+    case "wait":
+      return `Wait ${step.ms} ms`;
   }
 }
 
@@ -49,6 +63,7 @@ export function summarise(events: TaskEvent[]): PanelState {
           steps: [],
           aiCalls: 0,
           waitingFor: null,
+          handoff: null,
           startedAt: event.at,
           finished: null,
         };
@@ -77,10 +92,25 @@ export function summarise(events: TaskEvent[]): PanelState {
           current.waitingFor = null;
         }
         break;
+      case "handoff-requested":
+        if (current && currentTaskId === event.taskId) {
+          current.handoff = {
+            reason: event.reason,
+            url: event.url,
+            portalUrl: event.portalUrl,
+          };
+        }
+        break;
+      case "handoff-resolved":
+        if (current && currentTaskId === event.taskId) {
+          current.handoff = null;
+        }
+        break;
       case "task-finished":
         if (current && currentTaskId === event.taskId) {
           current.aiCalls = event.aiCalls;
           current.waitingFor = null;
+          current.handoff = null;
           current.finished = {
             status: event.status,
             summary: event.summary,
@@ -107,9 +137,14 @@ const indexHtmlPath = path.join(currentDir, "public", "index.html");
 export function startPanel(
   port: number,
   bus: EventBus,
+  portalDeps?: { handoffs: Handoffs; engine: Engine },
 ): Promise<{ url: string; close(): Promise<void> }> {
   const app = express();
   const activeClients = new Set<{ res: Response; unsubscribe: () => void }>();
+
+  if (portalDeps) {
+    app.use("/portal", createPortalRouter(portalDeps));
+  }
 
   app.get("/", (_req, res) => {
     res.sendFile(indexHtmlPath);

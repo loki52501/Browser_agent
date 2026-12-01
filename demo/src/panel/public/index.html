@@ -188,6 +188,54 @@
       white-space: nowrap;
     }
 
+    .handoff-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 20px;
+      background: linear-gradient(90deg, #082f49 0%, #0c4a6e 100%);
+      border: 2px solid #38bdf8;
+      border-radius: var(--radius);
+      padding: 18px 28px;
+      box-shadow: 0 0 28px rgba(56, 189, 248, 0.25);
+    }
+
+    .handoff-left {
+      display: flex;
+      align-items: center;
+      gap: 18px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .handoff-pill {
+      flex-shrink: 0;
+      background: #38bdf8;
+      color: #082f49;
+      font-weight: 800;
+      font-size: clamp(0.85rem, 1.15vw, 1.05rem);
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      padding: 8px 14px;
+      border-radius: 10px;
+    }
+
+    .handoff-btn {
+      flex-shrink: 0;
+      background: #38bdf8;
+      color: #082f49;
+      text-decoration: none;
+      font-weight: 800;
+      font-size: clamp(0.95rem, 1.3vw, 1.2rem);
+      padding: 12px 20px;
+      border-radius: 10px;
+      white-space: nowrap;
+    }
+
+    .handoff-btn:hover {
+      background: #7dd3fc;
+    }
+
     .main {
       min-height: 0;
       display: grid;
@@ -458,6 +506,14 @@
       <span id="approval-text" class="approval-text"></span>
     </section>
 
+    <section id="handoff-banner" class="handoff-banner hidden" role="alert">
+      <div class="handoff-left">
+        <span class="handoff-pill">Verification Portal</span>
+        <span id="handoff-text" class="approval-text"></span>
+      </div>
+      <a id="handoff-link" class="handoff-btn" href="#" target="_blank" rel="noopener">Open Verification Portal →</a>
+    </section>
+
     <main class="main">
       <section class="card" aria-label="Steps">
         <div class="card-title-row">
@@ -517,6 +573,9 @@
       const elStatusBadge = document.getElementById("status-badge");
       const elApprovalBanner = document.getElementById("approval-banner");
       const elApprovalText = document.getElementById("approval-text");
+      const elHandoffBanner = document.getElementById("handoff-banner");
+      const elHandoffText = document.getElementById("handoff-text");
+      const elHandoffLink = document.getElementById("handoff-link");
       const elStepCount = document.getElementById("step-count");
       const elStepsEmpty = document.getElementById("steps-empty");
       const elStepsList = document.getElementById("steps-list");
@@ -555,7 +614,11 @@
         }
         const elapsed = Date.now() - cur.startedAt;
         elStopwatch.textContent = formatSeconds(elapsed);
-        elStopwatchSub.textContent = cur.waitingFor ? "Running (waiting for approval)" : "Running";
+        elStopwatchSub.textContent = cur.handoff
+          ? "Paused (verification portal)"
+          : cur.waitingFor
+            ? "Running (waiting for approval)"
+            : "Running";
       }
 
       function renderFooter() {
@@ -586,6 +649,7 @@
           elChannelBadge.classList.add("hidden");
           elStatusBadge.classList.add("hidden");
           elApprovalBanner.classList.add("hidden");
+          elHandoffBanner.classList.add("hidden");
           elStepCount.textContent = "0 steps";
           elStepsList.classList.add("hidden");
           elStepsEmpty.classList.remove("hidden");
@@ -619,6 +683,14 @@
           elApprovalBanner.classList.remove("hidden");
         } else {
           elApprovalBanner.classList.add("hidden");
+        }
+
+        if (cur.handoff) {
+          elHandoffText.textContent = cur.handoff.reason;
+          elHandoffLink.href = cur.handoff.portalUrl;
+          elHandoffBanner.classList.remove("hidden");
+        } else {
+          elHandoffBanner.classList.add("hidden");
         }
 
         const totalSteps = cur.steps.length;

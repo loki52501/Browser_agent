@@ -1,5 +1,7 @@
 import { execFileSync, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { PageElement, Snapshot, Step, StepOutcome } from "../types";
 import type { Engine } from "./Engine";
@@ -7,7 +9,8 @@ import { parseSnapshot, resolveStep } from "./snapshotParser";
 
 export type Exec = (args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>;
 
-const DEFAULT_TIMEOUT_MS = 20_000;
+const DEFAULT_TIMEOUT_MS = 25_000;
+const MAX_PAGE_TEXT_CHARS = 1800;
 
 let cachedBinary: string | undefined;
 
@@ -120,7 +123,7 @@ function defaultExec(args: string[]): Promise<{ code: number; stdout: string; st
   });
 }
 
-export function buildCommand(step: Step, ref: string): string[] {
+export function buildCommand(step: Step, ref = ""): string[] {
   switch (step.action) {
     case "click":
       return ["click", ref];
@@ -128,6 +131,18 @@ export function buildCommand(step: Step, ref: string): string[] {
       return ["fill", ref, step.value];
     case "select":
       return ["select", ref, step.value, "--by", "label"];
+    case "navigate":
+      return ["open", step.url];
+    case "press":
+      return ["press", "--", step.key];
+    case "scroll":
+      return ["scroll", step.direction, "600"];
+    case "back":
+      return ["back"];
+    case "wait": {
+      const clamped = Math.min(5000, Math.max(200, Math.round(step.ms)));
+      return ["wait", String(clamped)];
+    }
   }
 }
 
@@ -201,8 +216,12 @@ function parseBatchResults(stdout: string): BatchEntry[] | null {
   return null;
 }
 
+function isDomStep(step: Step): step is Extract<Step, { action: "click" | "fill" | "select" }> {
+  return step.action === "click" || step.action === "fill" || step.action === "select";
+}
+
 export class AgentBrowserEngine implements Engine {
-  private readonly allowedOrigin: string;
+  private readonly allowedOrigin: string | null;
   private readonly chromePath: string;
   private readonly profileDir: string;
   private readonly session: string;
@@ -215,11 +234,26 @@ export class AgentBrowserEngine implements Engine {
     session: string;
     exec?: Exec;
   }) {
-    this.allowedOrigin = new URL(opts.allowedOrigin).origin;
+    this.allowedOrigin = opts.allowedOrigin === "*" ? null : new URL(opts.allowedOrigin).origin;
     this.chromePath = opts.chromePath;
     this.profileDir = opts.profileDir;
     this.session = opts.session;
     this.exec = opts.exec ?? defaultExec;
+  }
+
+  private assertUrlAllowed(url: string): void {
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      throw new Error(`Refused to open invalid URL (origin check failed): ${url}`);
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error(`Refused to open non-http(s) URL (origin check failed): ${url}`);
+    }
+    if (this.allowedOrigin !== null && parsed.origin !== this.allowedOrigin) {
+      throw new Error(`Refused to open URL outside allowed origin (${this.allowedOrigin}): ${url}`);
+    }
   }
 
   private baseArgs(): string[] {
@@ -246,6 +280,22 @@ export class AgentBrowserEngine implements Engine {
     return parseSnapshot(unwrapTextOutput(res.stdout, "snapshot"));
   }
 
+  private async readPageText(): Promise<string | undefined> {
+    if (this.allowedOrigin !== null) return undefined;
+    try {
+      const res = await this.run(["get", "text", "body"]);
+      if (res.code !== 0) return undefined;
+      const text = unwrapTextOutput(res.stdout, "text")
+        .replace(/[ \t]+/g, " ")
+        .replace(/\n{3,}/g, "\n\n")
+        .trim();
+      if (!text) return undefined;
+      return text.slice(0, MAX_PAGE_TEXT_CHARS);
+    } catch {
+      return undefined;
+    }
+  }
+
   async start(): Promise<void> {
     fs.mkdirSync(this.profileDir, { recursive: true });
   }
@@ -259,15 +309,7 @@ export class AgentBrowserEngine implements Engine {
   }
 
   async open(url: string): Promise<void> {
-    let parsed: URL;
-    try {
-      parsed = new URL(url);
-    } catch {
-      throw new Error(`Refused to open invalid URL (origin check failed): ${url}`);
-    }
-    if (parsed.origin !== this.allowedOrigin) {
-      throw new Error(`Refused to open URL outside allowed origin (${this.allowedOrigin}): ${url}`);
-    }
+    this.assertUrlAllowed(url);
     const res = await this.run(["open", url]);
     if (res.code !== 0) {
       throw new Error(`agent-browser open failed (${res.code}): ${res.stderr.trim() || res.stdout.trim()}`);
@@ -290,29 +332,52 @@ export class AgentBrowserEngine implements Engine {
       throw new Error(`agent-browser get title failed (${titleRes.code}): ${titleRes.stderr.trim() || titleRes.stdout.trim()}`);
     }
     const title = unwrapTextOutput(titleRes.stdout, "title");
-    return { url, title, elements };
+    const pageText = await this.readPageText();
+    return pageText ? { url, title, elements, pageText } : { url, title, elements };
   }
 
   async act(steps: Step[]): Promise<StepOutcome[]> {
     if (steps.length === 0) return [];
 
     const startResolve = Date.now();
-    const elements = await this.snapshotElements();
+    const needsSnapshot = steps.some(isDomStep);
+    const elements = needsSnapshot ? await this.snapshotElements() : [];
     const commands: string[] = [];
 
     for (const step of steps) {
-      const resolved = resolveStep(elements, step);
-      if ("error" in resolved) {
-        return [
-          {
-            step,
-            ok: false,
-            error: resolved.error,
-            ms: Date.now() - startResolve,
-          },
-        ];
+      if (step.action === "navigate") {
+        try {
+          this.assertUrlAllowed(step.url);
+        } catch (err) {
+          return [
+            {
+              step,
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+              ms: Date.now() - startResolve,
+            },
+          ];
+        }
+        commands.push(formatBatchCommand(buildCommand(step)));
+        continue;
       }
-      commands.push(formatBatchCommand(buildCommand(step, resolved.ref)));
+
+      if (isDomStep(step)) {
+        const resolved = resolveStep(elements, step);
+        if ("error" in resolved) {
+          return [
+            {
+              step,
+              ok: false,
+              error: resolved.error,
+              ms: Date.now() - startResolve,
+            },
+          ];
+        }
+        commands.push(formatBatchCommand(buildCommand(step, resolved.ref)));
+      } else {
+        commands.push(formatBatchCommand(buildCommand(step)));
+      }
     }
 
     const startBatch = Date.now();
@@ -387,5 +452,92 @@ export class AgentBrowserEngine implements Engine {
     if (res.code !== 0) {
       throw new Error(`agent-browser screenshot failed (${res.code}): ${res.stderr.trim() || res.stdout.trim()}`);
     }
+  }
+
+  async screenshotBuffer(): Promise<Buffer> {
+    const filePath = path.join(os.tmpdir(), `agentic-portal-${randomUUID()}.png`);
+    try {
+      await this.screenshot(filePath);
+      return fs.readFileSync(filePath);
+    } finally {
+      try {
+        fs.unlinkSync(filePath);
+      } catch {
+        // Ignore cleanup failure.
+      }
+    }
+  }
+
+  async viewport(): Promise<{ width: number; height: number }> {
+    try {
+      const res = await this.run([
+        "eval",
+        "JSON.stringify({width: window.innerWidth || 1280, height: window.innerHeight || 720})",
+      ]);
+      if (res.code === 0) {
+        const raw = unwrapTextOutput(res.stdout);
+        const unwrapped = raw.startsWith('"') ? JSON.parse(raw) : raw;
+        const parsed = typeof unwrapped === "string" ? JSON.parse(unwrapped) : unwrapped;
+        if (
+          parsed &&
+          typeof parsed.width === "number" &&
+          typeof parsed.height === "number" &&
+          parsed.width > 0 &&
+          parsed.height > 0
+        ) {
+          return { width: parsed.width, height: parsed.height };
+        }
+      }
+    } catch {
+      // Fallback below.
+    }
+    return { width: 1280, height: 720 };
+  }
+
+  async mouseClick(x: number, y: number): Promise<void> {
+    const rx = Math.max(0, Math.round(x));
+    const ry = Math.max(0, Math.round(y));
+    const res = await this.run([
+      "batch",
+      "--bail",
+      "--json",
+      `mouse move ${rx} ${ry}`,
+      "mouse down left",
+      "mouse up left",
+    ]);
+    if (res.code !== 0) {
+      throw new Error(`mouseClick failed (${res.code}): ${res.stderr.trim() || res.stdout.trim()}`);
+    }
+  }
+
+  async mouseWheel(deltaY: number): Promise<void> {
+    const dy = Math.round(deltaY);
+    const res = await this.run(["mouse", "wheel", String(dy)]);
+    if (res.code !== 0) {
+      throw new Error(`mouseWheel failed (${res.code}): ${res.stderr.trim() || res.stdout.trim()}`);
+    }
+  }
+
+  async insertText(text: string): Promise<void> {
+    // Passed directly via argv array; never logged.
+    const res = await this.run(["keyboard", "inserttext", "--", text]);
+    if (res.code !== 0) {
+      throw new Error(`insertText failed (${res.code})`);
+    }
+  }
+
+  async pressKey(key: string): Promise<void> {
+    const res = await this.run(["press", "--", key]);
+    if (res.code !== 0) {
+      throw new Error(`pressKey failed (${res.code}): ${res.stderr.trim() || res.stdout.trim()}`);
+    }
+  }
+
+  async reload(): Promise<void> {
+    await this.run(["reload"]);
+  }
+
+  async goBack(): Promise<void> {
+    await this.run(["back"]);
   }
 }

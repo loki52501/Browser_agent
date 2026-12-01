@@ -1,6 +1,7 @@
 import { createInterface } from "node:readline";
 import type { Approvals } from "../approvals";
 import type { EventBus } from "../events";
+import type { Handoffs } from "../handoff";
 import type { Runner } from "../runner";
 
 export function interpret(
@@ -14,7 +15,7 @@ export function interpret(
 
   const lower = trimmed.toLowerCase();
   if (hasPending) {
-    if (lower === "y" || lower === "yes" || lower === "approve") {
+    if (lower === "y" || lower === "yes" || lower === "approve" || lower === "resume" || lower === "done") {
       return { kind: "approve" };
     }
     if (lower === "n" || lower === "no" || lower === "cancel") {
@@ -32,31 +33,41 @@ export function interpret(
 export function startTerminal(deps: {
   runner: Runner;
   approvals: Approvals;
+  handoffs?: Handoffs;
   bus: EventBus;
 }): void {
-  const { runner, approvals, bus } = deps;
+  const { runner, approvals, handoffs, bus } = deps;
 
   bus.on((event) => {
     if (event.type === "approval-requested") {
       console.log(`Approval needed: ${event.summary} — reply y/n`);
+    } else if (event.type === "handoff-requested") {
+      console.log(`Verification needed: ${event.reason}`);
+      console.log(`Verification Portal: ${event.portalUrl}`);
+      console.log('Complete verification in the portal (or Chrome) and tap Resume, or type "resume" / "cancel".');
     }
   });
 
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   rl.on("line", (line) => {
-    const pending = approvals.pending();
-    const parsed = interpret(line, pending !== null);
+    const pendingApproval = approvals.pending();
+    const pendingHandoff = handoffs?.pending() ?? null;
+    const parsed = interpret(line, pendingApproval !== null || pendingHandoff !== null);
 
     switch (parsed.kind) {
       case "ignore":
         return;
       case "approve":
-        if (pending && approvals.resolve(pending.approvalId, "approve")) {
+        if (pendingApproval && approvals.resolve(pendingApproval.approvalId, "approve")) {
           console.log("Approved.");
+        } else if (pendingHandoff && handoffs?.resolve(pendingHandoff.handoffId, "resumed")) {
+          console.log("Resumed.");
         }
         return;
       case "cancel":
-        if (pending && approvals.resolve(pending.approvalId, "cancel")) {
+        if (pendingApproval && approvals.resolve(pendingApproval.approvalId, "cancel")) {
+          console.log("Cancelled.");
+        } else if (pendingHandoff && handoffs?.resolve(pendingHandoff.handoffId, "cancelled")) {
           console.log("Cancelled.");
         }
         return;
