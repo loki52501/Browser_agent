@@ -4,7 +4,7 @@ import type { Engine } from "./engine/Engine";
 import type { EventBus } from "./events";
 import { approvalSummary, needsApproval } from "./gate";
 import { detectVerificationGate, type Handoffs } from "./handoff";
-import type { Planner } from "./planner/Planner";
+import type { Planner, PreviousTaskContext } from "./planner/Planner";
 import type { Channel, Decision, HandoffOutcome, Step, StepOutcome, TaskStatus } from "./types";
 
 export interface RunnerDeps {
@@ -27,10 +27,11 @@ export interface RecipeSink {
 }
 
 const MAX_LOCAL_LOOPS = 10;
-const MAX_REAL_WEB_LOOPS = 25;
+const MAX_REAL_WEB_LOOPS = 60;
 const REPLAY_PATH_TIMEOUT_MS = 5000;
 const REPLAY_POLL_MS = 50;
 const REPLAY_RETRY_DELAY_MS = 300;
+const DEMO_SHOP_GOAL_RE = /\b(willow|cricket|kit bag|batting gloves|batting pads|match ball|demo shop)\b/i;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -50,6 +51,7 @@ export class Runner {
   private state: "idle" | "running" | "waiting-approval" | "waiting-human" = "idle";
   private currentGoal: string | undefined = undefined;
   private activeRun: Promise<void> | null = null;
+  private lastTaskContext: PreviousTaskContext | undefined = undefined;
   private readonly shopOrigin: string;
   private readonly allowRealWeb: boolean;
   private readonly now: () => number;
@@ -183,12 +185,17 @@ export class Runner {
     const done: Step[] = [];
     let consecutiveFailedLoops = 0;
     let lastError: string | undefined = undefined;
+    let memory: string | undefined = undefined;
     let lastResumedUrl: string | null = null;
+    const previousTask = this.allowRealWeb ? this.lastTaskContext : undefined;
     const maxLoops = this.allowRealWeb ? MAX_REAL_WEB_LOOPS : MAX_LOCAL_LOOPS;
     const maxFailedLoops = this.allowRealWeb ? 4 : 2;
 
     const finish = (status: TaskStatus, summary: string) => {
       const at = this.now();
+      if (this.allowRealWeb) {
+        this.lastTaskContext = { goal, summary, ...(memory ? { memory } : {}) };
+      }
       this.deps.bus.emit({
         type: "task-finished",
         taskId,
@@ -204,7 +211,22 @@ export class Runner {
 
     try {
       const explicitUrl = this.allowRealWeb ? extractExplicitUrl(goal) : null;
-      await this.deps.engine.open(explicitUrl ?? this.deps.shopUrl);
+      if (explicitUrl) {
+        await this.deps.engine.open(explicitUrl);
+      } else if (!this.allowRealWeb || DEMO_SHOP_GOAL_RE.test(goal)) {
+        await this.deps.engine.open(this.deps.shopUrl);
+      } else {
+        let hasLivePage = false;
+        try {
+          const existing = await this.deps.engine.url();
+          hasLivePage = /^https?:\/\//i.test(existing);
+        } catch {
+          hasLivePage = false;
+        }
+        if (!hasLivePage) {
+          await this.deps.engine.open(this.deps.shopUrl);
+        }
+      }
 
       for (let loop = 0; loop < maxLoops; loop++) {
         const currentUrl = await this.deps.engine.url();
@@ -243,9 +265,14 @@ export class Runner {
           profile: this.deps.profile,
           snapshot,
           done: [...done],
+          ...(memory ? { memory } : {}),
+          ...(previousTask ? { previousTask } : {}),
           ...(lastError ? { lastError } : {}),
         });
         const planEnd = this.now();
+        if (plan.memory) {
+          memory = plan.memory;
+        }
         aiCalls += 1;
         this.deps.bus.emit({
           type: "ai-call",

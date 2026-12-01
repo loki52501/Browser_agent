@@ -13,6 +13,7 @@ import {
 const AnthropicPlanSchema = z.object({
   done: z.boolean(),
   summary: z.string(),
+  memory: z.string(),
   needsHuman: z.boolean(),
   humanReason: z.string(),
   steps: z.array(

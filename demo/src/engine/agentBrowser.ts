@@ -136,7 +136,7 @@ export function buildCommand(step: Step, ref = ""): string[] {
     case "press":
       return ["press", "--", step.key];
     case "scroll":
-      return ["scroll", step.direction, "600"];
+      return ["scroll", step.direction, "1000"];
     case "back":
       return ["back"];
     case "wait": {

@@ -256,7 +256,12 @@ export function startTelegram(deps: {
           }
         }
 
-        if (event.channel === "telegram" && event.mode === "ai" && event.status === "done") {
+        if (
+          event.channel === "telegram" &&
+          event.mode === "ai" &&
+          event.status === "done" &&
+          !/^Could not\b/i.test(event.summary)
+        ) {
           await api
             .sendMessage(ownerChatId, "Run that again?", [{ text: "Run again", data: "again" }])
             .catch(() => {});

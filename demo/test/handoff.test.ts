@@ -244,7 +244,79 @@ describe("Runner real-web + handoff + Vapi integration", () => {
     const nav: Step = { action: "navigate", url: "https://www.amazon.com/" };
     expect(buildCommand(nav)).toEqual(["open", "https://www.amazon.com/"]);
     expect(buildCommand({ action: "press", key: "Enter" })).toEqual(["press", "--", "Enter"]);
-    expect(buildCommand({ action: "scroll", direction: "down" })).toEqual(["scroll", "down", "600"]);
+    expect(buildCommand({ action: "scroll", direction: "down" })).toEqual(["scroll", "down", "1000"]);
+  });
+
+  it("carries working memory across loops and keeps context + current page on real-web follow-ups", async () => {
+    const engine = new FakeEngine(
+      {
+        "/": [{ ref: "@e1", role: "link", name: "Showtimes" }],
+        "/showtimes": [{ ref: "@e2", role: "button", name: "Dec 18" }],
+      },
+      { "/|link|Showtimes": "/showtimes" },
+      "http://127.0.0.1:4100",
+    );
+    const openSpy = vi.spyOn(engine, "open");
+    const bus = new EventBus();
+    const approvals = new Approvals(60_000);
+    const handoffs = new Handoffs(60_000);
+    const recipes = new MemoryRecipes();
+
+    const seenInputs: { memory?: string; previousTask?: unknown; url: string }[] = [];
+    let turn = 0;
+    const planner: Planner = {
+      async plan(input): Promise<PlanOutput> {
+        seenInputs.push({ memory: input.memory, previousTask: input.previousTask, url: input.snapshot.url });
+        turn += 1;
+        if (turn === 1) {
+          return {
+            done: false,
+            summary: "",
+            memory: "Checked Dec 17: full. Next: click Showtimes.",
+            steps: [{ action: "click", role: "link", name: "Showtimes" }],
+          };
+        }
+        if (turn === 2) {
+          return {
+            done: true,
+            summary: "Dec 17 was full; ready to check Dec 18.",
+            memory: "Checked Dec 17: full. On /showtimes.",
+            steps: [],
+          };
+        }
+        return {
+          done: true,
+          summary: "Found open back-row seats on Dec 18!",
+          steps: [],
+        };
+      },
+    };
+
+    const runner = new Runner({
+      engine,
+      planner,
+      approvals,
+      handoffs,
+      allowRealWeb: true,
+      bus,
+      recipes,
+      shopUrl: "http://127.0.0.1:4100",
+      profile: {},
+    });
+
+    runner.start("Find back row seats for Avengers: Doomsday", "telegram");
+    await runner.idle();
+    expect(seenInputs[1].memory).toBe("Checked Dec 17: full. Next: click Showtimes.");
+
+    openSpy.mockClear();
+    runner.start("Continue searching", "telegram");
+    await runner.idle();
+    expect(openSpy).not.toHaveBeenCalled();
+    expect(seenInputs[2].url).toContain("/showtimes");
+    expect(seenInputs[2].previousTask).toMatchObject({
+      goal: "Find back row seats for Avengers: Doomsday",
+      memory: "Checked Dec 17: full. On /showtimes.",
+    });
   });
 
   it("annotates duplicate controls with [#N] and resolves them via nth without breaking unique matching", () => {
