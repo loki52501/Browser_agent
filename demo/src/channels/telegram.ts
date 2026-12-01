@@ -235,11 +235,14 @@ export function startTelegram(deps: {
       return;
     }
 
-    if (event.type === "task-finished" && event.channel === "telegram") {
+    if (event.type === "task-finished" && (event.channel === "telegram" || (event.channel === "phone" && event.status === "done"))) {
       void (async () => {
         const filePath = join(tmpdir(), `agentic-browser-${randomUUID()}.png`);
         const secs = (event.ms / 1000).toFixed(1);
-        const caption = `${event.summary} (${secs}s, ${event.aiCalls} AI ${event.aiCalls === 1 ? "call" : "calls"})`;
+        const caption = `${event.summary} (${secs}s, ${event.aiCalls} AI ${event.aiCalls === 1 ? "call" : "calls"})`.slice(
+          0,
+          1020,
+        );
         try {
           await engine.screenshot(filePath);
           await api.sendPhoto(ownerChatId, filePath, caption);
@@ -253,7 +256,7 @@ export function startTelegram(deps: {
           }
         }
 
-        if (event.mode === "ai" && event.status === "done") {
+        if (event.channel === "telegram" && event.mode === "ai" && event.status === "done") {
           await api
             .sendMessage(ownerChatId, "Run that again?", [{ text: "Run again", data: "again" }])
             .catch(() => {});

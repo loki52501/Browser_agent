@@ -51,6 +51,13 @@ export function resolveStep(
     return { error: `step action "${step.action}" does not target a DOM ref` };
   }
   const matches = elements.filter((el) => el.ref && el.role === step.role && el.name === step.name);
+  if (step.nth && step.nth >= 1) {
+    const picked = matches[step.nth - 1];
+    if (!picked) {
+      return { error: `not found: ${step.role} "${step.name}" [#${step.nth}]` };
+    }
+    return { ref: picked.ref };
+  }
   if (matches.length === 0) {
     return { error: `not found: ${step.role} "${step.name}"` };
   }

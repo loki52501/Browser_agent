@@ -4,11 +4,12 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { Approvals } from "../src/approvals";
 import { eventToCallMessage, handleVapiWebhook } from "../src/channels/vapi";
 import { AgentBrowserEngine, buildCommand } from "../src/engine/agentBrowser";
+import { resolveStep } from "../src/engine/snapshotParser";
 import type { Engine } from "../src/engine/Engine";
 import { EventBus } from "../src/events";
 import { detectVerificationGate, Handoffs } from "../src/handoff";
 import { summarise } from "../src/panel/server";
-import type { Planner, PlanOutput } from "../src/planner/Planner";
+import { buildPrompt, toPlan, type Planner, type PlanOutput } from "../src/planner/Planner";
 import { createPortalRouter } from "../src/portal/router";
 import { Runner } from "../src/runner";
 import type { Snapshot, Step } from "../src/types";
@@ -244,5 +245,37 @@ describe("Runner real-web + handoff + Vapi integration", () => {
     expect(buildCommand(nav)).toEqual(["open", "https://www.amazon.com/"]);
     expect(buildCommand({ action: "press", key: "Enter" })).toEqual(["press", "--", "Enter"]);
     expect(buildCommand({ action: "scroll", direction: "down" })).toEqual(["scroll", "down", "600"]);
+  });
+
+  it("annotates duplicate controls with [#N] and resolves them via nth without breaking unique matching", () => {
+    const elements = [
+      { ref: "@e1", role: "link", name: "BUY TICKETS" },
+      { ref: "@e2", role: "link", name: "BUY TICKETS" },
+      { ref: "@e3", role: "button", name: "Continue" },
+    ];
+    const prompt = buildPrompt({
+      goal: "Check seats",
+      profile: {},
+      snapshot: { url: "https://www.fandango.com/search", title: "Fandango", elements },
+      done: [],
+    });
+    expect(prompt).toContain('link "BUY TICKETS" [#1]');
+    expect(prompt).toContain('link "BUY TICKETS" [#2]');
+    expect(prompt).toContain('button "Continue"');
+    expect(prompt).not.toContain('button "Continue" [#1]');
+
+    expect(resolveStep(elements, { action: "click", role: "link", name: "BUY TICKETS" })).toEqual({
+      error: 'ambiguous: link "BUY TICKETS"',
+    });
+    expect(resolveStep(elements, { action: "click", role: "link", name: "BUY TICKETS", nth: 2 })).toEqual({
+      ref: "@e2",
+    });
+
+    const plan = toPlan({
+      done: false,
+      summary: "",
+      steps: [{ action: "click", role: "link", name: "BUY TICKETS [#2]", value: "", nth: 0 }],
+    });
+    expect(plan.steps).toEqual([{ action: "click", role: "link", name: "BUY TICKETS", nth: 2 }]);
   });
 });

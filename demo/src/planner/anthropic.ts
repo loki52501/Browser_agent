@@ -3,7 +3,6 @@ import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
 import { z } from "zod";
 import {
   buildPrompt,
-  PlanSchema,
   SYSTEM_PROMPT,
   toPlan,
   type PlanInput,
@@ -11,9 +10,20 @@ import {
   type PlanOutput,
 } from "./Planner";
 
-const AnthropicPlanSchema = PlanSchema.extend({
+const AnthropicPlanSchema = z.object({
+  done: z.boolean(),
+  summary: z.string(),
   needsHuman: z.boolean(),
   humanReason: z.string(),
+  steps: z.array(
+    z.object({
+      action: z.enum(["click", "fill", "select", "navigate", "press", "scroll", "back", "wait"]),
+      role: z.string(),
+      name: z.string(),
+      value: z.string(),
+      nth: z.number().int().min(0),
+    }),
+  ),
 });
 
 export class AnthropicPlanner implements Planner {
@@ -26,11 +36,26 @@ export class AnthropicPlanner implements Planner {
   }
 
   async plan(input: PlanInput): Promise<PlanOutput> {
+    const promptText = buildPrompt(input);
+    const content = input.snapshot.screenshotBase64
+      ? [
+          {
+            type: "image" as const,
+            source: {
+              type: "base64" as const,
+              media_type: "image/png" as const,
+              data: input.snapshot.screenshotBase64,
+            },
+          },
+          { type: "text" as const, text: promptText },
+        ]
+      : promptText;
+
     const response = await this.client.messages.parse({
       model: this.model,
       max_tokens: 4000,
       system: SYSTEM_PROMPT,
-      messages: [{ role: "user", content: buildPrompt(input) }],
+      messages: [{ role: "user", content }],
       output_config: { effort: "low", format: zodOutputFormat(AnthropicPlanSchema) },
     });
     if (response.stop_reason === "refusal" || !response.parsed_output) {

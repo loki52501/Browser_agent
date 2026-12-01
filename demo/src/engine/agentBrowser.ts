@@ -333,7 +333,24 @@ export class AgentBrowserEngine implements Engine {
     }
     const title = unwrapTextOutput(titleRes.stdout, "title");
     const pageText = await this.readPageText();
-    return pageText ? { url, title, elements, pageText } : { url, title, elements };
+    let screenshotBase64: string | undefined;
+    if (this.allowedOrigin === null) {
+      try {
+        const buf = await this.screenshotBuffer();
+        if (buf.length > 0 && buf.length <= 4 * 1024 * 1024) {
+          screenshotBase64 = buf.toString("base64");
+        }
+      } catch {
+        // Non-fatal if screenshot capture fails.
+      }
+    }
+    return {
+      url,
+      title,
+      elements,
+      ...(pageText ? { pageText } : {}),
+      ...(screenshotBase64 ? { screenshotBase64 } : {}),
+    };
   }
 
   async act(steps: Step[]): Promise<StepOutcome[]> {

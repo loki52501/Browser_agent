@@ -1,7 +1,7 @@
 export type Step =
-  | { action: "click"; role: string; name: string }
-  | { action: "fill"; role: string; name: string; value: string }
-  | { action: "select"; role: string; name: string; value: string }
+  | { action: "click"; role: string; name: string; nth?: number }
+  | { action: "fill"; role: string; name: string; value: string; nth?: number }
+  | { action: "select"; role: string; name: string; value: string; nth?: number }
   | { action: "navigate"; url: string }
   | { action: "press"; key: string }
   | { action: "scroll"; direction: "down" | "up" }
@@ -19,6 +19,7 @@ export interface Snapshot {
   title: string;
   elements: PageElement[];
   pageText?: string;
+  screenshotBase64?: string;
 }
 
 export interface StepOutcome {

@@ -47,6 +47,12 @@ export class FakeEngine implements Engine {
         continue;
       }
       const matches = elements.filter((el) => el.role === step.role && el.name === step.name);
+      if (step.nth && step.nth >= 1) {
+        if (!matches[step.nth - 1]) {
+          return [{ step, ok: false, error: `not found: ${step.role} "${step.name}" [#${step.nth}]`, ms: 0 }];
+        }
+        continue;
+      }
       if (matches.length === 0) {
         return [{ step, ok: false, error: `not found: ${step.role} "${step.name}"`, ms: 0 }];
       }
