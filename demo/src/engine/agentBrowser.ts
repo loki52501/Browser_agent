@@ -126,7 +126,7 @@ function defaultExec(args: string[]): Promise<{ code: number; stdout: string; st
 export function buildCommand(step: Step, ref = ""): string[] {
   switch (step.action) {
     case "click":
-      return ["click", ref];
+      return step.role === "checkbox" ? ["check", ref] : ["click", ref];
     case "fill":
       return ["fill", ref, step.value];
     case "select":
@@ -360,6 +360,7 @@ export class AgentBrowserEngine implements Engine {
     const needsSnapshot = steps.some(isDomStep);
     const elements = needsSnapshot ? await this.snapshotElements() : [];
     const commands: string[] = [];
+    const resolvedRefs: (string | null)[] = [];
 
     for (const step of steps) {
       if (step.action === "navigate") {
@@ -376,6 +377,7 @@ export class AgentBrowserEngine implements Engine {
           ];
         }
         commands.push(formatBatchCommand(buildCommand(step)));
+        resolvedRefs.push(null);
         continue;
       }
 
@@ -392,13 +394,24 @@ export class AgentBrowserEngine implements Engine {
           ];
         }
         commands.push(formatBatchCommand(buildCommand(step, resolved.ref)));
+        resolvedRefs.push(resolved.ref);
       } else {
         commands.push(formatBatchCommand(buildCommand(step)));
+        resolvedRefs.push(null);
       }
     }
 
     const startBatch = Date.now();
-    const res = await this.run(["batch", "--bail", "--json", ...commands]);
+    let res = await this.run(["batch", "--bail", "--json", ...commands]);
+    if (
+      this.allowedOrigin === null &&
+      steps.length === 1 &&
+      resolvedRefs[0] &&
+      /outside the viewport|not visible/i.test(`${res.stdout}\n${res.stderr}`)
+    ) {
+      await this.run(["scrollintoview", resolvedRefs[0]]);
+      res = await this.run(["batch", "--bail", "--json", ...commands]);
+    }
     const totalMs = Date.now() - startBatch;
     const perStepMs = Math.max(0, Math.round(totalMs / steps.length));
 

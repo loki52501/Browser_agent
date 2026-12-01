@@ -182,8 +182,10 @@ export class Runner {
     const recorded: { step: Step; path: string }[] = [];
     const done: Step[] = [];
     let consecutiveFailedLoops = 0;
+    let lastError: string | undefined = undefined;
     let lastResumedUrl: string | null = null;
     const maxLoops = this.allowRealWeb ? MAX_REAL_WEB_LOOPS : MAX_LOCAL_LOOPS;
+    const maxFailedLoops = this.allowRealWeb ? 4 : 2;
 
     const finish = (status: TaskStatus, summary: string) => {
       const at = this.now();
@@ -241,6 +243,7 @@ export class Runner {
           profile: this.deps.profile,
           snapshot,
           done: [...done],
+          ...(lastError ? { lastError } : {}),
         });
         const planEnd = this.now();
         aiCalls += 1;
@@ -333,12 +336,14 @@ export class Runner {
         }
 
         if (loopFailed) {
+          lastError = loopError;
           consecutiveFailedLoops += 1;
-          if (consecutiveFailedLoops >= 2) {
+          if (consecutiveFailedLoops >= maxFailedLoops) {
             finish("failed", loopError);
             return;
           }
         } else {
+          lastError = undefined;
           consecutiveFailedLoops = 0;
         }
       }

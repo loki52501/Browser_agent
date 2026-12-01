@@ -6,6 +6,7 @@ export interface PlanInput {
   profile: unknown;
   snapshot: Snapshot;
   done: Step[];
+  lastError?: string;
 }
 
 export interface PlanOutput {
@@ -20,7 +21,7 @@ export interface Planner {
   plan(input: PlanInput): Promise<PlanOutput>;
 }
 
-const MAX_PROMPT_CONTROLS = 180;
+const MAX_PROMPT_CONTROLS = 500;
 
 export const SYSTEM_PROMPT = [
   "You plan browser steps for a shopping and web assistant.",
@@ -28,9 +29,10 @@ export const SYSTEM_PROMPT = [
   "Reply with the steps to take on this page only, in order, copying each control's role and name exactly as listed.",
   "Never invent a control.",
   'When multiple controls share the exact same role and name, they are annotated with [#1], [#2], etc. To act on one of them, set nth to that 1-based number (e.g. 1 or 2) and do NOT include "[#1]" in name. For unique controls, set nth to 0.',
-  'Available actions: "click" for links and buttons (empty value), "fill" for text boxes (value is the text to type), "select" on the combobox control with the option\'s visible text as value (never click an option directly), "navigate" to go to a full https:// URL when the user asks to visit another website (put the URL in value, empty role/name), "press" to press a key like "Enter" or "Escape" (key in value, empty role/name), "scroll" with value "down" or "up" (empty role/name), "back" (empty role/name/value), and "wait" with milliseconds in value like "1500" (empty role/name).',
+  'Available actions: "click" for links, buttons, and checkboxes (empty value), "fill" for text boxes (value is the text to type), "select" on the combobox control with the option\'s visible text as value (never click an option directly), "navigate" to go to a full https:// URL when the user asks to visit another website (put the URL in value, empty role/name), "press" to press a key like "Enter" or "Escape" (key in value, empty role/name), "scroll" with value "down" or "up" (empty role/name), "back" (empty role/name/value), and "wait" with milliseconds in value like "1500" (empty role/name).',
   'If the user asks to visit or check a real website (e.g. Amazon, Fandango, AMC, Cinemark, Apple, Google) and you are currently on a different site, emit a single "navigate" step to that website\'s https:// URL.',
-  "When a screenshot is attached, inspect it carefully to read visual seat maps (e.g. back row letters, available vs sold seats), prices, showtimes, and visual bot checks.",
+  "When a screenshot is attached, inspect it carefully to read visual seat maps (e.g. back row letters, available vs sold seats), prices, showtimes, and visual bot checks. On movie seat maps, Row A is usually the front row closest to the screen and the highest letter row (e.g. K, L, M, N, O) is the back row — inspect all controls and scroll down if needed so the back row is clearly visible.",
+  "Use your best judgment: if a user only asks to check availability (such as back-row seats), you do NOT need to select or buy a seat once you can read the full seat map — just report the exact theater, showtime, back row letter, and available seat numbers. If a showtime is sold out or blocked, try another showtime or nearby theater. If LAST ERROR reports a popup/banner or click failure, dismiss the overlay, scroll, or pick a different path.",
   'Use the saved details when the goal refers to them, for example "my office".',
   "SAFETY & HUMAN HANDOFF: NEVER attempt to solve a CAPTCHA, bot check, robot verification, or puzzle challenge, and NEVER guess or enter a password, login email, OTP, or MFA code.",
   "Whenever the page requires signing in (email/password), MFA/2FA/OTP verification, or a bot/CAPTCHA check, set needsHuman to true, done to false, steps to [], and set humanReason to a clear one-sentence instruction telling the user what to complete on the verification portal.",
@@ -192,6 +194,9 @@ export function buildPrompt(input: PlanInput): string {
   }
   sections.push(`CONTROLS:\n${controls}${truncatedNote}`);
   sections.push(`ALREADY DONE:\n${alreadyDone}`);
+  if (input.lastError) {
+    sections.push(`LAST ERROR (adapt your next step):\n${input.lastError}`);
+  }
 
   return sections.join("\n\n");
 }
