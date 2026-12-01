@@ -1,0 +1,47 @@
+import type { PageElement, Step } from "../types";
+
+const AT_FIRST_RE = /^\s*(@e\d+)\s+\[([^\]]+)\]\s+"((?:\\.|[^"\\])*)"(?:\s|$)/;
+const DASH_RE = /^\s*-\s+([A-Za-z0-9_-]+)\s+"((?:\\.|[^"\\])*)"(?:\s+.*?)?\[ref=@?(e\d+)\](?:\s|$)/;
+
+function unescapeName(raw: string): string {
+  return raw.replace(/\\(["\\])/g, "$1");
+}
+
+export function parseSnapshot(text: string): PageElement[] {
+  const elements: PageElement[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const atMatch = AT_FIRST_RE.exec(line);
+    if (atMatch) {
+      elements.push({
+        ref: atMatch[1],
+        role: atMatch[2],
+        name: unescapeName(atMatch[3]),
+      });
+      continue;
+    }
+
+    const dashMatch = DASH_RE.exec(line);
+    if (dashMatch) {
+      elements.push({
+        ref: `@${dashMatch[3]}`,
+        role: dashMatch[1],
+        name: unescapeName(dashMatch[2]),
+      });
+    }
+  }
+  return elements;
+}
+
+export function resolveStep(
+  elements: PageElement[],
+  step: Step,
+): { ref: string } | { error: string } {
+  const matches = elements.filter((el) => el.role === step.role && el.name === step.name);
+  if (matches.length === 0) {
+    return { error: `not found: ${step.role} "${step.name}"` };
+  }
+  if (matches.length > 1) {
+    return { error: `ambiguous: ${step.role} "${step.name}"` };
+  }
+  return { ref: matches[0].ref };
+}
