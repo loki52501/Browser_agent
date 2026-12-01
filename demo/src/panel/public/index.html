@@ -1,0 +1,722 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Stage Panel</title>
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    :root {
+      --bg: #0b101b;
+      --surface: #131b2c;
+      --surface-elevated: #1a253b;
+      --border: #263552;
+      --ink: #f8fafc;
+      --muted: #94a3b8;
+      --ai-bg: rgba(99, 102, 241, 0.22);
+      --ai-border: #818cf8;
+      --ai-ink: #e0e7ff;
+      --replay-bg: rgba(16, 185, 129, 0.2);
+      --replay-border: #34d399;
+      --replay-ink: #d1fae5;
+      --channel-bg: rgba(56, 189, 248, 0.16);
+      --channel-border: #38bdf8;
+      --channel-ink: #e0f2fe;
+      --ok: #34d399;
+      --fail: #f87171;
+      --warn-bg: #422006;
+      --warn-border: #f59e0b;
+      --warn-ink: #fef3c7;
+      --warn-accent: #fbbf24;
+      --radius: 16px;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100vh;
+      width: 100vw;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .layout {
+      height: 100vh;
+      display: grid;
+      grid-template-rows: auto auto 1fr auto;
+      gap: 18px;
+      padding: 24px 32px;
+    }
+
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 24px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 20px 28px;
+    }
+
+    .goal-wrap {
+      min-width: 0;
+      flex: 1;
+    }
+
+    .eyebrow {
+      font-size: 0.85rem;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+
+    .goal {
+      margin: 0;
+      font-size: clamp(1.6rem, 2.7vw, 2.5rem);
+      font-weight: 700;
+      line-height: 1.15;
+      letter-spacing: -0.02em;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .goal.idle {
+      color: var(--muted);
+      font-weight: 600;
+    }
+
+    .badges {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-shrink: 0;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 18px;
+      border-radius: 999px;
+      font-size: clamp(0.95rem, 1.3vw, 1.2rem);
+      font-weight: 700;
+      letter-spacing: 0.02em;
+      border: 2px solid transparent;
+      white-space: nowrap;
+    }
+
+    .badge-ai {
+      background: var(--ai-bg);
+      border-color: var(--ai-border);
+      color: var(--ai-ink);
+    }
+
+    .badge-replay {
+      background: var(--replay-bg);
+      border-color: var(--replay-border);
+      color: var(--replay-ink);
+    }
+
+    .badge-channel {
+      background: var(--channel-bg);
+      border-color: var(--channel-border);
+      color: var(--channel-ink);
+    }
+
+    .badge-status-done {
+      background: rgba(16, 185, 129, 0.22);
+      border-color: #34d399;
+      color: #d1fae5;
+    }
+
+    .badge-status-cancelled {
+      background: rgba(245, 158, 11, 0.2);
+      border-color: #fbbf24;
+      color: #fef3c7;
+    }
+
+    .badge-status-failed {
+      background: rgba(239, 68, 68, 0.22);
+      border-color: #f87171;
+      color: #fee2e2;
+    }
+
+    .hidden {
+      display: none !important;
+    }
+
+    .approval-banner {
+      display: flex;
+      align-items: center;
+      gap: 20px;
+      background: linear-gradient(90deg, #451a03 0%, #5c2808 100%);
+      border: 2px solid var(--warn-border);
+      border-radius: var(--radius);
+      padding: 18px 28px;
+      box-shadow: 0 0 28px rgba(245, 158, 11, 0.25);
+    }
+
+    .approval-pill {
+      flex-shrink: 0;
+      background: var(--warn-accent);
+      color: #1c1002;
+      font-weight: 800;
+      font-size: clamp(0.85rem, 1.15vw, 1.05rem);
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      padding: 8px 14px;
+      border-radius: 10px;
+    }
+
+    .approval-text {
+      font-size: clamp(1.25rem, 2vw, 1.75rem);
+      font-weight: 700;
+      color: var(--warn-ink);
+      line-height: 1.25;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .main {
+      min-height: 0;
+      display: grid;
+      grid-template-columns: minmax(0, 1.55fr) minmax(300px, 0.85fr);
+      gap: 20px;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 22px 26px;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+
+    .card-title-row {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      margin-bottom: 14px;
+      flex-shrink: 0;
+    }
+
+    .card-title {
+      font-size: 0.95rem;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+
+    .step-count {
+      font-size: 1rem;
+      font-weight: 600;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .steps-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      min-height: 0;
+      flex: 1;
+      overflow: hidden;
+      justify-content: flex-start;
+    }
+
+    .step-item {
+      display: grid;
+      grid-template-columns: 32px minmax(0, 1fr) auto;
+      align-items: center;
+      gap: 12px;
+      padding: 10px 14px;
+      background: var(--surface-elevated);
+      border: 1px solid rgba(148, 163, 184, 0.14);
+      border-radius: 10px;
+      font-size: clamp(1.05rem, 1.45vw, 1.35rem);
+      line-height: 1.25;
+    }
+
+    .step-item.compact {
+      padding: 7px 12px;
+      font-size: clamp(0.95rem, 1.25vw, 1.15rem);
+    }
+
+    .step-icon {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 28px;
+      height: 28px;
+      border-radius: 999px;
+      font-weight: 800;
+      font-size: 1rem;
+    }
+
+    .step-icon.ok {
+      background: rgba(52, 211, 153, 0.18);
+      color: var(--ok);
+    }
+
+    .step-icon.fail {
+      background: rgba(248, 113, 113, 0.2);
+      color: var(--fail);
+    }
+
+    .step-text {
+      font-weight: 600;
+      color: var(--ink);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .step-ms {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-variant-numeric: tabular-nums;
+      font-size: 0.92em;
+      font-weight: 600;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    .steps-empty {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--muted);
+      font-size: clamp(1.1rem, 1.6vw, 1.4rem);
+      text-align: center;
+    }
+
+    .summary-bar {
+      margin-top: 14px;
+      padding: 12px 16px;
+      border-radius: 10px;
+      font-size: clamp(1rem, 1.4vw, 1.3rem);
+      font-weight: 700;
+      flex-shrink: 0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .summary-bar.done {
+      background: rgba(16, 185, 129, 0.16);
+      border: 1px solid #34d399;
+      color: #d1fae5;
+    }
+
+    .summary-bar.cancelled {
+      background: rgba(245, 158, 11, 0.16);
+      border: 1px solid #fbbf24;
+      color: #fef3c7;
+    }
+
+    .summary-bar.failed {
+      background: rgba(239, 68, 68, 0.18);
+      border: 1px solid #f87171;
+      color: #fee2e2;
+    }
+
+    .metrics {
+      display: grid;
+      grid-template-rows: 1fr 1.25fr;
+      gap: 20px;
+      min-height: 0;
+    }
+
+    .metric-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 22px 26px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      min-height: 0;
+    }
+
+    .metric-label {
+      font-size: 1rem;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+
+    .metric-value {
+      font-variant-numeric: tabular-nums;
+      font-weight: 800;
+      line-height: 1;
+      letter-spacing: -0.03em;
+      align-self: flex-start;
+    }
+
+    .stopwatch-value {
+      font-size: clamp(3.4rem, 6.2vw, 5.8rem);
+      color: var(--ink);
+    }
+
+    .aicalls-value {
+      font-size: clamp(4.6rem, 9.2vw, 8.2rem);
+      color: #a5b4fc;
+    }
+
+    .aicalls-value.zero-replay {
+      color: var(--ok);
+    }
+
+    .metric-sub {
+      font-size: clamp(0.95rem, 1.25vw, 1.15rem);
+      color: var(--muted);
+      font-weight: 500;
+    }
+
+    .footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 20px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px 28px;
+    }
+
+    .comparison {
+      font-size: clamp(1.15rem, 1.8vw, 1.6rem);
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .comparison.empty {
+      color: var(--muted);
+      font-weight: 500;
+    }
+
+    .live-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.9rem;
+      font-weight: 600;
+      color: var(--muted);
+      flex-shrink: 0;
+    }
+
+    .live-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 999px;
+      background: var(--ok);
+    }
+
+    .live-dot.offline {
+      background: var(--warn-accent);
+    }
+  </style>
+</head>
+<body>
+  <div class="layout">
+    <header class="header">
+      <div class="goal-wrap">
+        <div class="eyebrow">Current Task</div>
+        <h1 id="goal" class="goal idle">Waiting for a task…</h1>
+      </div>
+      <div class="badges">
+        <span id="mode-badge" class="badge hidden"></span>
+        <span id="channel-badge" class="badge badge-channel hidden"></span>
+        <span id="status-badge" class="badge hidden"></span>
+      </div>
+    </header>
+
+    <section id="approval-banner" class="approval-banner hidden" role="alert">
+      <span class="approval-pill">Waiting for approval</span>
+      <span id="approval-text" class="approval-text"></span>
+    </section>
+
+    <main class="main">
+      <section class="card" aria-label="Steps">
+        <div class="card-title-row">
+          <span class="card-title">Steps</span>
+          <span id="step-count" class="step-count">0 steps</span>
+        </div>
+        <div id="steps-empty" class="steps-empty">Steps will appear here live as the browser acts.</div>
+        <ul id="steps-list" class="steps-list hidden"></ul>
+        <div id="summary-bar" class="summary-bar hidden"></div>
+      </section>
+
+      <aside class="metrics" aria-label="Live metrics">
+        <div class="metric-card">
+          <div class="metric-label">Elapsed</div>
+          <div id="stopwatch" class="metric-value stopwatch-value">0.0 s</div>
+          <div id="stopwatch-sub" class="metric-sub">Idle</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">AI Calls</div>
+          <div id="ai-calls" class="metric-value aicalls-value">0</div>
+          <div id="ai-calls-sub" class="metric-sub">Model decisions this run</div>
+        </div>
+      </aside>
+    </main>
+
+    <footer class="footer">
+      <div id="comparison" class="comparison empty">Run comparison will appear once runs complete</div>
+      <div class="live-pill">
+        <span id="live-dot" class="live-dot"></span>
+        <span id="live-text">Live</span>
+      </div>
+    </footer>
+  </div>
+
+  <script>
+    (function () {
+      const CHANNEL_LABELS = {
+        phone: "Phone call",
+        telegram: "Telegram",
+        terminal: "Terminal",
+      };
+
+      const MODE_LABELS = {
+        ai: "AI run",
+        replay: "Replay",
+      };
+
+      const STATUS_LABELS = {
+        done: "Done",
+        cancelled: "Cancelled",
+        failed: "Failed",
+      };
+
+      const elGoal = document.getElementById("goal");
+      const elModeBadge = document.getElementById("mode-badge");
+      const elChannelBadge = document.getElementById("channel-badge");
+      const elStatusBadge = document.getElementById("status-badge");
+      const elApprovalBanner = document.getElementById("approval-banner");
+      const elApprovalText = document.getElementById("approval-text");
+      const elStepCount = document.getElementById("step-count");
+      const elStepsEmpty = document.getElementById("steps-empty");
+      const elStepsList = document.getElementById("steps-list");
+      const elSummaryBar = document.getElementById("summary-bar");
+      const elStopwatch = document.getElementById("stopwatch");
+      const elStopwatchSub = document.getElementById("stopwatch-sub");
+      const elAiCalls = document.getElementById("ai-calls");
+      const elAiCallsSub = document.getElementById("ai-calls-sub");
+      const elComparison = document.getElementById("comparison");
+      const elLiveDot = document.getElementById("live-dot");
+      const elLiveText = document.getElementById("live-text");
+
+      let state = { current: null, lastAiRun: null, lastReplay: null };
+      let fetchSeq = 0;
+
+      function formatSeconds(ms) {
+        const clamped = Math.max(0, ms);
+        return (clamped / 1000).toFixed(1) + " s";
+      }
+
+      function formatAiCalls(count) {
+        return count + (count === 1 ? " AI call" : " AI calls");
+      }
+
+      function updateStopwatch() {
+        const cur = state.current;
+        if (!cur) {
+          elStopwatch.textContent = "0.0 s";
+          elStopwatchSub.textContent = "Idle";
+          return;
+        }
+        if (cur.finished) {
+          elStopwatch.textContent = formatSeconds(cur.finished.ms);
+          elStopwatchSub.textContent = "Final duration";
+          return;
+        }
+        const elapsed = Date.now() - cur.startedAt;
+        elStopwatch.textContent = formatSeconds(elapsed);
+        elStopwatchSub.textContent = cur.waitingFor ? "Running (waiting for approval)" : "Running";
+      }
+
+      function renderFooter() {
+        const ai = state.lastAiRun;
+        const rep = state.lastReplay;
+        if (!ai && !rep) {
+          elComparison.textContent = "Run comparison will appear once runs complete";
+          elComparison.classList.add("empty");
+          return;
+        }
+        elComparison.classList.remove("empty");
+        const aiPart = ai
+          ? "First run " + formatSeconds(ai.ms) + ", " + formatAiCalls(ai.aiCalls)
+          : "First run —";
+        const repPart = rep
+          ? "Replay " + formatSeconds(rep.ms) + ", " + formatAiCalls(rep.aiCalls)
+          : "Replay —";
+        elComparison.textContent = aiPart + " · " + repPart;
+      }
+
+      function render() {
+        const cur = state.current;
+
+        if (!cur) {
+          elGoal.textContent = "Waiting for a task…";
+          elGoal.classList.add("idle");
+          elModeBadge.classList.add("hidden");
+          elChannelBadge.classList.add("hidden");
+          elStatusBadge.classList.add("hidden");
+          elApprovalBanner.classList.add("hidden");
+          elStepCount.textContent = "0 steps";
+          elStepsList.classList.add("hidden");
+          elStepsEmpty.classList.remove("hidden");
+          elSummaryBar.classList.add("hidden");
+          elAiCalls.textContent = "0";
+          elAiCalls.classList.remove("zero-replay");
+          elAiCallsSub.textContent = "Model decisions this run";
+          updateStopwatch();
+          renderFooter();
+          return;
+        }
+
+        elGoal.textContent = cur.goal;
+        elGoal.classList.remove("idle");
+
+        elModeBadge.textContent = MODE_LABELS[cur.mode] || cur.mode;
+        elModeBadge.className = "badge " + (cur.mode === "replay" ? "badge-replay" : "badge-ai");
+
+        elChannelBadge.textContent = CHANNEL_LABELS[cur.channel] || cur.channel;
+        elChannelBadge.classList.remove("hidden");
+
+        if (cur.finished) {
+          elStatusBadge.textContent = STATUS_LABELS[cur.finished.status] || cur.finished.status;
+          elStatusBadge.className = "badge badge-status-" + cur.finished.status;
+        } else {
+          elStatusBadge.classList.add("hidden");
+        }
+
+        if (cur.waitingFor) {
+          elApprovalText.textContent = cur.waitingFor;
+          elApprovalBanner.classList.remove("hidden");
+        } else {
+          elApprovalBanner.classList.add("hidden");
+        }
+
+        const totalSteps = cur.steps.length;
+        elStepCount.textContent = totalSteps + (totalSteps === 1 ? " step" : " steps");
+
+        if (totalSteps === 0) {
+          elStepsList.classList.add("hidden");
+          elStepsEmpty.textContent = cur.finished
+            ? "No browser steps were recorded."
+            : "Starting browser steps…";
+          elStepsEmpty.classList.remove("hidden");
+        } else {
+          elStepsEmpty.classList.add("hidden");
+          elStepsList.classList.remove("hidden");
+          elStepsList.textContent = "";
+
+          const maxVisible = cur.waitingFor ? 8 : 10;
+          const visibleSteps = totalSteps > maxVisible ? cur.steps.slice(totalSteps - maxVisible) : cur.steps;
+          const useCompact = visibleSteps.length >= 7;
+
+          for (const step of visibleSteps) {
+            const li = document.createElement("li");
+            li.className = "step-item" + (useCompact ? " compact" : "");
+
+            const icon = document.createElement("span");
+            icon.className = "step-icon " + (step.ok ? "ok" : "fail");
+            icon.textContent = step.ok ? "✓" : "✗";
+
+            const text = document.createElement("span");
+            text.className = "step-text";
+            text.textContent = step.text;
+
+            const ms = document.createElement("span");
+            ms.className = "step-ms";
+            ms.textContent = step.ms + " ms";
+
+            li.appendChild(icon);
+            li.appendChild(text);
+            li.appendChild(ms);
+            elStepsList.appendChild(li);
+          }
+        }
+
+        if (cur.finished) {
+          elSummaryBar.textContent = cur.finished.summary;
+          elSummaryBar.className = "summary-bar " + cur.finished.status;
+        } else {
+          elSummaryBar.classList.add("hidden");
+        }
+
+        elAiCalls.textContent = String(cur.aiCalls);
+        if (cur.mode === "replay" && cur.aiCalls === 0) {
+          elAiCalls.classList.add("zero-replay");
+          elAiCallsSub.textContent = "Zero AI calls — deterministic replay";
+        } else {
+          elAiCalls.classList.remove("zero-replay");
+          elAiCallsSub.textContent = "Model decisions this run";
+        }
+
+        updateStopwatch();
+        renderFooter();
+      }
+
+      async function refreshState() {
+        const seq = ++fetchSeq;
+        try {
+          const res = await fetch("/state", { cache: "no-store" });
+          if (!res.ok) return;
+          const next = await res.json();
+          if (seq === fetchSeq) {
+            state = next;
+            render();
+          }
+        } catch {
+          // Ignore transient errors while reconnecting
+        }
+      }
+
+      function connect() {
+        const source = new EventSource("/events");
+        source.onopen = function () {
+          elLiveDot.classList.remove("offline");
+          elLiveText.textContent = "Live";
+          refreshState();
+        };
+        source.onmessage = function () {
+          refreshState();
+        };
+        source.onerror = function () {
+          elLiveDot.classList.add("offline");
+          elLiveText.textContent = "Reconnecting…";
+        };
+      }
+
+      refreshState();
+      connect();
+      setInterval(updateStopwatch, 50);
+    })();
+  </script>
+</body>
+</html>
