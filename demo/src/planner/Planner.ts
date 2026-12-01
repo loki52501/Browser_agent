@@ -23,7 +23,7 @@ export const SYSTEM_PROMPT = [
   "You are given the user's goal, their saved details, the page's address, and a list of the page's controls.",
   "Reply with the steps to take on this page only, in order, copying each control's role and name exactly as listed.",
   "Never invent a control.",
-  'Use "fill" for text boxes, "select" for drop-downs with the option\'s visible text, and "click" for links and buttons, with an empty value for a click.',
+  'Use "fill" for text boxes, "select" on the combobox control with the option\'s visible text as value (never click an option directly), and "click" for links and buttons, with an empty value for a click.',
   'Use the saved details when the goal refers to them, for example "my office".',
   "When the page shows the order is confirmed, set done to true and summarise the result in one sentence including the order number if shown.",
   'If the goal cannot be met from this page, set done to true and begin the summary with "Could not".',
@@ -64,7 +64,9 @@ function formatStep(step: Step): string {
 export function buildPrompt(input: PlanInput): string {
   const controls =
     input.snapshot.elements.length > 0
-      ? input.snapshot.elements.map((e) => `${e.role} "${e.name}"`).join("\n")
+      ? input.snapshot.elements
+          .map((e) => (e.role === "option" ? `  (option: "${e.name}")` : `${e.role} "${e.name}"`))
+          .join("\n")
       : "none";
   const alreadyDone =
     input.done.length > 0

@@ -762,7 +762,7 @@ export function startShop(
         <a class="btn btn-secondary" href="/">Continue shopping</a>
       </div>
     `;
-    res.type("html").send(renderPage("Order confirmed", body, session.cart.length));
+    res.type("html").send(renderPage(`Order confirmed (${orderNumber})`, body, session.cart.length));
   });
 
   const handleReset = (req: Request, res: Response) => {

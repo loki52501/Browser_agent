@@ -1,7 +1,8 @@
 import type { PageElement, Step } from "../types";
 
-const AT_FIRST_RE = /^\s*(@e\d+)\s+\[([^\]]+)\]\s+"((?:\\.|[^"\\])*)"(?:\s|$)/;
-const DASH_RE = /^\s*-\s+([A-Za-z0-9_-]+)\s+"((?:\\.|[^"\\])*)"(?:\s+.*?)?\[ref=@?(e\d+)\](?:\s|$)/;
+const AT_FIRST_RE = /^\s*(@e\d+)\s+\[([^\]]+)\]\s+"((?:\\.|[^"\\])*)"(?:\s|:|$)/;
+const DASH_RE = /^\s*-\s+([A-Za-z0-9_-]+)\s+"((?:\\.|[^"\\])*)"[^\r\n]*\[[^\]]*\bref=@?(e\d+)\b[^\]]*\]/;
+const OPTION_NO_REF_RE = /^\s*-\s+(option)\s+"((?:\\.|[^"\\])*)"(?:\s|:|$)/;
 
 function unescapeName(raw: string): string {
   return raw.replace(/\\(["\\])/g, "$1");
@@ -27,6 +28,16 @@ export function parseSnapshot(text: string): PageElement[] {
         role: dashMatch[1],
         name: unescapeName(dashMatch[2]),
       });
+      continue;
+    }
+
+    const optMatch = OPTION_NO_REF_RE.exec(line);
+    if (optMatch) {
+      elements.push({
+        ref: "",
+        role: optMatch[1],
+        name: unescapeName(optMatch[2]),
+      });
     }
   }
   return elements;
@@ -36,7 +47,7 @@ export function resolveStep(
   elements: PageElement[],
   step: Step,
 ): { ref: string } | { error: string } {
-  const matches = elements.filter((el) => el.role === step.role && el.name === step.name);
+  const matches = elements.filter((el) => el.ref && el.role === step.role && el.name === step.name);
   if (matches.length === 0) {
     return { error: `not found: ${step.role} "${step.name}"` };
   }

@@ -19,3 +19,11 @@ Verified against `agent-browser 0.45.0` (`npm install -g agent-browser@0.45.0`):
   - `select` documents `select <selector> [--by value|label] [--] <value...>` and also accepts trailing `--by value` / `--by label` (as shown in its example `agent-browser select "#idx" 1 --by value`).
   - `fill` clears the field before entering text and accepts `--` before literal values that look like flags.
   - Global flags (`--session`, `--profile`, `--executable-path`, `--headed`) go before the subcommand.
+
+## Measured Timings
+
+### Task 5: Live AI Smoke (`npm run smoke -- --ai`)
+
+- **Total time (including approval wait):** 45.1 s (45,070 ms; ~13.4 s waiting for terminal approval)
+- **AI calls:** 6 (avg 2.36 s/call; zero retries)
+- **Result:** `done` — Order `WC-706787` confirmed for Grade-A English Willow Bat (Short Handle), shipping to 42 MG Road, Bengaluru 560001.

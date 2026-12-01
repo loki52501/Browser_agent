@@ -34,6 +34,36 @@ describe("parseSnapshot", () => {
       { ref: "@e11", role: "textbox", name: "Full name" },
     ]);
   });
+  it("handles comma-separated bracket attributes, trailing colons, and option lines", () => {
+    const text = [
+      '- heading "Grade-A English Willow Bat" [level=1, ref=e2]',
+      '- combobox "Size" [expanded=false, ref=e5]: Short Handle (SH)',
+      '  - option "Short Handle (SH)" [selected, ref=e7]',
+      '  - option "Long Handle (LH)" [ref=e8]',
+      '  - option "Harrow"',
+      '- button "Add to cart" [ref=e6]',
+    ].join("\n");
+    const parsed = parseSnapshot(text);
+    expect(parsed).toEqual([
+      { ref: "@e2", role: "heading", name: "Grade-A English Willow Bat" },
+      { ref: "@e5", role: "combobox", name: "Size" },
+      { ref: "@e7", role: "option", name: "Short Handle (SH)" },
+      { ref: "@e8", role: "option", name: "Long Handle (LH)" },
+      { ref: "", role: "option", name: "Harrow" },
+      { ref: "@e6", role: "button", name: "Add to cart" },
+    ]);
+    expect(
+      resolveStep(parsed, {
+        action: "select",
+        role: "combobox",
+        name: "Size",
+        value: "Short Handle (SH)",
+      }),
+    ).toEqual({ ref: "@e5" });
+    expect(
+      resolveStep(parsed, { action: "click", role: "option", name: "Harrow" }),
+    ).toEqual({ error: 'not found: option "Harrow"' });
+  });
 });
 
 describe("resolveStep", () => {
