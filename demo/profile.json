@@ -1,0 +1,14 @@
+{
+  "name": "Asha Rao",
+  "phone": "+91 98765 43210",
+  "office": {
+    "address": "42 MG Road",
+    "city": "Bengaluru",
+    "postalCode": "560001"
+  },
+  "home": {
+    "address": "7 Lake View",
+    "city": "Bengaluru",
+    "postalCode": "560034"
+  }
+}
