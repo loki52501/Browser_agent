@@ -417,3 +417,23 @@ None of these blocks phase 0.
 **Screen recordings** **(owner)**. Every task and every helper browser records its own video with agent-browser's `record start` / `record stop`, and the video's path is stored with the task in Postgres. The panel shows the recording next to that run's steps and timeline, so the owner can scrub to the moment something went wrong. The app keeps the videos of the last 50 runs and deletes older ones automatically **(owner)**. Recording pauses during hand-offs and on pages with money in play, and resumes after, so login and card screens are never stored **(owner)**. Built in phase 1 **(owner)**.
 
 **A control center** **(owner)**. The panel grows into a control center: run history with search, filters and recordings; live helper cards; approval and scope settings; site tools and pattern skills with their verifier verdicts; model and effort per role, helper limits and time budgets; cost and time per task; the memory and site-notes editor; start, stop and cancel. It gets its own short design pass (screens and options) after phase 0, before it is built **(owner)**.
+
+## 16. Added on 2 December 2026: third-party software to finish sooner
+
+The owner asked to rewrite the remaining plan so that ready-made software replaces custom code wherever it saves time **(owner)**. Our own code stays where it is the product: the gate, the four primitives, site tools and the verifier. Approved by the owner, including Langfuse and react-admin **(owner)**:
+
+| Part | Adopted | What it replaces |
+|---|---|---|
+| Helper queue, concurrency limits, retries, timed jobs (recording clean-up, stale-tool checks) | **pg-boss** (Postgres job queue in the existing database) | a custom queue and scheduler |
+| Ad and tracker blocking in helper browsers | **uBlock Origin Lite**, loaded with agent-browser `--extension` | §5.3's maintained domain list and `network route` blocking |
+| Live helper thumbnails | agent-browser `stream enable` (live stream per session) | screenshot polling |
+| Recordings (§15) | agent-browser `record`, clean-up by a pg-boss job | — |
+| Data tools (§8.2) | agent-browser saved flows | — |
+| Sandbox for readers and act scripts (§8.4) | **quickjs-emscripten** | — |
+| Cost, time and trace views | **Langfuse, self-hosted in Docker** beside Postgres; model calls traced through its OpenTelemetry integration | custom charts and trace screens in the control center |
+| Control center screens (run history, filters, site tools, pattern skills, settings, memory editor) | **react-admin**, themed in the warm minimal style, over a small REST API on the existing Express server; live views (browser streams, helper cards, recordings) stay our own components inside it | hand-built panel pages |
+| Orchestration | **kept: the existing runner** (LangGraph considered and declined by the owner: the runner's persistence already works and is tested, and the open bug sat in the browser layer) | — |
+
+Also from the live check of phase 0: **one browser session takes one command at a time**. The engine queues commands per session; different sessions (lead, helpers) run in parallel; sessions are never shared between agents.
+
+**New order:** probe fix, then merge phase 0 → phase 1 (primitives, page view, pattern skills, recordings, uBlock Lite) → phase 2 (helpers as pg-boss jobs, lead tools, live helper streams) → phase 3 (site tools, verifier, repair) → control center (react-admin and Langfuse, after its short design pass) → benchmark and tuning.
