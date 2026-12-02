@@ -31,6 +31,7 @@ import type {
   FinishClaim,
   GateDecisionRecord,
   GateFacts,
+  ProbeStatus,
   HandoffOutcome,
   HandoffRecord,
   PageSignature,
@@ -96,6 +97,41 @@ const PAGE_FACTS_TIMEOUT_MS = 1_500;
 const TARGET_FACTS_TIMEOUT_MS = 2_000;
 const SCOPE_WAIT_MS = 5_000;
 
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** Runs a probe and reports how it went; `value` is null unless status is "ok". */
+async function probeWithStatus<T>(
+  fn: () => Promise<T | null>,
+  ms: number
+): Promise<{ value: T | null; status: ProbeStatus; error?: string }> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  type Result = { value: T | null; status: ProbeStatus; error?: string };
+  try {
+    return await Promise.race<Result>([
+      Promise.resolve()
+        .then(fn)
+        .then(
+          (value): Result =>
+            value === null || value === undefined
+              ? { value: null, status: "error", error: "no result" }
+              : { value, status: "ok" },
+          (err: unknown): Result => ({
+            value: null,
+            status: "error",
+            error: errorText(err),
+          })
+        ),
+      new Promise<Result>((resolve) => {
+        timer = setTimeout(() => resolve({ value: null, status: "timeout" }), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 /** Runs a probe and gives `null` on any error or when it takes longer than `ms`. */
 async function probeOrNull<T>(
   fn: () => Promise<T | null>,
@@ -143,6 +179,8 @@ export interface TaskRunnerDeps {
    * new tasks are not classified and keep the stored default scope ("action").
    */
   scopeModel?: string;
+  /** Diagnostic log line sink (probe failures, background scope errors). Defaults to silent. */
+  log?: (line: string) => void;
 }
 
 interface WaiterEntry<T> {
@@ -454,6 +492,7 @@ export class TaskRunner implements Runner {
   private readonly onAfterTaskFinished?: (taskId: string) => void | Promise<void>;
   private readonly now: () => Date;
   private readonly scopeModel?: string;
+  private readonly log: (line: string) => void;
 
   /** Pending scope work per task: the start-of-task classification, then any owner upgrades. */
   private readonly scopeWork = new Map<string, Promise<void>>();
@@ -492,6 +531,7 @@ export class TaskRunner implements Runner {
     this.onAfterTaskFinished = deps.onAfterTaskFinished;
     this.now = deps.now ?? (() => new Date());
     this.scopeModel = deps.scopeModel;
+    this.log = deps.log ?? (() => undefined);
   }
 
   onEvent(cb: (event: TaskEvent) => void): () => void {
@@ -909,7 +949,8 @@ export class TaskRunner implements Runner {
 
     // Bounded: the runner lock is held here. A slow upgrade keeps going in the
     // background and currentScope() waits for it at the next gated step.
-    const upgrade = this.queueOwnerScopeUpgrade(task.id, trimmed);
+    // The question goes with the reply so a bare "yes" can approve going ahead.
+    const upgrade = this.queueOwnerScopeUpgrade(task.id, trimmed, task.pendingQuestion);
     await probeOrNull(() => upgrade.then(() => null), SCOPE_WAIT_MS);
 
     const waiter =
@@ -934,7 +975,9 @@ export class TaskRunner implements Runner {
           await this.store.tasks.updateScope(task.id, decision.scope);
         }
       })
-      .catch(() => undefined);
+      .catch((err: unknown) => {
+        this.log(`[scope] task ${task.id}: classification not stored: ${errorText(err)}`);
+      });
     this.scopeWork.set(task.id, work);
   }
 
@@ -942,7 +985,11 @@ export class TaskRunner implements Runner {
    * In a look-up task, re-classifies the owner's message; only a confident
    * "action" upgrades the task. Runs after any pending scope work for the task.
    */
-  private queueOwnerScopeUpgrade(taskId: string, ownerText: string): Promise<void> {
+  private queueOwnerScopeUpgrade(
+    taskId: string,
+    ownerText: string,
+    question: string | null = null
+  ): Promise<void> {
     const prior = this.scopeWork.get(taskId) ?? Promise.resolve();
     const work = prior
       .then(async () => {
@@ -950,12 +997,15 @@ export class TaskRunner implements Runner {
         if (!task || task.scope !== "lookup") return;
         const decision = await classifyScope(this.llm, ownerText, {
           model: this.scopeModel,
+          question,
         });
         if (decision.scope === "action" && decision.confident) {
           await this.store.tasks.updateScope(taskId, "action");
         }
       })
-      .catch(() => undefined);
+      .catch((err: unknown) => {
+        this.log(`[scope] task ${taskId}: owner upgrade not stored: ${errorText(err)}`);
+      });
     this.scopeWork.set(taskId, work);
     return work;
   }
@@ -974,15 +1024,30 @@ export class TaskRunner implements Runner {
   private async collectGateFacts(step: Step): Promise<GateFacts | undefined> {
     if (step.action !== "click") return undefined;
     const engine = this.engine;
+    const skipped = { value: null, status: "skipped" as const };
+    const started = Date.now();
     const [page, target] = await Promise.all([
       engine.pageFacts
-        ? probeOrNull(() => engine.pageFacts!(), PAGE_FACTS_TIMEOUT_MS)
-        : Promise.resolve(null),
+        ? probeWithStatus(() => engine.pageFacts!(), PAGE_FACTS_TIMEOUT_MS)
+        : Promise.resolve(skipped),
       engine.describeTarget
-        ? probeOrNull(() => engine.describeTarget!(step), TARGET_FACTS_TIMEOUT_MS)
-        : Promise.resolve(null),
+        ? probeWithStatus(() => engine.describeTarget!(step), TARGET_FACTS_TIMEOUT_MS)
+        : Promise.resolve(skipped),
     ]);
-    return { session: "lead", target, page };
+    const ms = Date.now() - started;
+    for (const [part, res] of [["page", page], ["target", target]] as const) {
+      if (res.status === "timeout" || res.status === "error") {
+        this.log(
+          `[gate] ${part} probe ${res.status}${res.error ? ` (${res.error})` : ""} for ${formatStepText(step)}; the gate relaxes nothing from it`
+        );
+      }
+    }
+    return {
+      session: "lead",
+      target: target.value,
+      page: page.value,
+      probes: { target: target.status, page: page.status, ms },
+    };
   }
 
   async resolveOneTapApproval(

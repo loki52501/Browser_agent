@@ -710,10 +710,19 @@ export interface PageFacts {
   moneyInPlay: boolean;
   moneySignals: string[];
 }
+/** How a gate probe went: "skipped" when the engine has no such probe. */
+export type ProbeStatus = "ok" | "timeout" | "error" | "skipped";
+export interface GateProbeInfo {
+  target: ProbeStatus;
+  page: ProbeStatus;
+  /** Wall time for both probes (they run in parallel). */
+  ms: number;
+}
 export interface GateFacts {
   session: SessionKind;
   target: TargetFacts | null;
   page: PageFacts | null;
+  probes?: GateProbeInfo;
 }
 export type GateRule =
   | "legacy"
@@ -735,4 +744,7 @@ export interface GateDecisionRecord {
   moneyInPlay: boolean | null;
   moneySignals: string[];
   rule: GateRule;
+  targetProbe?: ProbeStatus;
+  pageProbe?: ProbeStatus;
+  probeMs?: number;
 }

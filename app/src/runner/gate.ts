@@ -230,6 +230,13 @@ export class DeterministicGate implements Gate {
         moneyInPlay: money,
         moneySignals: facts.page?.moneySignals ?? [],
         rule,
+        ...(facts.probes
+          ? {
+              targetProbe: facts.probes.target,
+              pageProbe: facts.probes.page,
+              probeMs: facts.probes.ms,
+            }
+          : {}),
       } satisfies GateDecisionRecord,
     });
     const none = (reason: string): StepClassification => ({

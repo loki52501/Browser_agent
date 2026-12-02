@@ -34,6 +34,7 @@ function setup(opts: {
   pageFacts?: PageFacts | null | Error;
   elements?: Array<{ ref: string; role: string; name: string }>;
   pageText?: string;
+  logs?: string[];
 }) {
   const store = new FakeStore();
   const engine = new FakeEngine({
@@ -63,6 +64,7 @@ function setup(opts: {
     allowRealWeb: false,
     gate: new DeterministicGate({ shopUrl }),
     scopeModel: "scope-test-model",
+    log: opts.logs ? (line) => opts.logs!.push(line) : undefined,
   });
   return { store, engine, llm, runner };
 }
@@ -262,5 +264,74 @@ describe("runner gate facts and task scope", () => {
     // The lock is free again: other messages are handled.
     await runner.waitForIdle();
     expect((await store.tasks.get(taskId))?.scope).toBe("lookup");
+  }, 15_000);
+
+  it("a bare yes to a pending question is classified together with that question", async () => {
+    const { store, llm, runner } = setup({ pageFacts: plainPage });
+    llm.queueJsonData({ scope: "lookup", confident: true });
+    llm.queueToolCall("ask_user", { question: "It is $129. Shall I book it?" });
+    llm.queueJsonData({ scope: "action", confident: true });
+    llm.queueToolCall("finish", { status: "could_not", summary: "Stopped.", evidence: [] });
+    llm.queueJsonData({ verdict: "met", reason: "ok" });
+
+    const taskId = await startTask(runner, "How much is the Grade-A bat?");
+    await waitForCondition(async () => (await runner.status()).status === "waiting_user");
+    await waitForCondition(async () => (await store.tasks.get(taskId))?.scope === "lookup");
+
+    const res = await runner.submitMessage({ channel: "telegram", text: "yes" });
+    expect(res.action).toBe("answered_question");
+    await runner.waitForIdle();
+
+    const scopeRequests = llm.jsonRequests.filter((r) => r.schemaName === "task_scope");
+    expect(scopeRequests).toHaveLength(2);
+    expect(scopeRequests[1].prompt).toBe("Question: It is $129. Shall I book it?\nOwner's reply: yes");
+    expect((await store.tasks.get(taskId))?.scope).toBe("action");
+  });
+
+  it("records probe status and time, and logs a failed probe", async () => {
+    const logs: string[] = [];
+    const { store, llm, runner } = setup({
+      targetFacts: { "Pay now": new Error("probe boom") },
+      pageFacts: plainPage,
+      logs,
+    });
+    llm.queueJsonData({ scope: "action", confident: true });
+    llm.queueToolCall("act", { steps: [{ action: "click", role: "button", name: "Pay now" }] });
+
+    const taskId = await startTask(runner, "Pay for my order");
+    await waitForCondition(async () => (await runner.status()).status === "waiting_approval");
+
+    const approvals = store.snapshotState().approvals.filter((a) => a.taskId === taskId);
+    expect(approvals).toHaveLength(1);
+    expect(approvals[0].facts).toMatchObject({ targetProbe: "error", pageProbe: "ok" });
+    expect(typeof approvals[0].facts?.probeMs).toBe("number");
+    expect(logs.some((l) => l.includes("target probe error (probe boom)"))).toBe(true);
+    expect(logs.some((l) => l.includes("page probe"))).toBe(false);
+
+    await runner.cancelActive();
+    await runner.waitForIdle();
+  });
+
+  it("records a page probe timeout", async () => {
+    const logs: string[] = [];
+    const { store, engine, llm, runner } = setup({
+      targetFacts: { "Buy Now": buyNowTarget },
+      pageFacts: plainPage,
+      logs,
+    });
+    engine.pageFacts = () => new Promise<never>(() => undefined);
+    llm.queueJsonData({ scope: "action", confident: true });
+    llm.queueToolCall("act", { steps: [{ action: "click", role: "button", name: "Buy Now" }] });
+
+    const taskId = await startTask(runner, "Buy the Grade-A bat");
+    await waitForCondition(async () => (await runner.status()).status === "waiting_approval", 6_000);
+
+    const approvals = store.snapshotState().approvals.filter((a) => a.taskId === taskId);
+    expect(approvals[0].facts).toMatchObject({ targetProbe: "ok", pageProbe: "timeout", moneyInPlay: null });
+    expect(approvals[0].facts?.probeMs).toBeGreaterThanOrEqual(1_000);
+    expect(logs.some((l) => l.includes("page probe timeout"))).toBe(true);
+
+    await runner.cancelActive();
+    await runner.waitForIdle();
   }, 15_000);
 });
