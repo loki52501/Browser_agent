@@ -21,7 +21,18 @@ it.each([
   ["link opens a page (helper)", click("BUY TICKETS", "link"), facts("helper", target({ kind: "link", href: "/showtimes" })), false, null, false, "link-opens-page"],
   ["GET form opens a page", click("Go"), facts("lead", target({ kind: "get_submit", formMethod: "get" })), false, null, false, "get-form-opens-page"],
   ["POST Buy Now (lead)", click("Buy Now"), facts("lead", target({ kind: "post_submit", formMethod: "post" })), true, "full", false, "lead-word-list"],
-  ["script Buy tickets (lead)", click("Buy tickets"), facts("lead", target({})), true, "full", false, "lead-word-list"],
+  // Owner rule (2026-12-02): a plain "buy" that only starts the flow (showtimes, seat map) needs no approval; the real purchase page has money in play.
+  ["script Buy tickets (lead)", click("Buy tickets"), facts("lead", target({})), false, null, false, "buy-starts-flow"],
+  ["script Buy tickets for 4:45 PM showtime (lead)", click("Buy tickets for 4:45 PM showtime", "link"), facts("lead", target({})), false, null, false, "buy-starts-flow"],
+  ["script BUY TICKETS (lead)", click("BUY TICKETS"), facts("lead", target({})), false, null, false, "buy-starts-flow"],
+  ["script Buy tickets, money in play (lead)", click("Buy tickets"), facts("lead", target({}), true), true, "full", false, "money-in-play"],
+  ["script Buy now (lead)", click("Buy now"), facts("lead", target({})), true, "full", false, "lead-word-list"],
+  ["script Buy It Now (lead)", click("Buy It Now"), facts("lead", target({})), true, "full", false, "lead-word-list"],
+  ["script Buy with 1-Click (lead)", click("Buy with 1-Click"), facts("lead", target({})), true, "full", false, "lead-word-list"],
+  ["script Buy for $12.99 (lead)", click("Buy for $12.99"), facts("lead", target({})), true, "full", false, "lead-word-list"],
+  ["script Buy and pay (lead)", click("Buy and pay"), facts("lead", target({})), true, "full", false, "lead-word-list"],
+  ["failed probe: script Buy tickets (lead)", click("Buy tickets"), { session: "lead", target: target({}), page: null }, true, "full", false, "lead-word-list"],
+  ["unknown target: Buy tickets (lead)", click("Buy tickets"), facts("lead", target({ kind: "unknown" })), true, "full", false, "lead-word-list"],
   ["script Buy tickets (helper)", click("Buy tickets"), facts("helper", target({})), false, null, false, "helper-moves-through-site"],
   ["script Buy tickets, money in play (helper)", click("Buy tickets"), facts("helper", target({}), true), true, "full", false, "money-in-play"],
   ["Place order link, money in play", click("Place order", "link"), facts("lead", target({ kind: "link", href: "/order/place" }), true), true, "full", false, "money-in-play"],
@@ -67,6 +78,11 @@ it.each([
 it("keeps today's risky-address upgrade for the lead", () => {
   const res = gate.classifyStep(click("Apply"), sig({ pageType: "checkout" }), "https://shop.example/checkout", facts("lead", target({})));
   expect(res.level).toBe("full");
+});
+
+it("keeps a plain Buy gated on a checkout page or risky address", () => {
+  expect(gate.classifyStep(click("Buy tickets"), sig({ pageType: "checkout" }), PLAIN, facts("lead", target({}))).level).toBe("full");
+  expect(gate.classifyStep(click("Buy tickets"), sig(), "https://shop.example/checkout", facts("lead", target({}))).level).toBe("full");
 });
 
 it("ignores a payment_fields tag from page text once page facts say no money", () => {

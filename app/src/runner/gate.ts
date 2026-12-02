@@ -55,6 +55,21 @@ function isCommittingLabel(label: string): boolean {
   );
 }
 
+/**
+ * A plain "buy" ("Buy tickets", "BUY TICKETS for 4:45 PM") usually only starts
+ * a purchase flow. One-click wording or a price on the label is a purchase.
+ */
+const PLAIN_BUY_PATTERN = /\bbuy\b/i;
+const ONE_CLICK_BUY_PATTERN =
+  /\bbuy\s+(it\s+)?now\b|\b(1|one)[-\s]?click\b|\binstant(ly)?\b/i;
+
+/** True when "buy" is the label's only committing word and it reads as starting the flow. */
+function isPlainBuyLabel(label: string): boolean {
+  if (!PLAIN_BUY_PATTERN.test(label)) return false;
+  if (ONE_CLICK_BUY_PATTERN.test(label) || CURRENCY_AMOUNT_PATTERN.test(label)) return false;
+  return !isCommittingLabel(label.replace(/\bbuy\b/gi, " "));
+}
+
 function realHref(href: string | null): boolean {
   if (!href) return false;
   const h = href.trim();
@@ -335,6 +350,20 @@ export class DeterministicGate implements Gate {
       ...signature,
       tags: signature.tags.filter((t) => t !== "payment_fields"),
     };
+    // Owner rule: a plain "Buy tickets" on a page with no money in play only
+    // opens showtimes or a seat map. The real purchase page has card fields, a
+    // saved card or a checkout address, and still needs approval.
+    const checkoutish =
+      signature.pageType === "checkout" ||
+      signature.phase === "pay" ||
+      RISKY_URL_PATTERN.test(url) ||
+      RISKY_URL_PATTERN.test(signature.url);
+    if (!checkoutish && isPlainBuyLabel(label)) {
+      return decide(
+        "buy-starts-flow",
+        none(`"${label}" starts the ticket flow; no money is in play on this page`)
+      );
+    }
     return decide(
       "lead-word-list",
       this.classifyByWordList(label, leadSignature, url)

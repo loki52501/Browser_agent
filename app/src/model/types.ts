@@ -738,6 +738,7 @@ export type GateRule =
   | "helper-send"
   | "helper-destructive"
   | "helper-moves-through-site"
+  | "buy-starts-flow"
   | "lead-word-list";
 export interface GateDecisionRecord {
   session: SessionKind;
