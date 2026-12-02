@@ -411,3 +411,9 @@ None of these blocks phase 0.
 1. About 10 broad questions to measure with, in your own words (the builder can draft some for you to approve).
 2. Whether a helper may ever use a copy of your logged-in cookies for one site, for look-up only. This design says no for now.
 3. Which kinds of site get pattern skills after cinema ticketing (for example restaurant booking, flights, shopping).
+
+## 15. Added on 2 December 2026: screen recordings and a control center
+
+**Screen recordings** **(owner)**. Every task and every helper browser records its own video with agent-browser's `record start` / `record stop`, and the video's path is stored with the task in Postgres. The panel shows the recording next to that run's steps and timeline, so the owner can scrub to the moment something went wrong. The app keeps the videos of the last 50 runs and deletes older ones automatically **(owner)**. Recording pauses during hand-offs and on pages with money in play, and resumes after, so login and card screens are never stored **(owner)**. Built in phase 1 **(owner)**.
+
+**A control center** **(owner)**. The panel grows into a control center: run history with search, filters and recordings; live helper cards; approval and scope settings; site tools and pattern skills with their verifier verdicts; model and effort per role, helper limits and time budgets; cost and time per task; the memory and site-notes editor; start, stop and cancel. It gets its own short design pass (screens and options) after phase 0, before it is built **(owner)**.
