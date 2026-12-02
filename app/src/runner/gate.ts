@@ -34,11 +34,26 @@ const STANDALONE_CONFIRM_PATTERN = /^\s*confirm\s*$/i;
 const RISKY_URL_PATTERN =
   /\/(checkout|pay(ment)?|billing|order|account|security|password|delete|settings\/security)\b/i;
 
-const TOTAL_LINE_LABEL_PATTERN =
-  /\b(grand\s+total|order\s+total|total\s+due|amount\s+due|total|subtotal|price|amount)\b/i;
+/** Amount-line labels, strongest first: the amount the click will actually charge wins. */
+const TOTAL_LINE_LABEL_TIERS: readonly RegExp[] = [
+  /\b(grand\s+total|order\s+total|total\s+due|amount\s+due|total\s+to\s+pay)\b/i,
+  /\btotal\b/i,
+  /\b(subtotal|price|amount)\b/i,
+];
 
 const CURRENCY_AMOUNT_PATTERN =
   /(?:[$₹€£¥]\s?\d[\d,]*(?:\.\d{1,2})?|\b(?:USD|INR|EUR|GBP|CAD|AUD)\s+\d[\d,]*(?:\.\d{1,2})?)/i;
+
+/** Labels that commit something (money, a message, an account change): never relaxed by element kind alone. */
+function isCommittingLabel(label: string): boolean {
+  return (
+    FULL_LABEL_PATTERN.test(label) ||
+    STANDALONE_CONFIRM_PATTERN.test(label) ||
+    ONE_TAP_LABEL_PATTERN.test(label) ||
+    HELPER_SEND_PATTERN.test(label) ||
+    HELPER_DESTRUCTIVE_PATTERN.test(label)
+  );
+}
 
 function realHref(href: string | null): boolean {
   if (!href) return false;
@@ -127,11 +142,13 @@ export function extractReadableAmount(snapshot: Snapshot): string | null {
 export function extractAmountFromText(text: string): string | null {
   const lines = text.split(/\r?\n/);
 
-  for (const line of lines) {
-    if (!TOTAL_LINE_LABEL_PATTERN.test(line)) continue;
-    const match = line.match(CURRENCY_AMOUNT_PATTERN);
-    if (match) {
-      return match[0].trim();
+  for (const tier of TOTAL_LINE_LABEL_TIERS) {
+    for (const line of lines) {
+      if (!tier.test(line)) continue;
+      const match = line.match(CURRENCY_AMOUNT_PATTERN);
+      if (match) {
+        return match[0].trim();
+      }
     }
   }
 
@@ -239,17 +256,27 @@ export class DeterministicGate implements Gate {
       target.kind !== "unknown" &&
       target.kind !== "frame";
     const isLink = known && target.kind === "link" && realHref(target.href);
-    const isGetForm = known && target.kind === "get_submit";
+    // A GET form opens a page, but a committing label on one still goes through
+    // the word list: script may intercept the submit.
+    const isGetForm =
+      known && target.kind === "get_submit" && !isCommittingLabel(label);
     const opensPage = isLink || isGetForm;
 
     if (facts.page?.moneyInPlay) {
-      if (known && (target.kind === "toggle" || target.kind === "option")) {
+      // With money in play, only a plainly non-committing label may skip approval.
+      const commitsOrder =
+        FULL_LABEL_PATTERN.test(label) || STANDALONE_CONFIRM_PATTERN.test(label);
+      if (
+        known &&
+        (target.kind === "toggle" || target.kind === "option") &&
+        !commitsOrder
+      ) {
         return decide(
           "non-committing-control",
           none(`"${label}" only changes the view, not the order`)
         );
       }
-      if (isLink && !FULL_LABEL_PATTERN.test(label)) {
+      if (isLink && !commitsOrder && !AMBIGUOUS_COMMIT_PATTERN.test(label)) {
         return decide(
           "link-opens-page",
           none(`"${label}" opens another page`)

@@ -6,7 +6,7 @@ import type {
   Step,
   TargetFacts,
 } from "../src/model/types";
-import { DeterministicGate, labelNeedsFacts } from "../src/runner/gate";
+import { DeterministicGate, extractAmountFromText, labelNeedsFacts } from "../src/runner/gate";
 
 const gate = new DeterministicGate({});
 const PLAIN = "https://cinema.example/films/avengers";
@@ -39,6 +39,23 @@ it.each([
   ["unmatched target", click("Buy Now"), facts("helper", target({ matchedName: false })), true, "full", false, "lead-word-list"],
   ["hash link", click("Buy now", "link"), facts("lead", target({ kind: "link", href: "#" })), true, "full", false, "lead-word-list"],
   ["javascript link", click("Place order", "link"), facts("lead", target({ kind: "link", href: "javascript:void(0)" })), true, "full", false, "lead-word-list"],
+  // C1: a no-method form reads as script; a GET form never relaxes a committing label.
+  ["no-method form Place order (lead)", click("Place order"), facts("lead", target({ kind: "script" })), true, "full", false, "lead-word-list"],
+  ["no-method form Send message (lead)", click("Send message"), facts("lead", target({ kind: "script" })), true, "one_tap", false, "lead-word-list"],
+  ["GET form Place order (lead)", click("Place order"), facts("lead", target({ kind: "get_submit", formMethod: "get" })), true, "full", false, "lead-word-list"],
+  ["GET form Send message (lead)", click("Send message"), facts("lead", target({ kind: "get_submit", formMethod: "get" })), true, "one_tap", false, "lead-word-list"],
+  ["GET form Confirm (lead)", click("Confirm"), facts("lead", target({ kind: "get_submit", formMethod: "get" })), true, "full", false, "lead-word-list"],
+  ["GET form Send message (helper)", click("Send message"), facts("helper", target({ kind: "get_submit", formMethod: "get" })), true, "one_tap", false, "helper-send"],
+  ["GET form Delete (helper)", click("Delete"), facts("helper", target({ kind: "get_submit", formMethod: "get" })), true, "full", false, "helper-destructive"],
+  ["GET form Sign up (helper)", click("Sign up"), facts("helper", target({ kind: "get_submit", formMethod: "get" })), true, "one_tap", false, "helper-send"],
+  ["GET form Go (helper)", click("Go"), facts("helper", target({ kind: "get_submit", formMethod: "get" })), false, null, false, "get-form-opens-page"],
+  // I1: on a money page a link or toggle only escapes approval for a plainly non-committing label.
+  ["Confirm link, money in play", click("Confirm", "link"), facts("lead", target({ kind: "link", href: "/confirm" }), true), true, "full", false, "money-in-play"],
+  ["Continue link, money in play", click("Continue to payment", "link"), facts("lead", target({ kind: "link", href: "/pay" }), true), true, "full", false, "money-in-play"],
+  ["Complete link, money in play", click("Complete", "link"), facts("lead", target({ kind: "link", href: "/done" }), true), true, "full", false, "money-in-play"],
+  ["split button Place order ▾, money in play", click("Place order ▾"), facts("lead", target({ kind: "toggle" }), true), true, "full", false, "money-in-play"],
+  ["Confirm toggle, money in play", click("Confirm"), facts("lead", target({ kind: "toggle" }), true), true, "full", false, "money-in-play"],
+  ["Pay now option, money in play", click("Pay now", "radio"), facts("lead", target({ kind: "option" }), true), true, "full", false, "money-in-play"],
 ])("%s", (_l, step, f, needsApproval, level, refused, rule) => {
   const res = gate.classifyStep(step as Step, sig(), PLAIN, f as GateFacts);
   expect(res.needsApproval).toBe(needsApproval);
@@ -55,6 +72,17 @@ it("keeps today's risky-address upgrade for the lead", () => {
 it("ignores a payment_fields tag from page text once page facts say no money", () => {
   const res = gate.classifyStep(click("Continue"), sig({ tags: ["payment_fields"] }), PLAIN, facts("lead", target({})));
   expect(res.needsApproval).toBe(false);
+});
+
+it.each([
+  ["prefers the grand total over an earlier subtotal and price", "Price: $10.00\nSubtotal: $20.00\nShipping: $5.00\nGrand total: $25.00", "$25.00"],
+  ["prefers the order total over a later amount line", "Order total: $34.50\nAmount saved: $3.00", "$34.50"],
+  ["prefers amount due over a subtotal", "Subtotal: $90.00\nAmount due: $97.20", "$97.20"],
+  ["prefers a plain total over subtotal", "Subtotal: $90.00\nTotal: $97.20", "$97.20"],
+  ["falls back to subtotal/price", "Price: $12.00", "$12.00"],
+  ["falls back to any amount", "Two seats $30", "$30"],
+])("extractAmountFromText %s", (_l, text, want) => {
+  expect(extractAmountFromText(text)).toBe(want);
 });
 
 it("labelNeedsFacts", () => {
