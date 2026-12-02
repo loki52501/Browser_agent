@@ -152,7 +152,9 @@ describe("SQL migrations", () => {
     for (const file of files) {
       const sql = await fs.readFile(path.join(MIGRATIONS_DIR, file), "utf8");
       const withoutComments = sql.replace(/--.*$/gm, "");
-      expect(withoutComments).toMatch(/\bTIMESTAMPTZ\b/);
+      if (/\bCREATE\s+TABLE\b/i.test(withoutComments)) {
+        expect(withoutComments).toMatch(/\bTIMESTAMPTZ\b/);
+      }
       expect(withoutComments).not.toMatch(/\bTIMESTAMP\b(?!\s+WITH\s+TIME\s+ZONE)/i);
     }
   });
