@@ -1,0 +1,50 @@
+# Hand-off for the next session. Written 2026-12-02 14:55 PST. Read this first, then the files it points to.
+project: Agentic browser app (owner's personal browser agent), TypeScript/Node in app/, Postgres in Docker (container agent-app-pg, port 55432)
+owner_style: wants speed ("finish it asap"); approves designs before building; commit as you go on a feature branch; plain answers.
+
+read_first:
+  spec: docs/superpowers/specs/2026-12-02-lead-agent-helpers-site-tools-design.md   # approved; §15 recordings + control center, §16 third-party adoptions
+  base_spec: docs/superpowers/specs/2026-12-01-agent-app-design.md
+  phase0_plan: docs/superpowers/plans/2026-12-02-phase-0-gate-and-scope.md
+  ledger: .superpowers/sdd/2026-12-02-phase-0-gate-and-scope/progress.md   # git-ignored; every ruling, review result, deferred minor
+  reports: .superpowers/sdd/2026-12-02-phase-0-gate-and-scope/*-report.md
+
+git:
+  branch: feat/agent-app-phase-0   # from master 4ae7a69; do NOT merge until the probe fix (below) passes and the live re-check works
+  baseline_commits: [adfda05 track app+docs, 0fb8a5d warm minimalist panel]
+  phase0_commits: 0fb8a5d..8370ebc (gate facts, regression, engine probes, store scope/facts, scope classifier, runner wiring, final fixes)
+  docs_commits: [61161c7 spec §15, ef30e5c spec §16]
+  commit_trailer: "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
+  never_commit: demo/scripts/vapi-sync.ts (owner's earlier change), untracked root files (crates/, design.md, reports/, research_notes/, Cargo.toml, DESIGN.v1.md)
+
+phase0_status:
+  done: Tasks 1-6 built, task-reviewed, final whole-branch review (fable) fixed + re-reviewed; regex backtracking fix 8370ebc
+  live_check: app restarted on branch code (migration 004 applied to live DB). Avengers question → scope lookup, 0 approvals, 103 s (was 415 s, failed).
+  open_bug: target probe (engine.describeTarget) returned "no result" on 7/8 clicks (~500 ms each) on Fandango "Check Seats"; gate safely fell back to word rules and blocked seat-map clicks in look-up scope.
+  bug_evidence: probe steps run by hand sequentially work; leading cause = runner runs pageFacts and describeTarget in parallel on ONE agent-browser session (overlapping CLI commands) and a fresh snapshot takes 1.7-2.7 s on that page.
+  in_flight_when_written: subagent fixing it ("P1": per-session command queue in AgentBrowserEngine, reuse recent snapshot, reason codes targetProbeReason/pageProbeReason, failing live test on a 40-button fixture). Its report goes to .superpowers/sdd/2026-12-02-phase-0-gate-and-scope/p1-report.md and commits land on the branch. A new session cannot receive its message: check `git log 8370ebc..HEAD` and p1-report.md. If missing/incomplete, redo the fix.
+  next_steps:
+    - review the P1 fix (task review: spec + quality), fix loop if needed
+    - with owner OK: restart app (it runs as `npm start` in app/, no supervisor; check no active task first), re-run the Avengers question from the panel (POST http://127.0.0.1:4200/api/task {"goal": "..."}), confirm "Check Seats" clicks get targetProbe ok and no block
+    - then merge feat/agent-app-phase-0 into master (owner chose: keep branch until probe fix works, then merge)
+    - paused live task 09729820-31c2-4d41-9b70-93245db401b8 is waiting_user; its browser page was reset by an accidental diagnostic relaunch; cancel it (owner agreed re-run after fix)
+
+roadmap_after_merge:   # spec §16, owner-approved; estimate ~15-20 h total
+  - phase1: four primitives observe/reason/act/reinforce (click+type are kinds of act), compact page view (browser-use ideas §6), waiting after clicks + pattern skills as YAML in app/patterns/ (cinema-ticketing first, schema-checked with zod, YAML 1.2), recordings (agent-browser record, last 50 runs, pause on hand-offs/money pages), uBlock Origin Lite via --extension in helper sessions
+  - phase2: helpers as pg-boss jobs on our own runner (NOT LangGraph — owner declined), lead tools (web_search, read_page, start_helpers, message_helper, wait_for_helpers, stop_helper), per-session command queue rule, live helper streams (agent-browser stream enable)
+  - phase3: site tools (routes, data tools on agent-browser saved flows, readers + Playwright-style act scripts in quickjs-emscripten; page.evaluate excluded), verifier agent, repair/retire
+  - control_center: short design pass with owner first, then react-admin (warm minimal theme) over Express REST + Langfuse self-hosted in Docker
+  - benchmark: Avengers question 3x baseline vs 3x new + ~10 broad questions (ask owner for them)
+  process: one plan per phase (superpowers writing-plans), subagent-driven-development, sonnet/opus implementers, opus reviewers for safety code, fable final review
+
+environment_quirks:
+  - single-file vitest runs only work from PowerShell at F:\agentic_browser\app (capital F); Git Bash lowercase f: gives "Cannot read properties of undefined (reading 'config')"
+  - DB tests need $env:TEST_DATABASE_URL = DATABASE_URL line from app/.env (never print it); tests use their own schema
+  - live probe tests: $env:RUN_LIVE_BROWSER_TESTS='1' (opens Chrome)
+  - NEVER run agent-browser commands against session "agent-app" with different flags: it relaunches the owner's browser (happened once)
+  - known failures: test/phone.test.ts "retries unanswered outbound callback once..." (pre-existing, parked); store.test migration test may time out at 5 s under full-suite load
+  - don't run `npm run migrate` by hand; the app migrates on start
+
+other_done_this_session:
+  - panel restyled warm minimalist (Recursive font, linen/ink, saffron=needs you, sage=done, brick=failed)
+  - owner-facing approve.html and portal.html still old dark style (match later)
