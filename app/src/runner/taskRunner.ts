@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
-import type { Engine } from "../adapters/engine/Engine";
+import type { Engine, ProbeOptions, ProbeResult } from "../adapters/engine/Engine";
 import type {
   LlmAdapter,
   LlmCallResponse,
@@ -93,43 +93,65 @@ const OUTCOME_UNKNOWN_TEXT =
 
 const WAITER_POLL_MS = 50;
 
+// The probes share one browser session and run one after the other, target
+// first: worst case 4 s per click before the gate falls back to its word rules.
+const TARGET_FACTS_TIMEOUT_MS = 2_500;
 const PAGE_FACTS_TIMEOUT_MS = 1_500;
-const TARGET_FACTS_TIMEOUT_MS = 2_000;
 const SCOPE_WAIT_MS = 5_000;
 
 function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-/** Runs a probe and reports how it went; `value` is null unless status is "ok". */
+/**
+ * Runs a probe and reports how it went; `value` is null unless status is "ok".
+ * `reason` is the engine's code for a missing answer ("no-result" when it gave none);
+ * on timeout the probe is aborted so it sends no more browser commands.
+ */
 async function probeWithStatus<T>(
-  fn: () => Promise<T | null>,
+  fn: (opts: ProbeOptions) => Promise<ProbeResult<T>>,
   ms: number
-): Promise<{ value: T | null; status: ProbeStatus; error?: string }> {
+): Promise<{ value: T | null; status: ProbeStatus; reason?: string; error?: string }> {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  type Result = { value: T | null; status: ProbeStatus; error?: string };
+  const controller = new AbortController();
+  type Result = { value: T | null; status: ProbeStatus; reason?: string; error?: string };
   try {
     return await Promise.race<Result>([
       Promise.resolve()
-        .then(fn)
+        .then(() => fn({ signal: controller.signal }))
         .then(
-          (value): Result =>
-            value === null || value === undefined
-              ? { value: null, status: "error", error: "no result" }
-              : { value, status: "ok" },
+          (res): Result =>
+            res?.value === null || res?.value === undefined
+              ? {
+                  value: null,
+                  status: "error",
+                  reason: res?.reason ?? "no-result",
+                  error: res?.detail ? `${res?.reason ?? "no-result"}: ${res.detail}` : (res?.reason ?? "no result"),
+                }
+              : { value: res.value, status: "ok" },
           (err: unknown): Result => ({
             value: null,
             status: "error",
+            reason: "exception",
             error: errorText(err),
           })
         ),
       new Promise<Result>((resolve) => {
-        timer = setTimeout(() => resolve({ value: null, status: "timeout" }), ms);
+        timer = setTimeout(() => {
+          controller.abort();
+          resolve({ value: null, status: "timeout", reason: "timeout" });
+        }, ms);
       }),
     ]);
   } finally {
     if (timer) clearTimeout(timer);
   }
+}
+
+/** Wraps a plain null-or-value probe as a ProbeResult. */
+async function asProbeResult<T>(value: Promise<T | null>): Promise<ProbeResult<T>> {
+  const v = await value;
+  return v === null || v === undefined ? { value: null } : { value: v };
 }
 
 /** Runs a probe and gives `null` on any error or when it takes longer than `ms`. */
@@ -1020,33 +1042,46 @@ export class TaskRunner implements Runner {
     return task?.scope ?? "action";
   }
 
-  /** Page and target facts for a click (probed on every click); undefined for other steps. */
+  /**
+   * Page and target facts for a click (probed on every click); undefined for other steps.
+   * The probes share the browser session, so they run one after the other, target first.
+   */
   private async collectGateFacts(step: Step): Promise<GateFacts | undefined> {
     if (step.action !== "click") return undefined;
     const engine = this.engine;
     const skipped = { value: null, status: "skipped" as const };
     const started = Date.now();
-    const [page, target] = await Promise.all([
-      engine.pageFacts
-        ? probeWithStatus(() => engine.pageFacts!(), PAGE_FACTS_TIMEOUT_MS)
-        : Promise.resolve(skipped),
-      engine.describeTarget
-        ? probeWithStatus(() => engine.describeTarget!(step), TARGET_FACTS_TIMEOUT_MS)
-        : Promise.resolve(skipped),
-    ]);
+    const target = engine.probeTarget
+      ? await probeWithStatus((opts) => engine.probeTarget!(step, opts), TARGET_FACTS_TIMEOUT_MS)
+      : engine.describeTarget
+        ? await probeWithStatus(() => asProbeResult(engine.describeTarget!(step)), TARGET_FACTS_TIMEOUT_MS)
+        : skipped;
+    const page = engine.probePage
+      ? await probeWithStatus((opts) => engine.probePage!(opts), PAGE_FACTS_TIMEOUT_MS)
+      : engine.pageFacts
+        ? await probeWithStatus(() => asProbeResult(engine.pageFacts!()), PAGE_FACTS_TIMEOUT_MS)
+        : skipped;
     const ms = Date.now() - started;
-    for (const [part, res] of [["page", page], ["target", target]] as const) {
+    for (const [part, res] of [["target", target], ["page", page]] as const) {
       if (res.status === "timeout" || res.status === "error") {
         this.log(
           `[gate] ${part} probe ${res.status}${res.error ? ` (${res.error})` : ""} for ${formatStepText(step)}; the gate relaxes nothing from it`
         );
       }
     }
+    const targetReason = "reason" in target ? target.reason : undefined;
+    const pageReason = "reason" in page ? page.reason : undefined;
     return {
       session: "lead",
       target: target.value,
       page: page.value,
-      probes: { target: target.status, page: page.status, ms },
+      probes: {
+        target: target.status,
+        page: page.status,
+        ms,
+        ...(targetReason ? { targetReason } : {}),
+        ...(pageReason ? { pageReason } : {}),
+      },
     };
   }
 

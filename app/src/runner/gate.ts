@@ -235,6 +235,8 @@ export class DeterministicGate implements Gate {
               targetProbe: facts.probes.target,
               pageProbe: facts.probes.page,
               probeMs: facts.probes.ms,
+              ...(facts.probes.targetReason ? { targetProbeReason: facts.probes.targetReason } : {}),
+              ...(facts.probes.pageReason ? { pageProbeReason: facts.probes.pageReason } : {}),
             }
           : {}),
       } satisfies GateDecisionRecord,

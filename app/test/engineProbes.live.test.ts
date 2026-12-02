@@ -142,6 +142,41 @@ describe.skipIf(!process.env.RUN_LIVE_BROWSER_TESTS)("engine probes (live)", () 
     expect(await pageFactsOf("saved-card-mask.html")).toMatchObject({ moneyInPlay: true, moneySignals: ["saved card"] });
   }, 120_000);
 
+  it("describes one of 40 identical Check Seats buttons while the page is probed at the same time", async () => {
+    await openFixture("showtimes.html");
+    const timings: string[] = [];
+    for (const nth of [0, 7, 21, 39]) {
+      const step = { action: "click" as const, role: "button", name: "Check Seats", nth };
+      const started = Date.now();
+      const [page, target] = await Promise.all([
+        engine.probePage().then((r) => ({ ...r, ms: Date.now() - started })),
+        engine.probeTarget(step).then((r) => ({ ...r, ms: Date.now() - started })),
+      ]);
+      timings.push(
+        `nth=${nth} target=${target.value ? "ok" : `${target.reason}: ${target.detail ?? ""}`} ${target.ms}ms page=${page.value ? "ok" : page.reason} ${page.ms}ms`
+      );
+      expect({ nth, reason: target.reason, detail: target.detail }).toEqual({ nth, reason: undefined, detail: undefined });
+      expect(target.value).toMatchObject({ kind: "script", matchedName: true, region: "main" });
+      expect(page.value).toMatchObject({ moneyInPlay: false });
+    }
+    // An agent look just before the click: the probe reuses its refs.
+    await engine.snapshot({ includeScreenshot: false });
+    const started = Date.now();
+    const reused = await engine.probeTarget({ action: "click", role: "button", name: "Check Seats", nth: 3 });
+    timings.push(`after look: target=${reused.value ? "ok" : reused.reason} ${Date.now() - started}ms`);
+    expect(reused.value).toMatchObject({ kind: "script", matchedName: true });
+    console.log(`[showtimes probe timings]\n${timings.join("\n")}`);
+  }, 120_000);
+
+  it("clicks the zero-based nth of identical buttons", async () => {
+    await openFixture("showtimes.html");
+    for (const nth of [0, 5]) {
+      const [outcome] = await engine.act([{ action: "click", role: "button", name: "Check Seats", nth }]);
+      expect(outcome).toMatchObject({ ok: true });
+      expect((await run(["eval", "location.hash"])).stdout.trim().replace(/^"|"$/g, "")).toBe(`#seat-${nth}`);
+    }
+  }, 60_000);
+
   it("drops only top-level page chrome", async () => {
     expect((await pageFactsOf("saved-card-nested-header.html")).moneyInPlay).toBe(true);
     expect((await pageFactsOf("chrome-card.html")).moneyInPlay).toBe(false);

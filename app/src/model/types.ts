@@ -715,8 +715,12 @@ export type ProbeStatus = "ok" | "timeout" | "error" | "skipped";
 export interface GateProbeInfo {
   target: ProbeStatus;
   page: ProbeStatus;
-  /** Wall time for both probes (they run in parallel). */
+  /** Wall time for both probes (they run one after the other, target first). */
   ms: number;
+  /** Why the target probe gave no facts (engine reason code, or "timeout"). */
+  targetReason?: string;
+  /** Why the page probe gave no facts (engine reason code, or "timeout"). */
+  pageReason?: string;
 }
 export interface GateFacts {
   session: SessionKind;
@@ -747,4 +751,8 @@ export interface GateDecisionRecord {
   targetProbe?: ProbeStatus;
   pageProbe?: ProbeStatus;
   probeMs?: number;
+  /** Why the target probe gave no facts, e.g. "not-resolved", "no-box", "timeout". */
+  targetProbeReason?: string;
+  /** Why the page probe gave no facts, e.g. "eval-failed", "schema", "timeout". */
+  pageProbeReason?: string;
 }

@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import type { PageFacts, Snapshot, Step, StepOutcome, TargetFacts } from "../../model/types";
-import type { Engine, SnapshotOptions } from "./Engine";
+import type { Engine, ProbeOptions, ProbeResult, SnapshotOptions } from "./Engine";
 import { filterElementsByQuery, redactSnapshot } from "./redaction";
 import { PAGE_FACTS_PROBE, buildTargetProbe } from "./probes";
 import { parseSnapshot, resolveStep, type ParsedPageElement } from "./snapshotParser";
@@ -231,8 +231,28 @@ function parseBatchResults(stdout: string): BatchEntry[] | null {
   return null;
 }
 
-/** How long the describeTarget snapshot may be reused by act(). */
+/** How long the latest `snapshot -i` may be reused by describeTarget() and act(). */
 const PROBE_CACHE_MAX_AGE_MS = 5_000;
+const MAX_PROBE_DETAIL_CHARS = 200;
+
+/**
+ * One FIFO command chain per agent-browser session, shared by every engine in
+ * this process: one browser session takes one command at a time.
+ */
+const sessionQueues = new Map<string, Promise<void>>();
+
+function clipDetail(text: string): string {
+  const t = text.replace(/\s+/g, " ").trim();
+  return t.length > MAX_PROBE_DETAIL_CHARS ? `${t.slice(0, MAX_PROBE_DETAIL_CHARS)}...` : t;
+}
+
+function cliError(res: { code: number; stdout: string; stderr: string }): string {
+  return clipDetail(res.stderr.trim() || res.stdout.trim() || `exit code ${res.code}`);
+}
+
+function probeFail<T>(reason: string, detail?: string): ProbeResult<T> {
+  return detail ? { value: null, reason, detail: clipDetail(detail) } : { value: null, reason };
+}
 
 const TargetFactsSchema = z.object({
   kind: z.enum(["link", "get_submit", "post_submit", "script", "toggle", "option", "frame", "unknown"]),
@@ -272,6 +292,26 @@ function parseBox(raw: string): { x: number; y: number; width: number; height: n
   return { x, y, width, height };
 }
 
+/** Turns `eval` output into the probe's facts, or a reason code. */
+function parseProbeOutput<T>(
+  res: { code: number; stdout: string; stderr: string },
+  schema: z.ZodType<T>,
+): ProbeResult<T> {
+  if (res.code !== 0) return probeFail("eval-failed", cliError(res));
+  let raw: unknown;
+  try {
+    raw = parseEvalJson(res.stdout);
+  } catch {
+    return probeFail("unparsable", res.stdout);
+  }
+  const parsed = schema.safeParse(raw);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    return probeFail("schema", issue ? `${issue.path.join(".")}: ${issue.message}` : undefined);
+  }
+  return { value: parsed.data };
+}
+
 function isDomStep(step: Step): step is Extract<Step, { action: "click" | "fill" | "select" }> {
   return step.action === "click" || step.action === "fill" || step.action === "select";
 }
@@ -286,9 +326,12 @@ export class AgentBrowserEngine implements Engine {
   private readonly profileDir: string;
   private readonly session: string;
   private readonly exec: Exec;
-  /** Elements resolved by the last describeTarget, reused by the next act() on the same page. */
+  /**
+   * Elements from the latest `snapshot -i` (taken by snapshot() or describeTarget()),
+   * reused by describeTarget() and the next act() on the same page within 5 s.
+   */
   private probeCache: { url: string; elements: ParsedPageElement[]; at: number } | null = null;
-  /** Bumped on every clear so a describeTarget still running after its caller gave up cannot refill the cache. */
+  /** Bumped on every clear so a snapshot or probe still running after the page was acted on cannot refill the cache. */
   private probeGeneration = 0;
 
   private clearProbeCache(): void {
@@ -328,8 +371,20 @@ export class AgentBrowserEngine implements Engine {
     return args;
   }
 
-  private async run(args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
-    return this.exec([...this.baseArgs(), ...args]);
+  /** Runs one CLI command, queued behind any earlier command for the same session. */
+  private run(args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+    const key = this.session;
+    const previous = sessionQueues.get(key) ?? Promise.resolve();
+    const result = previous.then(() => this.exec([...this.baseArgs(), ...args]));
+    const tail = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    sessionQueues.set(key, tail);
+    void tail.then(() => {
+      if (sessionQueues.get(key) === tail) sessionQueues.delete(key);
+    });
+    return result;
   }
 
   private async snapshotElements(): Promise<ParsedPageElement[]> {
@@ -385,8 +440,13 @@ export class AgentBrowserEngine implements Engine {
 
   async snapshot(opts: SnapshotOptions = {}): Promise<Snapshot> {
     this.clearProbeCache();
+    const generation = this.probeGeneration;
     const rawElements = await this.snapshotElements();
     const url = await this.url();
+    // The newest refs: describeTarget() and act() may reuse them for 5 s on this page.
+    if (generation === this.probeGeneration) {
+      this.probeCache = { url, elements: rawElements, at: Date.now() };
+    }
     const titleRes = await this.run(["get", "title"]);
     if (titleRes.code !== 0) {
       throw new Error(
@@ -600,42 +660,79 @@ export class AgentBrowserEngine implements Engine {
   }
 
   async describeTarget(step: Step): Promise<TargetFacts | null> {
-    this.clearProbeCache();
-    const generation = this.probeGeneration;
+    return (await this.probeTarget(step)).value;
+  }
+
+  async pageFacts(): Promise<PageFacts | null> {
+    return (await this.probePage()).value;
+  }
+
+  /**
+   * Facts about the element a click would hit, or the reason there are none.
+   * Reuses the latest snapshot of this page if it is under 5 s old; stops
+   * ("aborted"/"stale") once the caller gives up or the page is acted on.
+   */
+  async probeTarget(step: Step, opts: ProbeOptions = {}): Promise<ProbeResult<TargetFacts>> {
+    if (!isDomStep(step)) return probeFail("not-dom-step");
+    let generation = this.probeGeneration;
+    const stopped = (): ProbeResult<TargetFacts> | null => {
+      if (opts.signal?.aborted) return probeFail("aborted");
+      if (generation !== this.probeGeneration) return probeFail("stale");
+      return null;
+    };
     try {
-      if (!isDomStep(step)) return null;
-      const elements = await this.snapshotElements();
-      const pageUrl = await this.url();
-      const resolved = resolveStep(elements, step);
-      if ("error" in resolved) return null;
-      if (generation === this.probeGeneration) {
-        this.probeCache = { url: pageUrl, elements, at: Date.now() };
+      let stop = stopped();
+      if (stop) return stop;
+      let elements: ParsedPageElement[] | null = null;
+      const cached = this.probeCache;
+      if (cached && Date.now() - cached.at <= PROBE_CACHE_MAX_AGE_MS) {
+        const urlRes = await this.run(["get", "url"]);
+        if (urlRes.code !== 0) return probeFail("url-failed", cliError(urlRes));
+        if ((stop = stopped())) return stop;
+        if (unwrapTextOutput(urlRes.stdout, "url") === cached.url && this.probeCache === cached) {
+          elements = cached.elements;
+        }
       }
+      if (!elements) {
+        this.clearProbeCache();
+        generation = this.probeGeneration;
+        const snap = await this.run(["snapshot", "-i"]);
+        if (snap.code !== 0) return probeFail("snapshot-failed", cliError(snap));
+        if ((stop = stopped())) return stop;
+        const fresh = parseSnapshot(unwrapTextOutput(snap.stdout, "snapshot"));
+        const urlRes = await this.run(["get", "url"]);
+        if (urlRes.code !== 0) return probeFail("url-failed", cliError(urlRes));
+        if ((stop = stopped())) return stop;
+        this.probeCache = { url: unwrapTextOutput(urlRes.stdout, "url"), elements: fresh, at: Date.now() };
+        elements = fresh;
+      }
+      const resolved = resolveStep(elements, step);
+      if ("error" in resolved) return probeFail("not-resolved", resolved.error);
       await this.run(["scrollintoview", resolved.ref]);
+      if ((stop = stopped())) return stop;
       const boxRes = await this.run(["get", "box", resolved.ref]);
-      if (boxRes.code !== 0) return null;
+      if (boxRes.code !== 0) return probeFail("no-box", cliError(boxRes));
       const box = parseBox(boxRes.stdout);
-      if (!box) return null;
+      if (!box) return probeFail("no-box", `unreadable box: ${boxRes.stdout}`);
+      if ((stop = stopped())) return stop;
       const cx = Math.round(box.x + box.width / 2);
       const cy = Math.round(box.y + box.height / 2);
       const probe = buildTargetProbe(cx, cy, step.name);
       const res = await this.run(["eval", "-b", Buffer.from(probe, "utf8").toString("base64")]);
-      if (res.code !== 0) return null;
-      const parsed = TargetFactsSchema.safeParse(parseEvalJson(res.stdout));
-      return parsed.success ? parsed.data : null;
-    } catch {
-      return null;
+      return parseProbeOutput(res, TargetFactsSchema);
+    } catch (err) {
+      return probeFail("exception", err instanceof Error ? err.message : String(err));
     }
   }
 
-  async pageFacts(): Promise<PageFacts | null> {
+  /** Page-level payment facts, or the reason there are none. */
+  async probePage(opts: ProbeOptions = {}): Promise<ProbeResult<PageFacts>> {
     try {
+      if (opts.signal?.aborted) return probeFail("aborted");
       const res = await this.run(["eval", "-b", Buffer.from(PAGE_FACTS_PROBE, "utf8").toString("base64")]);
-      if (res.code !== 0) return null;
-      const parsed = PageFactsSchema.safeParse(parseEvalJson(res.stdout));
-      return parsed.success ? parsed.data : null;
-    } catch {
-      return null;
+      return parseProbeOutput(res, PageFactsSchema);
+    } catch (err) {
+      return probeFail("exception", err instanceof Error ? err.message : String(err));
     }
   }
 

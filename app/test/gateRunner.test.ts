@@ -334,4 +334,84 @@ describe("runner gate facts and task scope", () => {
     await runner.cancelActive();
     await runner.waitForIdle();
   }, 15_000);
+
+  it("records and logs why a probe gave no result", async () => {
+    const logs: string[] = [];
+    const { store, engine, llm, runner } = setup({ pageFacts: plainPage, logs });
+    const withReasons = engine as unknown as Record<string, unknown>;
+    withReasons.probeTarget = async () => ({ value: null, reason: "not-resolved", detail: 'ambiguous: button "Pay now"' });
+    withReasons.probePage = async () => ({ value: null, reason: "eval-failed", detail: "boom" });
+    llm.queueJsonData({ scope: "action", confident: true });
+    llm.queueToolCall("act", { steps: [{ action: "click", role: "button", name: "Pay now" }] });
+
+    const taskId = await startTask(runner, "Pay for my order");
+    await waitForCondition(async () => (await runner.status()).status === "waiting_approval");
+
+    const approvals = store.snapshotState().approvals.filter((a) => a.taskId === taskId);
+    expect(approvals[0].facts).toMatchObject({
+      targetProbe: "error",
+      targetProbeReason: "not-resolved",
+      pageProbe: "error",
+      pageProbeReason: "eval-failed",
+    });
+    expect(logs.some((l) => l.includes("target probe error (not-resolved: ambiguous: button \"Pay now\")"))).toBe(true);
+    expect(logs.some((l) => l.includes("page probe error (eval-failed: boom)"))).toBe(true);
+
+    await runner.cancelActive();
+    await runner.waitForIdle();
+  });
+
+  it("runs the target probe first and the page probe after it, never both at once", async () => {
+    const { engine, llm, runner } = setup({ targetFacts: { "Buy Now": buyNowTarget }, pageFacts: plainPage });
+    const events: string[] = [];
+    const describe = engine.describeTarget.bind(engine);
+    const page = engine.pageFacts.bind(engine);
+    engine.describeTarget = async (step) => {
+      events.push("target:start");
+      await new Promise((r) => setTimeout(r, 50));
+      events.push("target:end");
+      return describe(step);
+    };
+    engine.pageFacts = async () => {
+      events.push("page:start");
+      await new Promise((r) => setTimeout(r, 50));
+      events.push("page:end");
+      return page();
+    };
+    llm.queueJsonData({ scope: "action", confident: true });
+    llm.queueToolCall("act", { steps: [{ action: "click", role: "button", name: "Buy Now" }] });
+
+    await startTask(runner, "Buy the Grade-A bat");
+    await waitForCondition(async () => (await runner.status()).status === "waiting_approval");
+    expect(events.slice(0, 4)).toEqual(["target:start", "target:end", "page:start", "page:end"]);
+
+    await runner.cancelActive();
+    await runner.waitForIdle();
+  });
+
+  it("aborts a target probe that ran out of time so the page probe is not stuck behind it", async () => {
+    const logs: string[] = [];
+    const { store, engine, llm, runner } = setup({ pageFacts: plainPage, logs });
+    let aborted = false;
+    (engine as unknown as Record<string, unknown>).probeTarget = (_step: unknown, opts?: { signal?: AbortSignal }) =>
+      new Promise((resolve) => {
+        opts?.signal?.addEventListener("abort", () => {
+          aborted = true;
+          resolve({ value: null, reason: "aborted" });
+        });
+      });
+    llm.queueJsonData({ scope: "action", confident: true });
+    llm.queueToolCall("act", { steps: [{ action: "click", role: "button", name: "Buy Now" }] });
+
+    const taskId = await startTask(runner, "Buy the Grade-A bat");
+    await waitForCondition(async () => (await runner.status()).status === "waiting_approval", 8_000);
+
+    expect(aborted).toBe(true);
+    const approvals = store.snapshotState().approvals.filter((a) => a.taskId === taskId);
+    expect(approvals[0].facts).toMatchObject({ targetProbe: "timeout", pageProbe: "ok" });
+    expect(approvals[0].facts?.probeMs).toBeLessThanOrEqual(4_500);
+
+    await runner.cancelActive();
+    await runner.waitForIdle();
+  }, 15_000);
 });
