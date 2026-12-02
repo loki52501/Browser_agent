@@ -29,6 +29,8 @@ import type {
   Channel,
   Checkpoint,
   FinishClaim,
+  GateDecisionRecord,
+  GateFacts,
   HandoffOutcome,
   HandoffRecord,
   PageSignature,
@@ -38,6 +40,7 @@ import type {
   StepOutcome,
   TaskEvent,
   TaskRecord,
+  TaskScope,
   TerminalTaskStatus,
   ToolCallRecord,
 } from "../model/types";
@@ -51,6 +54,8 @@ import {
   setNextIntention,
 } from "./checkpoint";
 import { verifyTaskCompletion } from "./completion";
+import { extractAmountFromText } from "./gate";
+import { classifyScope } from "./scope";
 import {
   buildLlmContext,
   type ContextToolCall,
@@ -87,6 +92,30 @@ const OUTCOME_UNKNOWN_TEXT =
 
 const WAITER_POLL_MS = 50;
 
+const PAGE_FACTS_TIMEOUT_MS = 1_500;
+const TARGET_FACTS_TIMEOUT_MS = 2_000;
+const SCOPE_WAIT_MS = 5_000;
+
+/** Runs a probe and gives `null` on any error or when it takes longer than `ms`. */
+async function probeOrNull<T>(
+  fn: () => Promise<T | null>,
+  ms: number
+): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      Promise.resolve()
+        .then(fn)
+        .catch(() => null),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 /** Dependencies injected into `TaskRunner`. */
 export interface TaskRunnerDeps {
   store: Store;
@@ -109,6 +138,11 @@ export interface TaskRunnerDeps {
   telegramConfigured?: () => boolean;
   onAfterTaskFinished?: (taskId: string) => void | Promise<void>;
   now?: () => Date;
+  /**
+   * Model for classifying a new task's goal as look-up or action. When unset,
+   * new tasks are not classified and keep the stored default scope ("action").
+   */
+  scopeModel?: string;
 }
 
 interface WaiterEntry<T> {
@@ -302,19 +336,44 @@ export function createDefaultGate(shopUrl: string): Gate {
     classifyStep(
       step: Step,
       _signature: PageSignature,
-      _url: string
+      _url: string,
+      facts?: GateFacts
     ): StepClassification {
+      const record = (rule: GateDecisionRecord["rule"]): GateDecisionRecord | undefined =>
+        step.action === "click"
+          ? {
+              session: facts?.session ?? "lead",
+              elementKind: facts?.target?.kind ?? "unknown",
+              href: facts?.target?.href ?? null,
+              formMethod: facts?.target?.formMethod ?? null,
+              region: facts?.target?.region ?? null,
+              moneyInPlay: facts?.page?.moneyInPlay ?? null,
+              moneySignals: facts?.page?.moneySignals ?? [],
+              rule,
+            }
+          : undefined;
+      if (step.action === "click" && facts?.target?.region === "ad") {
+        return {
+          needsApproval: false,
+          level: null,
+          reason: "Clicking inside an ad is not allowed",
+          refused: true,
+          record: record("ad-refused"),
+        };
+      }
       if (step.action === "click" && BASIC_APPROVAL_LABEL_PATTERN.test(step.name)) {
         return {
           needsApproval: true,
           level: "full",
           reason: `Matched gated action label "${step.name}"`,
+          record: record("legacy"),
         };
       }
       return {
         needsApproval: false,
         level: null,
         reason: "Non-gated step",
+        record: record("legacy"),
       };
     },
 
@@ -356,11 +415,15 @@ export function createDefaultGate(shopUrl: string): Gate {
       return { allowed: true, origin: parsed.origin };
     },
 
-    buildApprovalSummary(step: Step, snapshot: Snapshot): string {
+    buildApprovalSummary(step: Step, snapshot: Snapshot, facts?: GateFacts): string {
       const host = safeHostname(snapshot.url);
       const label = "name" in step ? step.name : formatStepText(step);
       const titleSuffix = snapshot.title ? ` (${snapshot.title})` : "";
-      return `Confirm "${label}" on ${host}${titleSuffix}`;
+      const amount = facts?.target?.containerText
+        ? extractAmountFromText(facts.target.containerText)
+        : null;
+      const amountSuffix = amount ? ` for ${amount}` : "";
+      return `Confirm "${label}" on ${host}${titleSuffix}${amountSuffix}`;
     },
   };
 }
@@ -390,7 +453,10 @@ export class TaskRunner implements Runner {
   private readonly telegramConfigured?: () => boolean;
   private readonly onAfterTaskFinished?: (taskId: string) => void | Promise<void>;
   private readonly now: () => Date;
+  private readonly scopeModel?: string;
 
+  /** Pending scope work per task: the start-of-task classification, then any owner upgrades. */
+  private readonly scopeWork = new Map<string, Promise<void>>();
   private readonly eventListeners = new Set<(event: TaskEvent) => void>();
   private readonly snapshotCache = new Map<string, Snapshot>();
   private readonly taskApprovalIds = new Map<string, Set<string>>();
@@ -425,6 +491,7 @@ export class TaskRunner implements Runner {
     this.telegramConfigured = deps.telegramConfigured;
     this.onAfterTaskFinished = deps.onAfterTaskFinished;
     this.now = deps.now ?? (() => new Date());
+    this.scopeModel = deps.scopeModel;
   }
 
   onEvent(cb: (event: TaskEvent) => void): () => void {
@@ -588,6 +655,7 @@ export class TaskRunner implements Runner {
         const list = this.pendingSteeringByTask.get(active.id) ?? [];
         list.push({ id: message.id, content: trimmed });
         this.pendingSteeringByTask.set(active.id, list);
+        void this.queueOwnerScopeUpgrade(active.id, trimmed);
         return {
           action: "injected_to_active",
           taskId: active.id,
@@ -664,6 +732,7 @@ export class TaskRunner implements Runner {
         });
         return task;
       });
+      this.startScopeClassification(queued);
       this.emit({
         type: "task-queued",
         taskId: queued.id,
@@ -684,6 +753,7 @@ export class TaskRunner implements Runner {
       checkpoint: createInitialCheckpoint(trimmed),
     });
 
+    this.startScopeClassification(task);
     this.launchAiTask(task);
     return { ok: true, taskId: task.id, status: "running" };
   }
@@ -837,6 +907,8 @@ export class TaskRunner implements Runner {
       });
     }
 
+    await this.queueOwnerScopeUpgrade(task.id, trimmed);
+
     const waiter =
       this.activeControl?.taskId === taskId ? this.activeControl.userWaiter : null;
     if (waiter && !waiter.settled) {
@@ -845,6 +917,69 @@ export class TaskRunner implements Runner {
     }
 
     return false;
+  }
+
+  /**
+   * Classifies a new task's goal as look-up or action in the background so the
+   * first model turn is not delayed. Unsure or failed answers leave it "action".
+   */
+  private startScopeClassification(task: TaskRecord): void {
+    if (this.scopeModel === undefined) return;
+    const work = classifyScope(this.llm, task.goal, { model: this.scopeModel })
+      .then(async (decision) => {
+        if (decision.scope !== task.scope) {
+          await this.store.tasks.updateScope(task.id, decision.scope);
+        }
+      })
+      .catch(() => undefined);
+    this.scopeWork.set(task.id, work);
+  }
+
+  /**
+   * In a look-up task, re-classifies the owner's message; only a confident
+   * "action" upgrades the task. Runs after any pending scope work for the task.
+   */
+  private queueOwnerScopeUpgrade(taskId: string, ownerText: string): Promise<void> {
+    const prior = this.scopeWork.get(taskId) ?? Promise.resolve();
+    const work = prior
+      .then(async () => {
+        const task = await this.store.tasks.get(taskId);
+        if (!task || task.scope !== "lookup") return;
+        const decision = await classifyScope(this.llm, ownerText, {
+          model: this.scopeModel,
+        });
+        if (decision.scope === "action" && decision.confident) {
+          await this.store.tasks.updateScope(taskId, "action");
+        }
+      })
+      .catch(() => undefined);
+    this.scopeWork.set(taskId, work);
+    return work;
+  }
+
+  /** The task's scope, waiting up to 5 s for pending classification, else the stored value. */
+  private async currentScope(taskId: string): Promise<TaskScope> {
+    const pending = this.scopeWork.get(taskId);
+    if (pending) {
+      await probeOrNull(() => pending.then(() => null), SCOPE_WAIT_MS);
+    }
+    const task = await this.store.tasks.get(taskId);
+    return task?.scope ?? "action";
+  }
+
+  /** Page and target facts for a click (probed on every click); undefined for other steps. */
+  private async collectGateFacts(step: Step): Promise<GateFacts | undefined> {
+    if (step.action !== "click") return undefined;
+    const engine = this.engine;
+    const [page, target] = await Promise.all([
+      engine.pageFacts
+        ? probeOrNull(() => engine.pageFacts!(), PAGE_FACTS_TIMEOUT_MS)
+        : Promise.resolve(null),
+      engine.describeTarget
+        ? probeOrNull(() => engine.describeTarget!(step), TARGET_FACTS_TIMEOUT_MS)
+        : Promise.resolve(null),
+    ]);
+    return { session: "lead", target, page };
   }
 
   async resolveOneTapApproval(
@@ -2211,6 +2346,7 @@ export class TaskRunner implements Runner {
     let currentUrl = await this.safeEngineUrl();
     const outcomes: StepOutcome[] = [];
     const approvalIds: string[] = [];
+    const gateDecisions: GateDecisionRecord[] = [];
     let stoppedReason: string | null = null;
     let hadError = false;
 
@@ -2243,7 +2379,37 @@ export class TaskRunner implements Runner {
         task.consecutiveFailedTurns > 0,
         1
       );
-      const classification = this.gate.classifyStep(step, signature, currentUrl);
+      const gateFacts = await this.collectGateFacts(step);
+      const classification = this.gate.classifyStep(
+        step,
+        signature,
+        currentUrl,
+        gateFacts
+      );
+      if (classification.record) {
+        gateDecisions.push(classification.record);
+      }
+
+      if (classification.refused) {
+        const errMsg = `Refused: "${formatStepText(step)}" is inside an ad. Clicking inside an ad is not allowed.`;
+        outcomes.push({ step, ok: false, error: errMsg, ms: 0, status: "failed" });
+        this.emitStep(task.id, turn, i, step, false, "failed", 0, errMsg);
+        hadError = true;
+        stoppedReason = errMsg;
+        break;
+      }
+
+      if (
+        classification.needsApproval &&
+        (await this.currentScope(task.id)) === "lookup"
+      ) {
+        const errMsg = `Blocked in a look-up task: "${formatStepText(step)}" would need the owner's approval (${classification.reason}). Report what you found, or ask the owner whether to go ahead.`;
+        outcomes.push({ step, ok: false, error: errMsg, ms: 0, status: "failed" });
+        this.emitStep(task.id, turn, i, step, false, "failed", 0, errMsg);
+        hadError = true;
+        stoppedReason = errMsg;
+        break;
+      }
 
       if (classification.needsApproval) {
         if (task.channel === "phone" && this.telegramConfigured?.() === false) {
@@ -2264,7 +2430,12 @@ export class TaskRunner implements Runner {
         }
 
         const level: ApprovalLevel = classification.level ?? "full";
-        const summary = this.gate.buildApprovalSummary(step, snapForGate);
+        // Without target facts, keep today's summary (amount read from the page).
+        const summary = this.gate.buildApprovalSummary(
+          step,
+          snapForGate,
+          gateFacts?.target ? gateFacts : undefined
+        );
         const site = safeHostname(currentUrl || this.shopUrl);
         const approvalResult = await this.createPendingApproval(
           task,
@@ -2273,7 +2444,8 @@ export class TaskRunner implements Runner {
           step,
           site,
           summary,
-          settings.approvalTimeoutSeconds
+          settings.approvalTimeoutSeconds,
+          classification.record ?? null
         );
         approvalIds.push(approvalResult.approval.id);
         this.recordTaskApprovalId(task.id, approvalResult.approval.id);
@@ -2406,6 +2578,7 @@ export class TaskRunner implements Runner {
           ...(approvalIds.length > 0 ? { approvalId: approvalIds[0] } : {}),
           stoppedReason,
           urlAfter: currentUrl,
+          gateDecisions,
         },
         isError: hadError,
         durationMs: Date.now() - startMs,
@@ -3485,7 +3658,8 @@ export class TaskRunner implements Runner {
     step: Step,
     site: string,
     summary: string,
-    ttlSeconds: number
+    ttlSeconds: number,
+    facts: GateDecisionRecord | null = null
   ): Promise<{ approval: ApprovalRecord; rawToken: string; approvalUrl?: string }> {
     let approval: ApprovalRecord;
     let rawToken: string;
@@ -3499,6 +3673,7 @@ export class TaskRunner implements Runner {
         site,
         summary,
         ttlSeconds,
+        facts,
       });
       approval = created.approval;
       rawToken = created.rawToken;
@@ -3513,6 +3688,7 @@ export class TaskRunner implements Runner {
         summary,
         tokenHash: sha256Hex(rawToken),
         expiresAt: new Date(this.now().getTime() + ttlSeconds * 1000),
+        facts,
       });
     }
 

@@ -342,6 +342,7 @@ async function main(): Promise<void> {
     episodes,
     learner,
     telegramConfigured,
+    scopeModel: config.plannerModel,
   });
 
   const unsubscribeLogs = runner.onEvent((event) => {
