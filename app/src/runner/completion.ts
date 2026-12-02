@@ -1,0 +1,351 @@
+import type { LlmAdapter, LlmJsonResponse } from "../adapters/llm/Llm";
+import type {
+  ApprovalRecord,
+  CompletionVerdict,
+  FinishClaim,
+  TaskRecord,
+  TerminalTaskStatus,
+  ToolCallRecord,
+} from "../model/types";
+
+const GATED_INTENT_PATTERN =
+  /\b(pay|order|purchase|buy|checkout|send|submit)\b/i;
+
+const COMPLETION_VERDICT_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    verdict: {
+      type: "string",
+      enum: ["met", "not_met", "cannot_tell"],
+    },
+    reason: {
+      type: "string",
+    },
+  },
+  required: ["verdict", "reason"],
+};
+
+const SECOND_OPINION_SYSTEM = [
+  "You are an independent completion verifier for a browser assistant task.",
+  "You receive only the owner's goal, success criteria, claimed outcome and summary, cited evidence quotes, checked items, and the final observed page view.",
+  "Decide whether the success criteria were actually met based strictly on the provided evidence and final page view.",
+  'Return verdict "met" only if the evidence and final page view clearly support the claimed outcome.',
+  'Return verdict "not_met" if the criteria are clearly not satisfied, contradicted by the final page view, or missing key requirements.',
+  'Return verdict "cannot_tell" if the evidence is ambiguous or insufficient to confirm either way.',
+  "Keep reason concise and factual.",
+].join(" ");
+
+/** Input parameters for two-stage task completion verification. */
+export interface VerifyCompletionInput {
+  task: TaskRecord;
+  claim: FinishClaim;
+  toolCalls: ToolCallRecord[];
+  approvals: ApprovalRecord[];
+  llm: LlmAdapter;
+  maxRejections?: number;
+  model?: string;
+}
+
+/** Outcome returned by two-stage task completion verification. */
+export type VerifyCompletionResult =
+  | {
+      accepted: true;
+      terminalStatus: Extract<
+        TerminalTaskStatus,
+        "done" | "unconfirmed" | "could_not"
+      >;
+      summary: string;
+      reason: string;
+      llmResponse?: LlmJsonResponse<CompletionVerdict>;
+    }
+  | {
+      accepted: false;
+      rejectionReason: string;
+      llmResponse?: LlmJsonResponse<CompletionVerdict>;
+    };
+
+function normalizeWhitespace(value: string): string {
+  return value.trim().replace(/\s+/g, " ");
+}
+
+function quoteAppearsInToolCall(quote: string, toolCall: ToolCallRecord): boolean {
+  const normalizedQuote = normalizeWhitespace(quote);
+  if (normalizedQuote.length === 0) {
+    return false;
+  }
+
+  const normalizedText = normalizeWhitespace(toolCall.resultText);
+  if (normalizedText.includes(normalizedQuote)) {
+    return true;
+  }
+
+  const serializedJson = JSON.stringify(toolCall.resultJson ?? {});
+  return normalizeWhitespace(serializedJson).includes(normalizedQuote);
+}
+
+function validateEvidenceItems(
+  claim: FinishClaim,
+  toolCallById: ReadonlyMap<string, ToolCallRecord>
+): string | null {
+  for (const item of claim.evidence) {
+    const trimmedQuote = item.quote.trim();
+    if (trimmedQuote.length === 0) {
+      return `Evidence for criterion "${item.criterion}" has an empty quote.`;
+    }
+
+    const citedCall = toolCallById.get(item.toolCallId);
+    if (!citedCall) {
+      return `Evidence for criterion "${item.criterion}" cites unknown toolCallId "${item.toolCallId}".`;
+    }
+
+    if (!quoteAppearsInToolCall(trimmedQuote, citedCall)) {
+      return `Quoted evidence "${trimmedQuote}" was not found in the stored result of tool call "${item.toolCallId}".`;
+    }
+  }
+  return null;
+}
+
+function hasPostApprovalLook(
+  taskToolCalls: readonly ToolCallRecord[],
+  approvals: readonly ApprovalRecord[],
+  taskId: string
+): boolean {
+  const usedApprovals = approvals.filter(
+    (a) => a.taskId === taskId && a.status === "used"
+  );
+  if (usedApprovals.length === 0) {
+    return false;
+  }
+
+  return usedApprovals.some((approval) => {
+    const gatedIdx = approval.toolCallId
+      ? taskToolCalls.findIndex((tc) => tc.id === approval.toolCallId)
+      : -1;
+    const usedAtMs = approval.usedAt ? Date.parse(approval.usedAt) : NaN;
+
+    return taskToolCalls.some((tc, idx) => {
+      if (tc.toolName !== "look") {
+        return false;
+      }
+      if (gatedIdx >= 0) {
+        if (idx <= gatedIdx) {
+          return false;
+        }
+        if (!Number.isNaN(usedAtMs)) {
+          return Date.parse(tc.createdAt) >= usedAtMs;
+        }
+        return true;
+      }
+      if (Number.isNaN(usedAtMs)) {
+        return false;
+      }
+      return Date.parse(tc.createdAt) > usedAtMs;
+    });
+  });
+}
+
+function validateCheckedRefs(
+  claim: FinishClaim,
+  task: TaskRecord
+): string | null {
+  if (task.checkpoint.checked.length === 0) {
+    return 'Cannot claim "could_not" without any checked items recorded. Use note (kind: "checked") first.';
+  }
+
+  const hasCheckedRefs = Boolean(claim.checkedRefs && claim.checkedRefs.length > 0);
+  const hasEvidence = claim.evidence.length > 0;
+  if (!hasCheckedRefs && !hasEvidence) {
+    return 'Claiming "could_not" requires checkedRefs or evidence pointing to checked items or tool calls.';
+  }
+
+  if (claim.checkedRefs && claim.checkedRefs.length > 0) {
+    for (const ref of claim.checkedRefs) {
+      const normalizedRef = normalizeWhitespace(ref).toLowerCase();
+      if (normalizedRef.length === 0) {
+        return "checkedRefs must not contain empty references.";
+      }
+      const matched = task.checkpoint.checked.some((entry) => {
+        const itemNorm = normalizeWhitespace(entry.item).toLowerCase();
+        return (
+          itemNorm === normalizedRef ||
+          itemNorm.includes(normalizedRef) ||
+          normalizedRef.includes(itemNorm)
+        );
+      });
+      if (!matched) {
+        return `checkedRef "${ref}" does not match any recorded checked item.`;
+      }
+    }
+  }
+
+  return null;
+}
+
+function extractLatestPageView(
+  taskToolCalls: readonly ToolCallRecord[]
+): string | null {
+  for (let i = taskToolCalls.length - 1; i >= 0; i -= 1) {
+    const tc = taskToolCalls[i];
+    if (tc.toolName !== "look") {
+      continue;
+    }
+    if (tc.resultText.trim().length > 0) {
+      return tc.resultText;
+    }
+    if (tc.resultJson) {
+      return JSON.stringify(tc.resultJson);
+    }
+  }
+  return null;
+}
+
+function runCodeChecks(
+  task: TaskRecord,
+  claim: FinishClaim,
+  taskToolCalls: readonly ToolCallRecord[],
+  approvals: readonly ApprovalRecord[]
+): string | null {
+  const criteria = task.checkpoint.criteria.filter((c) => c.trim().length > 0);
+  if (criteria.length === 0) {
+    return 'No success criteria recorded yet. Use the note tool (kind: "criteria") to record success criteria before calling finish.';
+  }
+
+  if (task.checkpoint.inflightStep !== null) {
+    return "An in-flight browser step has not been resolved yet. Use look to verify the current page state before calling finish.";
+  }
+
+  const hasUnknownOutcome = taskToolCalls.some(
+    (tc) => tc.resultJson?.status === "outcome_unknown"
+  );
+  if (hasUnknownOutcome) {
+    return "A previous browser step has outcome_unknown. Use look to verify and resolve its outcome before calling finish.";
+  }
+
+  const toolCallById = new Map<string, ToolCallRecord>(
+    taskToolCalls.map((tc) => [tc.id, tc])
+  );
+
+  if (claim.status === "done") {
+    if (claim.evidence.length === 0) {
+      return 'Claiming "done" requires at least one evidence item linking a criterion to a stored tool call quote.';
+    }
+
+    const evidenceError = validateEvidenceItems(claim, toolCallById);
+    if (evidenceError) {
+      return evidenceError;
+    }
+
+    const involvesGatedAction =
+      GATED_INTENT_PATTERN.test(task.goal) ||
+      criteria.some((c) => GATED_INTENT_PATTERN.test(c));
+
+    if (
+      involvesGatedAction &&
+      !hasPostApprovalLook(taskToolCalls, approvals, task.id)
+    ) {
+      return "Goal or criteria involve a gated action (pay/order/purchase/send/submit), but no used approval followed by a look page view was recorded.";
+    }
+    return null;
+  }
+
+  const checkedError = validateCheckedRefs(claim, task);
+  if (checkedError) {
+    return checkedError;
+  }
+
+  if (claim.evidence.length > 0) {
+    const evidenceError = validateEvidenceItems(claim, toolCallById);
+    if (evidenceError) {
+      return evidenceError;
+    }
+  }
+
+  return null;
+}
+
+function buildUnconfirmedSummary(claim: FinishClaim, reason: string): string {
+  const base = claim.summary.trim();
+  const detail = reason.trim();
+  if (!base && !detail) {
+    return "Task outcome could not be confirmed.";
+  }
+  if (!base) {
+    return `Unconfirmed: ${detail}`;
+  }
+  if (!detail) {
+    return `Unconfirmed: ${base}`;
+  }
+  return `Unconfirmed: ${base} (Not confirmed: ${detail})`;
+}
+
+/**
+ * Runs §6 two-stage completion verification: deterministic code checks followed by
+ * an isolated second-opinion LLM check that sees only goal, criteria, evidence,
+ * checked items, and the final page view.
+ */
+export async function verifyTaskCompletion(
+  input: VerifyCompletionInput
+): Promise<VerifyCompletionResult> {
+  const { task, claim, toolCalls, approvals, llm } = input;
+  const maxRejections = input.maxRejections ?? 2;
+  const taskToolCalls = toolCalls.filter((tc) => tc.taskId === task.id);
+
+  const codeFailure = runCodeChecks(task, claim, taskToolCalls, approvals);
+  if (codeFailure !== null) {
+    return {
+      accepted: false,
+      rejectionReason: codeFailure,
+    };
+  }
+
+  const finalPageView = extractLatestPageView(taskToolCalls);
+  const verificationPayload = {
+    goal: task.goal,
+    criteria: task.checkpoint.criteria,
+    summary: claim.summary,
+    evidence: claim.evidence,
+    checked: task.checkpoint.checked,
+    finalPageView,
+  };
+
+  const llmResponse = await llm.completeJson<CompletionVerdict>({
+    model: input.model,
+    system: SECOND_OPINION_SYSTEM,
+    prompt: `Claimed status: ${claim.status}\n${JSON.stringify(verificationPayload, null, 2)}`,
+    schemaName: "CompletionVerdict",
+    schema: COMPLETION_VERDICT_SCHEMA,
+    effort: "low",
+    maxTokens: 512,
+  });
+
+  const verdict = llmResponse.data;
+  if (verdict.verdict === "met") {
+    return {
+      accepted: true,
+      terminalStatus: claim.status,
+      summary: claim.summary,
+      reason: verdict.reason,
+      llmResponse,
+    };
+  }
+
+  if (
+    verdict.verdict === "not_met" &&
+    task.checkpoint.finishRejections < maxRejections
+  ) {
+    return {
+      accepted: false,
+      rejectionReason: verdict.reason,
+      llmResponse,
+    };
+  }
+
+  return {
+    accepted: true,
+    terminalStatus: "unconfirmed",
+    summary: buildUnconfirmedSummary(claim, verdict.reason),
+    reason: verdict.reason,
+    llmResponse,
+  };
+}

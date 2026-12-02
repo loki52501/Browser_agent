@@ -1,0 +1,468 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+  <title>Verification Portal</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    :root {
+      --bg: #090d16;
+      --surface: #121a2b;
+      --surface-2: #19243b;
+      --border: #263656;
+      --ink: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --ok: #10b981;
+      --ok-hover: #059669;
+      --danger: #ef4444;
+      --warn: #f59e0b;
+      --radius: 12px;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    .shell {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .topbar {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .title-group { min-width: 0; flex: 1; }
+    .pill {
+      display: inline-block;
+      background: rgba(56, 189, 248, 0.16);
+      border: 1px solid var(--accent);
+      color: #e0f2fe;
+      font-size: 0.72rem;
+      font-weight: 800;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      padding: 3px 9px;
+      border-radius: 999px;
+      margin-bottom: 6px;
+    }
+    .reason {
+      margin: 0;
+      font-size: 1.15rem;
+      font-weight: 700;
+      line-height: 1.3;
+    }
+    .url-bar {
+      margin-top: 4px;
+      font-size: 0.82rem;
+      color: var(--muted);
+      word-break: break-all;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    .security-note {
+      font-size: 0.78rem;
+      color: #a7f3d0;
+      background: rgba(16, 185, 129, 0.12);
+      border: 1px solid rgba(16, 185, 129, 0.35);
+      padding: 6px 10px;
+      border-radius: 8px;
+    }
+    .viewport-card {
+      background: #000;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+      position: relative;
+      user-select: none;
+      touch-action: manipulation;
+    }
+    .viewport-img {
+      display: block;
+      width: 100%;
+      height: auto;
+      cursor: crosshair;
+    }
+    .tap-dot {
+      position: absolute;
+      width: 22px;
+      height: 22px;
+      margin-left: -11px;
+      margin-top: -11px;
+      border-radius: 999px;
+      border: 3px solid var(--accent);
+      background: rgba(56, 189, 248, 0.35);
+      pointer-events: none;
+      animation: ripple 0.55s ease-out forwards;
+    }
+    @keyframes ripple {
+      from { transform: scale(0.6); opacity: 1; }
+      to { transform: scale(1.8); opacity: 0; }
+    }
+    .controls {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .input-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .text-input {
+      flex: 1 1 220px;
+      background: var(--bg);
+      color: var(--ink);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 11px 13px;
+      font-size: 1rem;
+    }
+    .text-input:focus {
+      outline: 2px solid var(--accent);
+      border-color: var(--accent);
+    }
+    .btn {
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--ink);
+      border-radius: 8px;
+      padding: 10px 14px;
+      font-size: 0.92rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn:hover { background: #233354; }
+    .btn-accent {
+      background: #0284c7;
+      border-color: #38bdf8;
+      color: #fff;
+    }
+    .btn-accent:hover { background: #0369a1; }
+    .btn-ok {
+      background: var(--ok);
+      border-color: #34d399;
+      color: #052e16;
+      font-weight: 800;
+      font-size: 1rem;
+      padding: 13px 20px;
+      flex: 1 1 200px;
+    }
+    .btn-ok:hover { background: var(--ok-hover); color: #fff; }
+    .btn-danger {
+      background: rgba(239, 68, 68, 0.16);
+      border-color: var(--danger);
+      color: #fecaca;
+      padding: 13px 18px;
+    }
+    .btn-danger:hover { background: rgba(239, 68, 68, 0.3); }
+    .key-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .key-strip .btn {
+      padding: 7px 11px;
+      font-size: 0.84rem;
+    }
+    .actions-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+    .closed-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 36px 24px;
+      text-align: center;
+    }
+    .closed-box h2 { margin: 0 0 8px; }
+    .closed-box p { margin: 0; color: var(--muted); }
+    .hidden { display: none !important; }
+    .toast {
+      font-size: 0.84rem;
+      color: var(--muted);
+      min-height: 1.2em;
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <div id="closed-box" class="closed-box hidden">
+      <h2 id="closed-title">Verification session complete</h2>
+      <p id="closed-desc">This one-time verification portal link is no longer active. You can close this tab.</p>
+    </div>
+
+    <div id="portal-ui">
+      <header class="topbar">
+        <div class="title-group">
+          <span class="pill">Live Verification Portal</span>
+          <h1 id="reason" class="reason">Connecting to browser…</h1>
+          <div id="url-bar" class="url-bar"></div>
+        </div>
+        <div class="security-note">
+          Direct to your browser · Passwords &amp; MFA are never logged or sent to AI
+        </div>
+      </header>
+
+      <div id="viewport-card" class="viewport-card" tabindex="0">
+        <img id="viewport-img" class="viewport-img" alt="Live browser view">
+      </div>
+
+      <section class="controls">
+        <div class="input-row">
+          <input id="cred-input" class="text-input" type="text" autocomplete="off" placeholder="Tap a field above, then type email, password, or MFA code here…">
+          <button id="toggle-mask" class="btn" type="button">Hide</button>
+          <button id="send-text" class="btn btn-accent" type="button">Type into Page</button>
+          <button id="send-enter" class="btn btn-accent" type="button">Type + Enter</button>
+        </div>
+        <div class="key-strip">
+          <button class="btn" data-key="Enter" type="button">Enter</button>
+          <button class="btn" data-key="Tab" type="button">Tab</button>
+          <button class="btn" data-key="Backspace" type="button">Backspace</button>
+          <button class="btn" data-key="Escape" type="button">Esc</button>
+          <button class="btn" data-scroll="-450" type="button">Scroll ↑</button>
+          <button class="btn" data-scroll="450" type="button">Scroll ↓</button>
+          <button class="btn" data-nav="back" type="button">Back</button>
+          <button class="btn" data-nav="reload" type="button">Reload</button>
+        </div>
+        <div id="toast" class="toast">Tap anywhere on the screen above to click or focus an input.</div>
+      </section>
+
+      <div class="actions-bar">
+        <button id="btn-resume" class="btn btn-ok" type="button">I'm Done — Resume Agent</button>
+        <button id="btn-cancel" class="btn btn-danger" type="button">Cancel Task</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const params = new URLSearchParams(window.location.search);
+      let token = params.get("token") || "";
+      if (!token) {
+        const pathParts = window.location.pathname.replace(/\/+$/, "").split("/");
+        const last = pathParts[pathParts.length - 1];
+        if (last && last !== "portal") {
+          try {
+            token = decodeURIComponent(last);
+          } catch {
+            token = last;
+          }
+        }
+      }
+      const headers = { "x-portal-token": token, "content-type": "application/json" };
+
+      const elClosed = document.getElementById("closed-box");
+      const elClosedTitle = document.getElementById("closed-title");
+      const elClosedDesc = document.getElementById("closed-desc");
+      const elPortal = document.getElementById("portal-ui");
+      const elReason = document.getElementById("reason");
+      const elUrl = document.getElementById("url-bar");
+      const elCard = document.getElementById("viewport-card");
+      const elImg = document.getElementById("viewport-img");
+      const elInput = document.getElementById("cred-input");
+      const elToggleMask = document.getElementById("toggle-mask");
+      const elToast = document.getElementById("toast");
+
+      let viewportW = 1280;
+      let viewportH = 720;
+      let active = true;
+      let frameInFlight = false;
+      let lastBlobUrl = null;
+
+      function showClosed(title, desc) {
+        active = false;
+        elPortal.classList.add("hidden");
+        elClosedTitle.textContent = title;
+        elClosedDesc.textContent = desc;
+        elClosed.classList.remove("hidden");
+      }
+
+      function setToast(msg) {
+        elToast.textContent = msg;
+      }
+
+      async function fetchStatus() {
+        if (!token) {
+          showClosed("Missing portal token", "Open the verification portal from the link sent to Telegram or the Stage Panel.");
+          return false;
+        }
+        try {
+          const res = await fetch("/portal/status?token=" + encodeURIComponent(token), { cache: "no-store" });
+          if (res.status === 403) {
+            showClosed("Verification session ended", "The agent has resumed or this one-time link expired.");
+            return false;
+          }
+          const data = await res.json();
+          elReason.textContent = data.reason || "Complete verification";
+          elUrl.textContent = data.url || "";
+          if (data.viewport) {
+            viewportW = data.viewport.width || viewportW;
+            viewportH = data.viewport.height || viewportH;
+          }
+          return true;
+        } catch {
+          return true;
+        }
+      }
+
+      async function refreshFrame() {
+        if (!active || frameInFlight) return;
+        frameInFlight = true;
+        try {
+          const res = await fetch("/portal/frame?token=" + encodeURIComponent(token) + "&t=" + Date.now(), { cache: "no-store" });
+          if (res.status === 403) {
+            showClosed("Verification session ended", "The agent has resumed or this one-time link expired.");
+            return;
+          }
+          if (!res.ok) return;
+          const w = Number(res.headers.get("X-Viewport-Width"));
+          const h = Number(res.headers.get("X-Viewport-Height"));
+          const pageUrl = res.headers.get("X-Page-Url");
+          if (w > 0 && h > 0) {
+            viewportW = w;
+            viewportH = h;
+          }
+          if (pageUrl) {
+            elUrl.textContent = pageUrl;
+          }
+          const blob = await res.blob();
+          const url = URL.createObjectURL(blob);
+          elImg.src = url;
+          if (lastBlobUrl) URL.revokeObjectURL(lastBlobUrl);
+          lastBlobUrl = url;
+        } catch {
+          // Ignore transient polling error.
+        } finally {
+          frameInFlight = false;
+        }
+      }
+
+      async function postJson(path, body) {
+        const res = await fetch(path, { method: "POST", headers, body: JSON.stringify(body) });
+        if (res.status === 403) {
+          showClosed("Verification session ended", "The agent has resumed or this one-time link expired.");
+          return false;
+        }
+        return res.ok;
+      }
+
+      function spawnDot(clientX, clientY) {
+        const rect = elCard.getBoundingClientRect();
+        const dot = document.createElement("div");
+        dot.className = "tap-dot";
+        dot.style.left = (clientX - rect.left) + "px";
+        dot.style.top = (clientY - rect.top) + "px";
+        elCard.appendChild(dot);
+        setTimeout(() => dot.remove(), 600);
+      }
+
+      elImg.addEventListener("click", async (ev) => {
+        if (!active) return;
+        const rect = elImg.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
+        const x = Math.round(((ev.clientX - rect.left) / rect.width) * viewportW);
+        const y = Math.round(((ev.clientY - rect.top) / rect.height) * viewportH);
+        spawnDot(ev.clientX, ev.clientY);
+        setToast("Clicked (" + x + ", " + y + ")");
+        await postJson("/portal/click", { x, y });
+        setTimeout(refreshFrame, 180);
+      });
+
+      elCard.addEventListener("wheel", async (ev) => {
+        if (!active) return;
+        ev.preventDefault();
+        await postJson("/portal/scroll", { deltaY: ev.deltaY });
+        setTimeout(refreshFrame, 180);
+      }, { passive: false });
+
+      elToggleMask.addEventListener("click", () => {
+        const isPassword = elInput.type === "password";
+        elInput.type = isPassword ? "text" : "password";
+        elToggleMask.textContent = isPassword ? "Hide" : "Show";
+      });
+
+      async function sendTyped(submit) {
+        const text = elInput.value;
+        if (!text) return;
+        elInput.value = "";
+        setToast(submit ? "Sent input + Enter…" : "Sent input to focused field…");
+        await postJson("/portal/type", { text, submit });
+        setTimeout(refreshFrame, 250);
+      }
+
+      document.getElementById("send-text").addEventListener("click", () => sendTyped(false));
+      document.getElementById("send-enter").addEventListener("click", () => sendTyped(true));
+      elInput.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          sendTyped(true);
+        }
+      });
+
+      document.querySelectorAll("[data-key]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const key = btn.getAttribute("data-key");
+          setToast("Pressed " + key);
+          await postJson("/portal/key", { key });
+          setTimeout(refreshFrame, 200);
+        });
+      });
+
+      document.querySelectorAll("[data-scroll]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const deltaY = Number(btn.getAttribute("data-scroll"));
+          await postJson("/portal/scroll", { deltaY });
+          setTimeout(refreshFrame, 200);
+        });
+      });
+
+      document.querySelectorAll("[data-nav]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const action = btn.getAttribute("data-nav");
+          setToast("Browser " + action + "…");
+          await postJson("/portal/nav", { action });
+          setTimeout(refreshFrame, 400);
+        });
+      });
+
+      document.getElementById("btn-resume").addEventListener("click", async () => {
+        await postJson("/portal/resume", {});
+        showClosed("Agent resumed!", "The browser agent is continuing your task. You can close this tab.");
+      });
+
+      document.getElementById("btn-cancel").addEventListener("click", async () => {
+        await postJson("/portal/cancel", {});
+        showClosed("Task cancelled", "The task was cancelled safely.");
+      });
+
+      (async () => {
+        const ok = await fetchStatus();
+        if (!ok) return;
+        await refreshFrame();
+        setInterval(refreshFrame, 650);
+      })();
+    })();
+  </script>
+</body>
+</html>

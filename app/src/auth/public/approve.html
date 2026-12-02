@@ -1,0 +1,514 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Action Approval</title>
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    :root {
+      --bg: #0b101b;
+      --surface: #131b2c;
+      --surface-elevated: #1a253b;
+      --border: #263552;
+      --ink: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #6366f1;
+      --accent-hover: #4f46e5;
+      --ok: #10b981;
+      --ok-hover: #059669;
+      --danger: #ef4444;
+      --danger-hover: #dc2626;
+      --warn-bg: rgba(245, 158, 11, 0.16);
+      --warn-border: #f59e0b;
+      --warn-ink: #fef3c7;
+      --radius: 16px;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .wrap {
+      min-height: 100dvh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px 16px;
+    }
+
+    .card {
+      width: 100%;
+      max-width: 460px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 22px 20px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .top-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      text-transform: uppercase;
+      background: var(--surface-elevated);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+
+    .badge.full {
+      background: var(--warn-bg);
+      border-color: var(--warn-border);
+      color: var(--warn-ink);
+    }
+
+    .badge.one_tap {
+      background: rgba(56, 189, 248, 0.14);
+      border-color: #38bdf8;
+      color: #e0f2fe;
+    }
+
+    .badge.approved {
+      background: rgba(16, 185, 129, 0.16);
+      border-color: var(--ok);
+      color: #d1fae5;
+    }
+
+    .badge.denied, .badge.locked, .badge.expired {
+      background: rgba(239, 68, 68, 0.16);
+      border-color: var(--danger);
+      color: #fee2e2;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 20px;
+      line-height: 1.3;
+    }
+
+    .site-line {
+      font-size: 13px;
+      color: var(--muted);
+      word-break: break-word;
+    }
+
+    .summary-box {
+      background: var(--surface-elevated);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+      font-size: 15px;
+      line-height: 1.5;
+      word-break: break-word;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    label {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--muted);
+    }
+
+    input {
+      width: 100%;
+      min-height: 46px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--ink);
+      font-size: 16px;
+      outline: none;
+    }
+
+    input:focus {
+      border-color: var(--accent);
+    }
+
+    .helper-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .link-btn {
+      background: none;
+      border: none;
+      padding: 4px 0;
+      color: #93c5fd;
+      font-size: 13px;
+      cursor: pointer;
+      text-decoration: underline;
+    }
+
+    .link-btn:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+
+    .actions {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      margin-top: 4px;
+    }
+
+    .btn {
+      min-height: 48px;
+      border: none;
+      border-radius: 10px;
+      font-size: 15px;
+      font-weight: 600;
+      cursor: pointer;
+      color: #ffffff;
+      transition: background-color 0.15s ease, opacity 0.15s ease;
+    }
+
+    .btn:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    .btn-approve {
+      background: var(--ok);
+    }
+
+    .btn-approve:hover:not(:disabled) {
+      background: var(--ok-hover);
+    }
+
+    .btn-deny {
+      background: var(--danger);
+    }
+
+    .btn-deny:hover:not(:disabled) {
+      background: var(--danger-hover);
+    }
+
+    .feedback {
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 13px;
+      line-height: 1.4;
+      display: none;
+    }
+
+    .feedback.visible {
+      display: block;
+    }
+
+    .feedback.error {
+      background: rgba(239, 68, 68, 0.14);
+      border: 1px solid var(--danger);
+      color: #fecaca;
+    }
+
+    .feedback.info {
+      background: rgba(99, 102, 241, 0.16);
+      border: 1px solid var(--accent);
+      color: #e0e7ff;
+    }
+
+    .feedback.success {
+      background: rgba(16, 185, 129, 0.16);
+      border: 1px solid var(--ok);
+      color: #d1fae5;
+    }
+
+    .hidden {
+      display: none !important;
+    }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <section class="card" aria-labelledby="approval-heading">
+      <div class="top-row">
+        <span id="level-badge" class="badge">{{LEVEL_BADGE}}</span>
+        <span id="status-badge" class="badge">{{STATUS_BADGE}}</span>
+      </div>
+
+      <div>
+        <h1 id="approval-heading">Approval Required</h1>
+        <div id="site-text" class="site-line">Site: {{SITE}}</div>
+      </div>
+
+      <div id="summary-text" class="summary-box">{{SUMMARY}}</div>
+
+      <div id="feedback-box" class="feedback" role="status" aria-live="polite"></div>
+
+      <form id="approval-form" autocomplete="off">
+        <div id="full-auth-fields" class="hidden" style="display:flex; flex-direction:column; gap:12px;">
+          <div class="field">
+            <label for="passcode-input">Owner Passcode</label>
+            <input
+              id="passcode-input"
+              name="passcode"
+              type="password"
+              inputmode="numeric"
+              autocomplete="off"
+              placeholder="Enter passcode"
+            />
+          </div>
+
+          <div class="field">
+            <label id="second-factor-label" for="totp-input">6-Digit Authenticator Code</label>
+            <input
+              id="totp-input"
+              name="secondFactorCode"
+              type="text"
+              inputmode="numeric"
+              pattern="[0-9]{6}"
+              maxlength="6"
+              autocomplete="one-time-code"
+              placeholder="000000"
+            />
+            <div class="helper-row">
+              <button id="email-fallback-btn" type="button" class="link-btn">
+                Send email fallback code
+              </button>
+              <button id="use-totp-btn" type="button" class="link-btn hidden">
+                Use authenticator app instead
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div id="action-buttons" class="actions">
+          <button id="deny-btn" type="button" class="btn btn-deny">Deny</button>
+          <button id="approve-btn" type="submit" class="btn btn-approve">Approve</button>
+        </div>
+      </form>
+    </section>
+  </main>
+
+  <script>
+    (function () {
+      const state = {{APPROVAL_BOOTSTRAP_JSON}};
+      const token = new URLSearchParams(window.location.search).get("token") || "";
+      let useFallbackEmailCode = false;
+      let busy = false;
+
+      const levelBadge = document.getElementById("level-badge");
+      const statusBadge = document.getElementById("status-badge");
+      const fullFields = document.getElementById("full-auth-fields");
+      const passcodeInput = document.getElementById("passcode-input");
+      const totpInput = document.getElementById("totp-input");
+      const secondFactorLabel = document.getElementById("second-factor-label");
+      const emailFallbackBtn = document.getElementById("email-fallback-btn");
+      const useTotpBtn = document.getElementById("use-totp-btn");
+      const approveBtn = document.getElementById("approve-btn");
+      const denyBtn = document.getElementById("deny-btn");
+      const feedbackBox = document.getElementById("feedback-box");
+      const form = document.getElementById("approval-form");
+
+      function showFeedback(kind, message) {
+        feedbackBox.className = "feedback visible " + kind;
+        feedbackBox.textContent = message;
+      }
+
+      function renderState(current) {
+        levelBadge.textContent = current.level === "full" ? "Full Verification" : "One-Tap Approval";
+        levelBadge.className = "badge " + current.level;
+
+        statusBadge.textContent = current.status;
+        statusBadge.className = "badge " + current.status;
+
+        const isPending = current.status === "pending";
+        if (current.level === "full" && isPending) {
+          fullFields.classList.remove("hidden");
+          passcodeInput.required = true;
+          totpInput.required = true;
+        } else {
+          fullFields.classList.add("hidden");
+          passcodeInput.required = false;
+          totpInput.required = false;
+        }
+
+        approveBtn.disabled = !isPending || busy;
+        denyBtn.disabled = !isPending || busy;
+        emailFallbackBtn.disabled = !isPending || busy;
+
+        if (!isPending) {
+          if (current.status === "approved" || current.status === "used") {
+            showFeedback("success", "Approved. You may close this page.");
+          } else if (current.status === "denied") {
+            showFeedback("info", "Denied. The action will not proceed.");
+          } else if (current.status === "locked") {
+            showFeedback("error", "Approval locked after too many invalid attempts.");
+          } else if (current.status === "expired") {
+            showFeedback("error", "This approval request has expired.");
+          }
+        }
+      }
+
+      function setFallbackMode(enabled) {
+        useFallbackEmailCode = enabled;
+        if (enabled) {
+          secondFactorLabel.textContent = "6-Digit Email Fallback Code";
+          emailFallbackBtn.classList.add("hidden");
+          useTotpBtn.classList.remove("hidden");
+        } else {
+          secondFactorLabel.textContent = "6-Digit Authenticator Code";
+          emailFallbackBtn.classList.remove("hidden");
+          useTotpBtn.classList.add("hidden");
+        }
+      }
+
+      async function submitDecision(decision) {
+        if (busy) return;
+        busy = true;
+        renderState(state);
+
+        try {
+          const payload = {
+            token,
+            decision,
+          };
+          if (decision === "approve" && state.level === "full") {
+            payload.passcode = passcodeInput.value;
+            payload.secondFactorCode = totpInput.value.trim();
+            payload.useFallbackEmailCode = useFallbackEmailCode;
+          }
+
+          const res = await fetch(
+            "/" + encodeURIComponent(state.approvalId) + "/decision?token=" + encodeURIComponent(token),
+            {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "x-approval-token": token,
+              },
+              body: JSON.stringify(payload),
+            }
+          );
+          const data = await res.json();
+          if (data.status) {
+            state.status = data.status;
+          }
+          if (data.ok) {
+            passcodeInput.value = "";
+            totpInput.value = "";
+            renderState(state);
+          } else {
+            renderState(state);
+            if (data.error) {
+              showFeedback("error", data.error);
+            }
+          }
+        } catch (err) {
+          showFeedback("error", "Network error submitting decision.");
+        } finally {
+          busy = false;
+          renderState(state);
+        }
+      }
+
+      emailFallbackBtn.addEventListener("click", async function () {
+        if (busy) return;
+        busy = true;
+        renderState(state);
+        try {
+          const res = await fetch(
+            "/" + encodeURIComponent(state.approvalId) + "/email-code?token=" + encodeURIComponent(token),
+            {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "x-approval-token": token,
+              },
+              body: JSON.stringify({ token }),
+            }
+          );
+          const data = await res.json();
+          if (data.sent) {
+            setFallbackMode(true);
+            showFeedback(
+              "info",
+              "Fallback code sent to " + (data.maskedRecipient || "your email") + "."
+            );
+          } else {
+            showFeedback("error", data.error || "Unable to send fallback email code.");
+          }
+        } catch {
+          showFeedback("error", "Network error requesting email code.");
+        } finally {
+          busy = false;
+          renderState(state);
+        }
+      });
+
+      useTotpBtn.addEventListener("click", function () {
+        setFallbackMode(false);
+      });
+
+      form.addEventListener("submit", function (e) {
+        e.preventDefault();
+        void submitDecision("approve");
+      });
+
+      denyBtn.addEventListener("click", function () {
+        void submitDecision("deny");
+      });
+
+      renderState(state);
+
+      if (state.status === "pending") {
+        const timer = setInterval(async function () {
+          if (state.status !== "pending") {
+            clearInterval(timer);
+            return;
+          }
+          try {
+            const res = await fetch(
+              "/" + encodeURIComponent(state.approvalId) + "/status?token=" + encodeURIComponent(token),
+              { headers: { "x-approval-token": token } }
+            );
+            if (res.ok) {
+              const latest = await res.json();
+              if (latest.status && latest.status !== state.status) {
+                state.status = latest.status;
+                renderState(state);
+              }
+            }
+          } catch {
+            // ignore transient polling errors
+          }
+        }, 2500);
+      }
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,693 @@
+/**
+ * Core browser step primitives, matching the demo engine actions.
+ */
+export type Step =
+  | { action: "click"; role: string; name: string; nth?: number }
+  | { action: "fill"; role: string; name: string; value: string; nth?: number }
+  | { action: "select"; role: string; name: string; value: string; nth?: number }
+  | { action: "navigate"; url: string }
+  | { action: "press"; key: string }
+  | { action: "scroll"; direction: "down" | "up" }
+  | { action: "back" }
+  | { action: "wait"; ms: number };
+
+/** Interactive accessibility element extracted from a page snapshot. */
+export interface PageElement {
+  ref: string;
+  role: string;
+  name: string;
+}
+
+/** Observed page state returned by the browser engine after redaction. */
+export interface Snapshot {
+  url: string;
+  title: string;
+  elements: PageElement[];
+  pageText?: string;
+  screenshotPath?: string;
+  screenshotBase64?: string;
+  hasSensitiveValue?: boolean;
+  redactedFields?: string[];
+}
+
+/** Execution result for a single browser step. */
+export interface StepOutcome {
+  step: Step;
+  ok: boolean;
+  error?: string;
+  ms: number;
+  status?: "ok" | "failed" | "outcome_unknown";
+}
+
+/** Supported owner communication channels. */
+export type Channel = "terminal" | "telegram" | "phone" | "panel";
+
+/** Full lifecycle states of a persisted task. */
+export type TaskStatus =
+  | "queued"
+  | "running"
+  | "waiting_approval"
+  | "waiting_handoff"
+  | "waiting_user"
+  | "done"
+  | "unconfirmed"
+  | "could_not"
+  | "failed"
+  | "cancelled";
+
+/** Terminal states indicating a task is no longer active or waiting. */
+export type TerminalTaskStatus =
+  | "done"
+  | "unconfirmed"
+  | "could_not"
+  | "failed"
+  | "cancelled";
+
+/** How a task executes: via LLM tool loop or deterministic skill replay. */
+export type TaskMode = "ai" | "replay";
+
+/** Tool names exposed to the LLM in the runner tool loop. */
+export type ToolName =
+  | "look"
+  | "act"
+  | "navigate"
+  | "note"
+  | "recall"
+  | "ask_user"
+  | "hand_off"
+  | "run_skill"
+  | "finish";
+
+/** Append-only verified observation recorded during a task. */
+export interface CheckedItem {
+  item: string;
+  result: string;
+  addedAt: string;
+}
+
+/** Step currently executing or interrupted by a process crash. */
+export interface InflightStep {
+  step: Step;
+  toolCallId: string;
+  startedAt: string;
+}
+
+/** Code-owned task checkpoint persisted after every turn. */
+export interface Checkpoint {
+  goal: string;
+  criteria: string[];
+  checked: CheckedItem[];
+  next: string;
+  inflightStep: InflightStep | null;
+  finishRejections: number;
+}
+
+/** Persisted conversation record (one active per channel, closed after idle timeout). */
+export interface ConversationRecord {
+  id: string;
+  channel: Channel;
+  startedAt: string;
+  lastMessageAt: string;
+  endedAt: string | null;
+}
+
+/** Author role of a persisted conversation message. */
+export type MessageRole = "owner" | "agent" | "system";
+
+/** Persisted append-only message record with idempotent external ID support. */
+export interface MessageRecord {
+  id: string;
+  conversationId: string;
+  taskId: string | null;
+  channel: Channel;
+  externalId: string | null;
+  role: MessageRole;
+  content: string;
+  createdAt: string;
+}
+
+/** Persisted task record. */
+export interface TaskRecord {
+  id: string;
+  conversationId: string;
+  channel: Channel;
+  mode: TaskMode;
+  goal: string;
+  status: TaskStatus;
+  checkpoint: Checkpoint;
+  pendingQuestion: string | null;
+  summary: string | null;
+  turnCount: number;
+  consecutiveFailedTurns: number;
+  skillId: string | null;
+  createdAt: string;
+  startedAt: string | null;
+  updatedAt: string;
+  finishedAt: string | null;
+}
+
+/** Purpose tag for an append-only LLM call audit row. */
+export type LlmCallPurpose =
+  | "loop"
+  | "completion_check"
+  | "episode"
+  | "learning"
+  | "safety_check";
+
+/** Persisted append-only LLM call accounting record. */
+export interface LlmCallRecord {
+  id: string;
+  taskId: string;
+  turn: number;
+  purpose: LlmCallPurpose;
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  durationMs: number;
+  stopReason: string | null;
+  responseText: string | null;
+  createdAt: string;
+}
+
+/** Persisted append-only tool invocation record. */
+export interface ToolCallRecord {
+  id: string;
+  taskId: string;
+  llmCallId: string | null;
+  turn: number;
+  toolName: ToolName | string;
+  args: Record<string, unknown>;
+  resultText: string;
+  resultJson: Record<string, unknown> | null;
+  isError: boolean;
+  screenshotPath: string | null;
+  durationMs: number;
+  createdAt: string;
+}
+
+/** Security tier required to execute a gated step. */
+export type ApprovalLevel = "one_tap" | "full";
+
+/** Lifecycle state of an approval request. */
+export type ApprovalStatus =
+  | "pending"
+  | "approved"
+  | "denied"
+  | "expired"
+  | "locked"
+  | "used";
+
+/** Owner decision submitted for an approval request. */
+export type ApprovalDecision = "approve" | "deny" | "timeout";
+
+/** Persisted single-use approval record. */
+export interface ApprovalRecord {
+  id: string;
+  taskId: string;
+  toolCallId: string | null;
+  level: ApprovalLevel;
+  status: ApprovalStatus;
+  step: Step;
+  site: string;
+  summary: string;
+  tokenHash: string;
+  failedAttempts: number;
+  expiresAt: string;
+  resolvedAt: string | null;
+  usedAt: string | null;
+  createdAt: string;
+}
+
+/** Lifecycle state of a human handoff session. */
+export type HandoffStatus = "pending" | "resumed" | "cancelled" | "expired";
+
+/** Outcome reported when resolving a human handoff. */
+export type HandoffOutcome = "resumed" | "cancelled" | "expired";
+
+/** Persisted human handoff portal session record. */
+export interface HandoffRecord {
+  id: string;
+  taskId: string;
+  toolCallId: string | null;
+  status: HandoffStatus;
+  reason: string;
+  url: string;
+  tokenHash: string;
+  expiresAt: string;
+  resolvedAt: string | null;
+  createdAt: string;
+}
+
+/** Persisted phone call record (inbound or outbound Vapi call). */
+export interface CallRecord {
+  id: string;
+  vapiCallId: string;
+  conversationId: string | null;
+  taskId: string | null;
+  direction: "inbound" | "outbound";
+  controlUrl: string | null;
+  status: string;
+  startedAt: string;
+  endedAt: string | null;
+  endedReason: string | null;
+  transcript: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Delivery state of an outbox message. */
+export type OutboxStatus = "pending" | "sent" | "failed";
+
+/** Persisted transactional outbox message for reliable delivery across restarts. */
+export interface OutboxRecord {
+  id: string;
+  taskId: string | null;
+  conversationId: string | null;
+  channel: Channel;
+  kind: string;
+  payload: Record<string, unknown>;
+  status: OutboxStatus;
+  attempts: number;
+  maxAttempts: number;
+  nextAttemptAt: string;
+  lastError: string | null;
+  sentAt: string | null;
+  createdAt: string;
+}
+
+/** Episode scope: single task execution or an entire channel conversation. */
+export type EpisodeKind = "task" | "conversation";
+
+/** Persisted episodic memory summary record. */
+export interface EpisodeRecord {
+  id: string;
+  kind: EpisodeKind;
+  conversationId: string;
+  taskId: string | null;
+  channel: Channel;
+  goal: string | null;
+  sites: string[];
+  status: string | null;
+  turns: number | null;
+  durationMs: number | null;
+  whatWorked: string[];
+  whatFailed: string[];
+  summary: string;
+  ownerFeedback: string | null;
+  linkedTaskEpisodeIds: string[];
+  messageIds: string[];
+  createdAt: string;
+}
+
+/** Classification of typed knowledge entries. */
+export type KnowledgeType = "rule" | "pitfall" | "site_fact";
+
+/** Persisted typed knowledge entry retrieved by signature matching. */
+export interface KnowledgeEntry {
+  id: string;
+  type: KnowledgeType;
+  text: string;
+  site: string | null;
+  pageTypes: PageType[];
+  phases: TaskPhase[];
+  requiredTags: SignatureTag[];
+  boostTags: SignatureTag[];
+  timesRetrieved: number;
+  timesUsed: number;
+  timesHelped: number;
+  timesFailed: number;
+  confidence: number;
+  lastUsedAt: string | null;
+  active: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Audit log entry for knowledge entry mutations and rollbacks. */
+export interface KnowledgeHistoryRecord {
+  id: string;
+  entryId: string;
+  action: "create" | "update" | "deactivate" | "rollback";
+  previousSnapshot: Record<string, unknown> | null;
+  newSnapshot: Record<string, unknown>;
+  reason: string;
+  proposedBy: "owner" | "learner" | "system";
+  taskId: string | null;
+  createdAt: string;
+}
+
+/** Named parameter definition for a parameterized skill. */
+export interface SkillParameter {
+  name: string;
+  description: string;
+  required?: boolean;
+}
+
+/** Single recorded step template inside a skill, supporting {{param}} placeholders. */
+export interface SkillStepTemplate {
+  pathPattern: string;
+  step: Step;
+  description?: string;
+}
+
+/** Persisted parameterized browser procedure replayable without LLM calls. */
+export interface SkillRecord {
+  id: string;
+  name: string;
+  goalPattern: string;
+  site: string;
+  parameters: SkillParameter[];
+  steps: SkillStepTemplate[];
+  timesRetrieved: number;
+  timesUsed: number;
+  timesHelped: number;
+  confidence: number;
+  lastUsedAt: string | null;
+  sourceTaskId: string | null;
+  active: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Explicit fact stated by the owner (never inferred from web pages). */
+export interface PersonaFact {
+  key: string;
+  value: string;
+  source: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Owner preference learned across multiple tasks from owner choices/corrections. */
+export interface PersonaPreference {
+  id: string;
+  category: string;
+  preference: string;
+  site: string | null;
+  evidenceTaskIds: string[];
+  confidence: number;
+  observationCount: number;
+  lastSeenAt: string;
+  active: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Singleton table record storing hashed passcode, encrypted TOTP secret, and email fallback hash. */
+export interface AuthSecretRecord {
+  id: number;
+  passcodeHash: string | null;
+  totpEncryptedSecret: string | null;
+  fallbackCodeHash: string | null;
+  fallbackCodeExpiresAt: string | null;
+  updatedAt: string;
+}
+
+/** Coarse classification of the current web page. */
+export type PageType =
+  | "results_list"
+  | "item_page"
+  | "cart"
+  | "checkout"
+  | "login"
+  | "form"
+  | "seat_map"
+  | "article"
+  | "error"
+  | "other";
+
+/** Current phase of the task workflow. */
+export type TaskPhase = "find" | "compare" | "fill" | "pay" | "verify";
+
+/** Deterministic boolean feature tags extracted from page snapshot and task state. */
+export type SignatureTag =
+  | "cookie_banner"
+  | "modal_open"
+  | "login_form"
+  | "payment_fields"
+  | "duplicate_control_names"
+  | "date_picker"
+  | "pagination"
+  | "endless_scroll"
+  | "error_banner"
+  | "last_step_failed"
+  | "same_page_three_turns"
+  | "captcha_present"
+  | "otp_field"
+  | "price_visible"
+  | "cart_badge"
+  | "out_of_stock"
+  | "empty_results"
+  | "form_validation_error"
+  | "address_form"
+  | "shipping_options"
+  | "terms_checkbox"
+  | "discount_code_field"
+  | "external_redirect"
+  | "dropdown_select"
+  | "multi_step_wizard"
+  | "confirmation_number";
+
+/** Structured page and task signature used for deterministic memory retrieval. */
+export interface PageSignature {
+  site: string;
+  url: string;
+  pageType: PageType;
+  phase: TaskPhase;
+  tags: SignatureTag[];
+  goalWords: string[];
+  signatureHash: string;
+}
+
+/** Configurable scoring weights for memory retrieval. */
+export interface RetrievalWeights {
+  tagMatch: number;
+  goalMatch: number;
+  confidence: number;
+  recency: number;
+  novelty: number;
+  priorityRule: number;
+  priorityPitfall: number;
+  prioritySkill: number;
+  prioritySiteFact: number;
+  priorityPreference: number;
+  priorityEpisode: number;
+}
+
+/** Persisted application settings singleton row. */
+export interface AppSettings {
+  id: number;
+  maxTurns: number;
+  maxConsecutiveFailedTurns: number;
+  fullTurnsKept: number;
+  contextTokenBudget: number;
+  retrievalTokenBudget: number;
+  conversationIdleHours: number;
+  phoneCallbackThresholdSeconds: number;
+  approvalTimeoutSeconds: number;
+  handoffTimeoutSeconds: number;
+  approvalMaxAttempts: number;
+  memoryEnabled: boolean;
+  retrievalWeights: RetrievalWeights;
+  updatedAt: string;
+}
+
+/** Category of an item packed into memory retrieval context. */
+export type RetrievalItemKind =
+  | "rule"
+  | "pitfall"
+  | "skill"
+  | "site_fact"
+  | "preference"
+  | "episode";
+
+/** Detailed scoring breakdown for a candidate memory item. */
+export interface RetrievalCandidateScore {
+  itemId: string;
+  kind: RetrievalItemKind;
+  titleOrText: string;
+  score: number;
+  matchedTags: SignatureTag[];
+  goalScore: number;
+  confidence: number;
+  recency: number;
+  novelty: number;
+  priority: number;
+  estimatedTokens: number;
+  packed: boolean;
+}
+
+/** Memory item selected and formatted within the retrieval token budget. */
+export interface PackedMemoryItem {
+  itemId: string;
+  kind: RetrievalItemKind;
+  text: string;
+  score: number;
+  estimatedTokens: number;
+  meta?: Record<string, unknown>;
+}
+
+/** Output of a retrieval pass (either per-turn or on-demand recall). */
+export interface RetrievalResult {
+  signature: PageSignature;
+  items: PackedMemoryItem[];
+  topCandidates: RetrievalCandidateScore[];
+  totalTokens: number;
+  cacheHit: boolean;
+}
+
+/** Persisted append-only audit log of a memory retrieval pass. */
+export interface RetrievalLogRecord {
+  id: string;
+  taskId: string;
+  turn: number;
+  mode: "turn" | "recall";
+  query: string | null;
+  signature: PageSignature;
+  topCandidates: RetrievalCandidateScore[];
+  packedItemIds: string[];
+  totalTokens: number;
+  createdAt: string;
+}
+
+/** Citation linking a success criterion to a stored tool call quote. */
+export interface FinishEvidenceItem {
+  criterion: string;
+  toolCallId: string;
+  quote: string;
+}
+
+/** Structured completion claim submitted by the model via the finish tool. */
+export interface FinishClaim {
+  status: "done" | "could_not";
+  summary: string;
+  evidence: FinishEvidenceItem[];
+  checkedRefs?: string[];
+}
+
+/** Second-opinion verdict from the independent completion check. */
+export interface CompletionVerdict {
+  verdict: "met" | "not_met" | "cannot_tell";
+  reason: string;
+}
+
+/** Real-time runner event emitted to subscribed channels and the web panel. */
+export type TaskEvent =
+  | {
+      type: "task-started";
+      taskId: string;
+      conversationId: string;
+      goal: string;
+      channel: Channel;
+      mode: TaskMode;
+      at: number;
+    }
+  | {
+      type: "task-queued";
+      taskId: string;
+      conversationId: string;
+      goal: string;
+      channel: Channel;
+      at: number;
+    }
+  | {
+      type: "ai-call";
+      taskId: string;
+      turn: number;
+      model: string;
+      inputTokens: number;
+      outputTokens: number;
+      cacheReadTokens: number;
+      ms: number;
+      at: number;
+    }
+  | {
+      type: "step";
+      taskId: string;
+      turn: number;
+      index: number;
+      step: Step;
+      ok: boolean;
+      status: "ok" | "failed" | "outcome_unknown";
+      ms: number;
+      error?: string;
+      at: number;
+    }
+  | {
+      type: "note-added";
+      taskId: string;
+      kind: "criteria" | "checked" | "next";
+      text: string;
+      at: number;
+    }
+  | {
+      type: "approval-requested";
+      taskId: string;
+      approvalId: string;
+      level: ApprovalLevel;
+      summary: string;
+      approvalUrl?: string;
+      channel: Channel;
+      at: number;
+    }
+  | {
+      type: "approval-resolved";
+      taskId: string;
+      approvalId: string;
+      status: ApprovalStatus;
+      at: number;
+    }
+  | {
+      type: "handoff-requested";
+      taskId: string;
+      handoffId: string;
+      reason: string;
+      url: string;
+      portalUrl: string;
+      channel: Channel;
+      at: number;
+    }
+  | {
+      type: "handoff-resolved";
+      taskId: string;
+      handoffId: string;
+      status: HandoffStatus;
+      at: number;
+    }
+  | {
+      type: "question-asked";
+      taskId: string;
+      question: string;
+      channel: Channel;
+      at: number;
+    }
+  | {
+      type: "question-answered";
+      taskId: string;
+      answer: string;
+      channel: Channel;
+      at: number;
+    }
+  | {
+      type: "retrieval";
+      taskId: string;
+      turn: number;
+      signature: PageSignature;
+      packedCount: number;
+      totalTokens: number;
+      cacheHit: boolean;
+      at: number;
+    }
+  | {
+      type: "task-finished";
+      taskId: string;
+      status: TerminalTaskStatus;
+      summary: string;
+      turns: number;
+      ms: number;
+      mode: TaskMode;
+      channel: Channel;
+      at: number;
+    };

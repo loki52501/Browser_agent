@@ -1,0 +1,127 @@
+/** Application runtime configuration loaded from environment variables. */
+export interface AppConfig {
+  databaseUrl: string;
+  authEncryptionKey?: string;
+  shopPort: number;
+  panelPort: number;
+  vapiPort: number;
+  chromePath: string;
+  profileDir: string;
+  screenshotDir: string;
+  shopCurrency: string;
+  allowRealWeb: boolean;
+  portalBaseUrl?: string;
+  plannerModel: string;
+  anthropicApiKey?: string;
+  telegramBotToken?: string;
+  telegramChatId?: string;
+  vapiApiKey?: string;
+  vapiAssistantId?: string;
+  vapiWebhookSecret?: string;
+  vapiPhoneNumberId?: string;
+  ownerPhoneNumber?: string;
+  mailFrom?: string;
+  ownerEmail?: string;
+  smtpHost?: string;
+  smtpPort: number;
+  smtpSecure: boolean;
+  smtpUser?: string;
+  smtpPass?: string;
+}
+
+const DEFAULT_CHROME_PATH =
+  "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
+
+function optionalString(
+  env: Record<string, string | undefined>,
+  key: string
+): string | undefined {
+  const value = env[key]?.trim();
+  return value ? value : undefined;
+}
+
+function requireString(
+  env: Record<string, string | undefined>,
+  key: string
+): string {
+  const value = optionalString(env, key);
+  if (value === undefined) {
+    throw new Error(`Missing required environment variable: ${key}`);
+  }
+  return value;
+}
+
+function parseIntEnv(
+  env: Record<string, string | undefined>,
+  key: string,
+  fallback: number
+): number {
+  const raw = optionalString(env, key);
+  if (raw === undefined) return fallback;
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(`Invalid integer for ${key}: "${raw}"`);
+  }
+  return Number.parseInt(raw, 10);
+}
+
+function parsePortEnv(
+  env: Record<string, string | undefined>,
+  key: string,
+  fallback: number
+): number {
+  const port = parseIntEnv(env, key, fallback);
+  if (port < 1 || port > 65535) {
+    throw new Error(`Invalid port for ${key}: ${port} (expected 1-65535)`);
+  }
+  return port;
+}
+
+function parseBoolEnv(
+  env: Record<string, string | undefined>,
+  key: string,
+  fallback: boolean
+): boolean {
+  const raw = optionalString(env, key)?.toLowerCase();
+  if (raw === undefined) return fallback;
+  if (raw === "1" || raw === "true" || raw === "yes") return true;
+  if (raw === "0" || raw === "false" || raw === "no") return false;
+  throw new Error(`Invalid boolean for ${key}: "${raw}"`);
+}
+
+/**
+ * Loads and validates `AppConfig` from an environment variable dictionary.
+ * Defaults to `process.env` when no argument is provided.
+ */
+export function loadConfig(
+  env: Record<string, string | undefined> = process.env
+): AppConfig {
+  return {
+    databaseUrl: requireString(env, "DATABASE_URL"),
+    authEncryptionKey: optionalString(env, "AUTH_ENCRYPTION_KEY"),
+    shopPort: parsePortEnv(env, "SHOP_PORT", 4100),
+    panelPort: parsePortEnv(env, "PANEL_PORT", 4200),
+    vapiPort: parsePortEnv(env, "VAPI_PORT", 4300),
+    chromePath: optionalString(env, "CHROME_PATH") ?? DEFAULT_CHROME_PATH,
+    profileDir: optionalString(env, "PROFILE_DIR") ?? ".profile",
+    screenshotDir: optionalString(env, "SCREENSHOT_DIR") ?? "screenshots",
+    shopCurrency: optionalString(env, "SHOP_CURRENCY") ?? "₹",
+    allowRealWeb: parseBoolEnv(env, "ALLOW_REAL_WEB", true),
+    portalBaseUrl: optionalString(env, "PORTAL_BASE_URL"),
+    plannerModel: optionalString(env, "PLANNER_MODEL") ?? "claude-opus-5-5",
+    anthropicApiKey: optionalString(env, "ANTHROPIC_API_KEY"),
+    telegramBotToken: optionalString(env, "TELEGRAM_BOT_TOKEN"),
+    telegramChatId: optionalString(env, "TELEGRAM_CHAT_ID"),
+    vapiApiKey: optionalString(env, "VAPI_API_KEY"),
+    vapiAssistantId: optionalString(env, "VAPI_ASSISTANT_ID"),
+    vapiWebhookSecret: optionalString(env, "VAPI_WEBHOOK_SECRET"),
+    vapiPhoneNumberId: optionalString(env, "VAPI_PHONE_NUMBER_ID"),
+    ownerPhoneNumber: optionalString(env, "OWNER_PHONE_NUMBER"),
+    mailFrom: optionalString(env, "MAIL_FROM"),
+    ownerEmail: optionalString(env, "OWNER_EMAIL"),
+    smtpHost: optionalString(env, "SMTP_HOST"),
+    smtpPort: parsePortEnv(env, "SMTP_PORT", 587),
+    smtpSecure: parseBoolEnv(env, "SMTP_SECURE", false),
+    smtpUser: optionalString(env, "SMTP_USER"),
+    smtpPass: optionalString(env, "SMTP_PASS"),
+  };
+}

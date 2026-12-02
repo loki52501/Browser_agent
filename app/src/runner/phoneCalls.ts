@@ -1,0 +1,555 @@
+import type { Store } from "../model/store/Store";
+import type { CallRecord, TaskEvent, TerminalTaskStatus } from "../model/types";
+import type { Runner } from "./Runner";
+
+/** Inbound Vapi call lifecycle event forwarded into `PhoneCallCoordinator`. */
+export interface PhoneCallEvent {
+  kind: "status-update" | "end-of-call-report";
+  callId: string;
+  status?: string;
+  controlUrl?: string;
+  endedReason?: string;
+  transcript?: string;
+  startedAt?: string;
+  endedAt?: string;
+}
+
+/** Control payload posted to Vapi's per-call `controlUrl`. */
+export type VapiControlPayload =
+  | {
+      type: "add-message";
+      message: { role: "system"; content: string };
+      triggerResponseEnabled: boolean;
+    }
+  | {
+      type: "end-call";
+    };
+
+/** Dependencies injected into `PhoneCallCoordinator`. */
+export interface PhoneCallCoordinatorDeps {
+  store: Store;
+  runner: Runner;
+  postControl?: (controlUrl: string, payload: VapiControlPayload) => Promise<void>;
+  now?: () => Date;
+  /** Optional threshold override in milliseconds (used mainly by tests). */
+  thresholdMs?: number;
+}
+
+interface TrackedCall {
+  callId: string;
+  controlUrl: string | null;
+  status: string;
+  taskId: string | null;
+  conversationId: string | null;
+  ended: boolean;
+  endedByThreshold: boolean;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+const TERMINAL_TASK_STATUSES = new Set<string>([
+  "done",
+  "unconfirmed",
+  "could_not",
+  "failed",
+  "cancelled",
+]);
+
+const CALLBACK_NOTICE_PROMPT =
+  "This is taking a little longer. Tell the caller you will call them back when it is ready and end the call now.";
+
+async function defaultPostControl(
+  controlUrl: string,
+  payload: VapiControlPayload
+): Promise<void> {
+  const response = await fetch(controlUrl, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    throw new Error(`Vapi control POST failed with HTTP ${response.status}`);
+  }
+}
+
+function formatFinishedSpeech(
+  event: Extract<TaskEvent, { type: "task-finished" }>
+): string {
+  const prefix =
+    event.status === "done"
+      ? "The task is finished."
+      : event.status === "cancelled"
+        ? "The task was cancelled."
+        : `The task ended (${event.status}).`;
+  return `${prefix} Tell the caller concisely: ${event.summary}`;
+}
+
+function formatApprovalSpeech(
+  event: Extract<TaskEvent, { type: "approval-requested" }>
+): string {
+  if (event.level === "one_tap") {
+    return `Approval needed: ${event.summary}. An approval link was sent to Telegram. Ask the caller to approve on Telegram or say approve or cancel.`;
+  }
+  return `Security approval needed: ${event.summary}. Tell the caller that an approval link was sent to their Telegram.`;
+}
+
+function isTerminalStatus(status: string): status is TerminalTaskStatus {
+  return TERMINAL_TASK_STATUSES.has(status);
+}
+
+/**
+ * Coordinates live Vapi phone calls, 45-second call-back handoff timers,
+ * end-of-call transcript persistence, and outbound `callback` outbox enqueueing.
+ */
+export class PhoneCallCoordinator {
+  private readonly store: Store;
+  private readonly postControl: (
+    controlUrl: string,
+    payload: VapiControlPayload
+  ) => Promise<void>;
+  private readonly now: () => Date;
+  private readonly thresholdMs?: number;
+
+  private readonly calls = new Map<string, TrackedCall>();
+  private readonly taskToCallId = new Map<string, string>();
+  private readonly unsubscribe: () => void;
+  private workQueue: Promise<void> = Promise.resolve();
+  private disposed = false;
+
+  constructor(deps: PhoneCallCoordinatorDeps) {
+    this.store = deps.store;
+    this.postControl = deps.postControl ?? defaultPostControl;
+    this.now = deps.now ?? (() => new Date());
+    this.thresholdMs = deps.thresholdMs;
+    this.unsubscribe = deps.runner.onEvent((event) => {
+      void this.enqueueWork(() => this.handleRunnerEvent(event));
+    });
+  }
+
+  /**
+   * Handles a Vapi `status-update` or `end-of-call-report` event.
+   * Dropped calls never cancel any running task.
+   */
+  async handleCallEvent(ev: PhoneCallEvent): Promise<void> {
+    await this.enqueueWork(async () => {
+      const existing = await this.store.calls.getByVapiCallId(ev.callId);
+      const tracked = this.getOrCreateTracked(ev.callId, existing);
+
+      if (ev.kind === "status-update") {
+        const nextStatus = ev.status ?? existing?.status ?? "in-progress";
+        if (ev.controlUrl !== undefined) {
+          tracked.controlUrl = ev.controlUrl;
+        }
+        tracked.status = nextStatus;
+        if (nextStatus === "ended") {
+          tracked.ended = true;
+          this.clearCallTimer(tracked);
+        }
+
+        await this.store.calls.upsertCall({
+          vapiCallId: ev.callId,
+          direction: existing?.direction ?? "inbound",
+          status: nextStatus,
+          ...(ev.controlUrl !== undefined ? { controlUrl: ev.controlUrl } : {}),
+          ...(ev.startedAt !== undefined ? { startedAt: ev.startedAt } : {}),
+        });
+        return;
+      }
+
+      // end-of-call-report: clear timer, persist reason/transcript, never cancel task.
+      tracked.ended = true;
+      tracked.status = "ended";
+      this.clearCallTimer(tracked);
+
+      if (!existing) {
+        await this.store.calls.upsertCall({
+          vapiCallId: ev.callId,
+          direction: "inbound",
+          status: "ended",
+          ...(tracked.conversationId
+            ? { conversationId: tracked.conversationId }
+            : {}),
+          ...(tracked.taskId ? { taskId: tracked.taskId } : {}),
+          ...(tracked.controlUrl ? { controlUrl: tracked.controlUrl } : {}),
+          ...(ev.startedAt !== undefined ? { startedAt: ev.startedAt } : {}),
+        });
+      }
+
+      await this.store.calls.updateEndReport(
+        ev.callId,
+        ev.endedAt ?? this.now(),
+        ev.endedReason ?? "ended",
+        ev.transcript ?? ""
+      );
+    });
+  }
+
+  /**
+   * Links a running task and conversation to a Vapi call and starts the
+   * callback threshold timer (`settings.phoneCallbackThresholdSeconds * 1000`).
+   */
+  async attachTaskToCall(
+    taskId: string,
+    callId: string,
+    conversationId: string
+  ): Promise<void> {
+    await this.enqueueWork(async () => {
+      const existing = await this.store.calls.getByVapiCallId(callId);
+      const saved = await this.store.calls.upsertCall({
+        vapiCallId: callId,
+        conversationId,
+        taskId,
+        direction: existing?.direction ?? "inbound",
+        status: existing?.status ?? "in-progress",
+      });
+
+      const tracked = this.getOrCreateTracked(callId, saved);
+      tracked.taskId = taskId;
+      tracked.conversationId = conversationId;
+      if (!tracked.controlUrl && saved.controlUrl) {
+        tracked.controlUrl = saved.controlUrl;
+      }
+      this.taskToCallId.set(taskId, callId);
+      this.clearCallTimer(tracked);
+
+      if (this.disposed || tracked.ended || tracked.endedByThreshold) {
+        return;
+      }
+
+      const settings = await this.store.settings.get();
+      const delayMs =
+        this.thresholdMs ??
+        Math.max(1, settings.phoneCallbackThresholdSeconds * 1000);
+
+      tracked.timer = setTimeout(() => {
+        tracked.timer = null;
+        void this.enqueueWork(() => this.handleThresholdTimeout(callId, taskId));
+      }, delayMs);
+      tracked.timer.unref?.();
+    });
+  }
+
+  /** Returns the `controlUrl` of the currently live call, if any. */
+  getActiveControlUrl(): string | undefined {
+    let activeUrl: string | undefined;
+    for (const tracked of this.calls.values()) {
+      if (!tracked.ended && !tracked.endedByThreshold && tracked.controlUrl) {
+        activeUrl = tracked.controlUrl;
+      }
+    }
+    return activeUrl;
+  }
+
+  /** Awaits all queued call and runner event processing. */
+  async waitForPending(): Promise<void> {
+    await this.workQueue;
+  }
+
+  /** Stops all active threshold timers and unsubscribes from runner events. */
+  dispose(): void {
+    this.disposed = true;
+    this.unsubscribe();
+    for (const tracked of this.calls.values()) {
+      this.clearCallTimer(tracked);
+    }
+  }
+
+  private enqueueWork(fn: () => Promise<void>): Promise<void> {
+    const next = this.workQueue.then(fn, fn);
+    this.workQueue = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  }
+
+  private getOrCreateTracked(
+    callId: string,
+    record: CallRecord | null
+  ): TrackedCall {
+    const existing = this.calls.get(callId);
+    if (existing) {
+      if (!existing.controlUrl && record?.controlUrl) {
+        existing.controlUrl = record.controlUrl;
+      }
+      if (!existing.taskId && record?.taskId) {
+        existing.taskId = record.taskId;
+        this.taskToCallId.set(record.taskId, callId);
+      }
+      if (!existing.conversationId && record?.conversationId) {
+        existing.conversationId = record.conversationId;
+      }
+      if (record?.endedAt !== null && record?.endedAt !== undefined) {
+        existing.ended = true;
+      }
+      return existing;
+    }
+
+    const created: TrackedCall = {
+      callId,
+      controlUrl: record?.controlUrl ?? null,
+      status: record?.status ?? "in-progress",
+      taskId: record?.taskId ?? null,
+      conversationId: record?.conversationId ?? null,
+      ended: Boolean(record?.endedAt) || record?.status === "ended",
+      endedByThreshold: record?.status === "handed-off",
+      timer: null,
+    };
+    this.calls.set(callId, created);
+    if (created.taskId) {
+      this.taskToCallId.set(created.taskId, callId);
+    }
+    return created;
+  }
+
+  private clearCallTimer(tracked: TrackedCall): void {
+    if (tracked.timer !== null) {
+      clearTimeout(tracked.timer);
+      tracked.timer = null;
+    }
+  }
+
+  private async handleThresholdTimeout(
+    callId: string,
+    taskId: string
+  ): Promise<void> {
+    if (this.disposed) return;
+    const tracked = this.calls.get(callId);
+    if (
+      !tracked ||
+      tracked.ended ||
+      tracked.endedByThreshold ||
+      tracked.taskId !== taskId
+    ) {
+      return;
+    }
+
+    const task = await this.store.tasks.get(taskId);
+    if (!task || isTerminalStatus(task.status)) {
+      return;
+    }
+
+    tracked.endedByThreshold = true;
+    tracked.status = "handed-off";
+    this.clearCallTimer(tracked);
+
+    const dbCall = await this.store.calls.getByVapiCallId(callId);
+    const controlUrl = tracked.controlUrl ?? dbCall?.controlUrl ?? null;
+
+    if (controlUrl) {
+      try {
+        await this.postControl(controlUrl, {
+          type: "add-message",
+          message: { role: "system", content: CALLBACK_NOTICE_PROMPT },
+          triggerResponseEnabled: true,
+        });
+        await this.postControl(controlUrl, { type: "end-call" });
+      } catch {
+        // Call may already have closed; callback enqueue on task finish still proceeds.
+      }
+    }
+
+    await this.store.calls.upsertCall({
+      vapiCallId: callId,
+      direction: dbCall?.direction ?? "inbound",
+      status: "handed-off",
+    });
+  }
+
+  private async handleRunnerEvent(event: TaskEvent): Promise<void> {
+    if (this.disposed || !("channel" in event) || event.channel !== "phone") {
+      return;
+    }
+
+    switch (event.type) {
+      case "task-finished":
+        await this.handlePhoneTaskFinished(event);
+        return;
+      case "question-asked":
+        await this.handlePhoneQuestionAsked(event);
+        return;
+      case "approval-requested":
+        await this.handlePhoneApprovalRequested(event);
+        return;
+      case "handoff-requested":
+        await this.handlePhoneHandoffRequested(event);
+        return;
+      default:
+        return;
+    }
+  }
+
+  private async resolveLiveCallForTask(taskId: string): Promise<{
+    tracked: TrackedCall | null;
+    controlUrl: string | null;
+    conversationId: string | null;
+    isLive: boolean;
+  }> {
+    const callId = this.taskToCallId.get(taskId);
+    const dbCall = callId ? await this.store.calls.getByVapiCallId(callId) : null;
+    const tracked = callId ? this.getOrCreateTracked(callId, dbCall) : null;
+    const controlUrl = tracked?.controlUrl ?? dbCall?.controlUrl ?? null;
+    const conversationId =
+      tracked?.conversationId ??
+      dbCall?.conversationId ??
+      (await this.store.tasks.get(taskId))?.conversationId ??
+      null;
+    const isLive =
+      tracked !== null &&
+      !tracked.ended &&
+      !tracked.endedByThreshold &&
+      Boolean(controlUrl);
+
+    return { tracked, controlUrl, conversationId, isLive };
+  }
+
+  private async markPendingPhoneOutboxSent(
+    taskId: string,
+    kinds: readonly string[]
+  ): Promise<void> {
+    const rows = await this.store.outbox.listByTask(taskId);
+    const kindSet = new Set(kinds);
+    const now = this.now();
+    for (const row of rows) {
+      if (
+        row.channel === "phone" &&
+        row.status === "pending" &&
+        kindSet.has(row.kind)
+      ) {
+        await this.store.outbox.markSent(row.id, now);
+      }
+    }
+  }
+
+  private async enqueuePhoneCallback(
+    taskId: string,
+    conversationId: string | null,
+    payload: Record<string, unknown>
+  ): Promise<void> {
+    await this.store.outbox.enqueue({
+      taskId,
+      conversationId,
+      channel: "phone",
+      kind: "callback",
+      maxAttempts: 2,
+      payload: {
+        ...payload,
+        taskId,
+        fallbackChannel: "telegram",
+      },
+      nextAttemptAt: this.now(),
+    });
+  }
+
+  private async handlePhoneTaskFinished(
+    event: Extract<TaskEvent, { type: "task-finished" }>
+  ): Promise<void> {
+    const { tracked, controlUrl, conversationId, isLive } =
+      await this.resolveLiveCallForTask(event.taskId);
+    if (tracked) {
+      this.clearCallTimer(tracked);
+    }
+
+    await this.markPendingPhoneOutboxSent(event.taskId, ["text"]);
+
+    if (isLive && controlUrl) {
+      try {
+        await this.postControl(controlUrl, {
+          type: "add-message",
+          message: { role: "system", content: formatFinishedSpeech(event) },
+          triggerResponseEnabled: true,
+        });
+        return;
+      } catch {
+        if (tracked) {
+          tracked.ended = true;
+        }
+      }
+    }
+
+    await this.enqueuePhoneCallback(event.taskId, conversationId, {
+      text: event.summary,
+      status: event.status,
+    });
+  }
+
+  private async handlePhoneQuestionAsked(
+    event: Extract<TaskEvent, { type: "question-asked" }>
+  ): Promise<void> {
+    const { tracked, controlUrl, conversationId, isLive } =
+      await this.resolveLiveCallForTask(event.taskId);
+
+    await this.markPendingPhoneOutboxSent(event.taskId, ["question"]);
+
+    if (isLive && controlUrl) {
+      try {
+        await this.postControl(controlUrl, {
+          type: "add-message",
+          message: {
+            role: "system",
+            content: `Ask the caller concisely: ${event.question}`,
+          },
+          triggerResponseEnabled: true,
+        });
+        return;
+      } catch {
+        if (tracked) {
+          tracked.ended = true;
+        }
+      }
+    }
+
+    await this.enqueuePhoneCallback(event.taskId, conversationId, {
+      text: event.question,
+      kind: "question",
+    });
+  }
+
+  private async handlePhoneApprovalRequested(
+    event: Extract<TaskEvent, { type: "approval-requested" }>
+  ): Promise<void> {
+    const { tracked, controlUrl, isLive } =
+      await this.resolveLiveCallForTask(event.taskId);
+
+    await this.markPendingPhoneOutboxSent(event.taskId, ["approval_request"]);
+
+    if (isLive && controlUrl) {
+      try {
+        await this.postControl(controlUrl, {
+          type: "add-message",
+          message: { role: "system", content: formatApprovalSpeech(event) },
+          triggerResponseEnabled: true,
+        });
+      } catch {
+        if (tracked) {
+          tracked.ended = true;
+        }
+      }
+    }
+  }
+
+  private async handlePhoneHandoffRequested(
+    event: Extract<TaskEvent, { type: "handoff-requested" }>
+  ): Promise<void> {
+    const { tracked, controlUrl, isLive } =
+      await this.resolveLiveCallForTask(event.taskId);
+
+    await this.markPendingPhoneOutboxSent(event.taskId, ["handoff_request"]);
+
+    if (isLive && controlUrl) {
+      try {
+        await this.postControl(controlUrl, {
+          type: "add-message",
+          message: {
+            role: "system",
+            content: `Human verification is required: ${event.reason}. Tell the caller that a Verification Portal link was sent to their Telegram.`,
+          },
+          triggerResponseEnabled: true,
+        });
+      } catch {
+        if (tracked) {
+          tracked.ended = true;
+        }
+      }
+    }
+  }
+}

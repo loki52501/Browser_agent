@@ -1,0 +1,3920 @@
+import { createHash, randomUUID } from "node:crypto";
+import path from "node:path";
+import type { Engine } from "../adapters/engine/Engine";
+import type {
+  LlmAdapter,
+  LlmCallResponse,
+  LlmToolUse,
+} from "../adapters/llm/Llm";
+import type {
+  AuthService,
+  SubmitApprovalDecisionInput,
+  SubmitApprovalDecisionResult,
+} from "../auth/Auth";
+import type {
+  EpisodeWriter,
+  Learner,
+  PersonaService,
+  Retriever,
+  SignatureBuilder,
+  SkillService,
+} from "../model/memory/Memory";
+import type { Store } from "../model/store/Store";
+import type {
+  AppSettings,
+  ApprovalDecision,
+  ApprovalLevel,
+  ApprovalRecord,
+  ApprovalStatus,
+  Channel,
+  Checkpoint,
+  FinishClaim,
+  HandoffOutcome,
+  HandoffRecord,
+  PageSignature,
+  SkillRecord,
+  Snapshot,
+  Step,
+  StepOutcome,
+  TaskEvent,
+  TaskRecord,
+  TerminalTaskStatus,
+  ToolCallRecord,
+} from "../model/types";
+import {
+  addCheckedItem,
+  addCriterion,
+  clearInflightStep,
+  createInitialCheckpoint,
+  incrementFinishRejections,
+  setInflightStep,
+  setNextIntention,
+} from "./checkpoint";
+import { verifyTaskCompletion } from "./completion";
+import {
+  buildLlmContext,
+  type ContextToolCall,
+  type ContextToolResult,
+  type ContextTurn,
+} from "./contextBuilder";
+import type {
+  Gate,
+  LiveBrowserFrame,
+  OriginCheckResult,
+  ReplaySkillResult,
+  Runner,
+  RunnerMessageInput,
+  RunnerStatus,
+  StartTaskResult,
+  StepClassification,
+  SubmitMessageResult,
+} from "./Runner";
+
+const BASIC_APPROVAL_LABEL_PATTERN =
+  /\b(pay|place (your )?order|buy now|confirm (order|payment)|complete (purchase|order)|submit order)\b/i;
+
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const SECRET_REJECTION_REASON =
+  "Passcodes and codes must only be entered on the approval page. Please change your passcode now.";
+
+const TELEGRAM_MISSING_REASON =
+  "Approval/verification links require Telegram, which is not configured";
+
+const OUTCOME_UNKNOWN_TEXT =
+  "Process restarted mid-step; outcome unknown. Do not assume this step succeeded or re-run blindly—inspect the page first.";
+
+const WAITER_POLL_MS = 50;
+
+/** Dependencies injected into `TaskRunner`. */
+export interface TaskRunnerDeps {
+  store: Store;
+  engine: Engine;
+  llm: LlmAdapter;
+  shopUrl: string;
+  allowRealWeb: boolean;
+  gate?: Gate;
+  auth?: AuthService;
+  detectVerificationGate?: (snapshot: Snapshot) => string | null;
+  getPortalBaseUrl?: () => string;
+  getApprovalBaseUrl?: () => string;
+  screenshotDir?: string;
+  signatureBuilder?: SignatureBuilder;
+  retriever?: Retriever;
+  persona?: PersonaService;
+  skills?: SkillService;
+  episodes?: EpisodeWriter;
+  learner?: Learner;
+  telegramConfigured?: () => boolean;
+  onAfterTaskFinished?: (taskId: string) => void | Promise<void>;
+  now?: () => Date;
+}
+
+interface WaiterEntry<T> {
+  resolve: (value: T) => void;
+  settled: boolean;
+}
+
+interface ActiveRunControl {
+  taskId: string;
+  cancelRequested: boolean;
+  startedAtMs: number;
+  approvalWaiters: Map<string, WaiterEntry<ApprovalStatus | "cancelled">>;
+  handoffWaiters: Map<string, WaiterEntry<HandoffOutcome>>;
+  userWaiter: WaiterEntry<{ cancelled: boolean; answer?: string }> | null;
+}
+
+interface TurnExecutionOutcome {
+  terminated: boolean;
+  turnFailed: boolean;
+  cancelled: boolean;
+  pausedForApproval?: boolean;
+}
+
+function isUuid(value: string | null | undefined): value is string {
+  return typeof value === "string" && UUID_PATTERN.test(value);
+}
+
+function sha256Hex(raw: string): string {
+  return createHash("sha256").update(raw).digest("hex");
+}
+
+function safeHostname(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).hostname || rawUrl;
+  } catch {
+    return rawUrl;
+  }
+}
+
+function safeOrigin(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+function stripSnapshotBase64(snapshot: Snapshot): Snapshot {
+  const { screenshotBase64: _ignored, ...rest } = snapshot;
+  return structuredClone(rest);
+}
+
+function formatSnapshotResultText(snapshot: Snapshot): string {
+  const lines: string[] = [
+    `URL: ${snapshot.url}`,
+    `Title: ${snapshot.title}`,
+  ];
+  if (snapshot.hasSensitiveValue) {
+    const fields =
+      snapshot.redactedFields && snapshot.redactedFields.length > 0
+        ? `: ${snapshot.redactedFields.join(", ")}`
+        : "";
+    lines.push(`[Sensitive fields redacted${fields}; screenshot omitted]`);
+  }
+  lines.push(`Elements (${snapshot.elements.length}):`);
+  for (const el of snapshot.elements) {
+    lines.push(`- [${el.ref}] ${el.role}: ${el.name}`);
+  }
+  if (snapshot.pageText && snapshot.pageText.trim().length > 0) {
+    lines.push("Page text:");
+    lines.push(snapshot.pageText);
+  }
+  return lines.join("\n");
+}
+
+function formatStepText(step: Step): string {
+  switch (step.action) {
+    case "click":
+      return `click ${step.role} "${step.name}"`;
+    case "fill":
+      return `fill ${step.role} "${step.name}"`;
+    case "select":
+      return `select "${step.value}" in ${step.role} "${step.name}"`;
+    case "navigate":
+      return `navigate ${step.url}`;
+    case "press":
+      return `press ${step.key}`;
+    case "scroll":
+      return `scroll ${step.direction}`;
+    case "back":
+      return "back";
+    case "wait":
+      return `wait ${step.ms}ms`;
+  }
+}
+
+function buildFallbackSignature(
+  url: string,
+  goal: string,
+  snapshot?: Snapshot
+): PageSignature {
+  const site = safeHostname(url);
+  const goalWords = goal
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length > 1)
+    .slice(0, 16);
+  const sigInput = `${site}|${url}|${goalWords.join(",")}`;
+  return {
+    site,
+    url: snapshot?.url ?? url,
+    pageType: "other",
+    phase: "find",
+    tags: [],
+    goalWords,
+    signatureHash: sha256Hex(sigInput).slice(0, 16),
+  };
+}
+
+function instantiateSkillStepsFallback(
+  skill: SkillRecord,
+  params: Record<string, string>
+): Step[] {
+  for (const p of skill.parameters) {
+    if (p.required && !(p.name in params)) {
+      throw new Error(`Missing required skill parameter "${p.name}"`);
+    }
+  }
+
+  const substitute = (text: string): string =>
+    text.replace(/\{\{(\w+)\}\}/g, (_m, key: string) => {
+      if (!(key in params)) {
+        throw new Error(`Missing skill parameter "${key}"`);
+      }
+      return params[key];
+    });
+
+  return skill.steps.map((tmpl) => {
+    const step = structuredClone(tmpl.step);
+    if ("name" in step && typeof step.name === "string") {
+      step.name = substitute(step.name);
+    }
+    if ("value" in step && typeof step.value === "string") {
+      step.value = substitute(step.value);
+    }
+    if ("url" in step && typeof step.url === "string") {
+      step.url = substitute(step.url);
+    }
+    if ("key" in step && typeof step.key === "string") {
+      step.key = substitute(step.key);
+    }
+    return step;
+  });
+}
+
+function isStepCommandStop(text: string): boolean {
+  const lower = text.trim().toLowerCase();
+  return lower === "stop" || lower === "/stop";
+}
+
+function isReplayCommand(text: string): boolean {
+  const lower = text.trim().toLowerCase();
+  return (
+    lower === "again" ||
+    lower === "same again" ||
+    lower === "same order again"
+  );
+}
+
+function isNewConversationCommand(text: string): boolean {
+  const lower = text.trim().toLowerCase();
+  return (
+    lower === "/new" ||
+    lower === "new conversation" ||
+    lower === "start new conversation"
+  );
+}
+
+/**
+ * Creates the Phase 2 default deterministic safety gate using origin checks and
+ * the standard payment/order label pattern returning `level: "full"`.
+ */
+export function createDefaultGate(shopUrl: string): Gate {
+  const defaultShopOrigin = safeOrigin(shopUrl);
+
+  return {
+    classifyStep(
+      step: Step,
+      _signature: PageSignature,
+      _url: string
+    ): StepClassification {
+      if (step.action === "click" && BASIC_APPROVAL_LABEL_PATTERN.test(step.name)) {
+        return {
+          needsApproval: true,
+          level: "full",
+          reason: `Matched gated action label "${step.name}"`,
+        };
+      }
+      return {
+        needsApproval: false,
+        level: null,
+        reason: "Non-gated step",
+      };
+    },
+
+    checkOrigin(
+      url: string,
+      allowRealWeb: boolean,
+      allowedOrigin?: string
+    ): OriginCheckResult {
+      let parsed: URL;
+      try {
+        parsed = new URL(url);
+      } catch {
+        return {
+          allowed: false,
+          origin: null,
+          reason: `Invalid URL "${url}"`,
+        };
+      }
+
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        return {
+          allowed: false,
+          origin: parsed.origin,
+          reason: `Blocked unsupported URL protocol "${parsed.protocol}"`,
+        };
+      }
+
+      if (!allowRealWeb) {
+        const expected = allowedOrigin ?? defaultShopOrigin;
+        if (expected && parsed.origin !== expected) {
+          return {
+            allowed: false,
+            origin: parsed.origin,
+            reason: `Navigation to ${parsed.origin} blocked because allowRealWeb is false (allowed: ${expected})`,
+          };
+        }
+      }
+
+      return { allowed: true, origin: parsed.origin };
+    },
+
+    buildApprovalSummary(step: Step, snapshot: Snapshot): string {
+      const host = safeHostname(snapshot.url);
+      const label = "name" in step ? step.name : formatStepText(step);
+      const titleSuffix = snapshot.title ? ` (${snapshot.title})` : "";
+      return `Confirm "${label}" on ${host}${titleSuffix}`;
+    },
+  };
+}
+
+/**
+ * Core task orchestrator implementing the §6 tool loop, transactional checkpointing,
+ * waiting-state management, and crash recovery.
+ */
+export class TaskRunner implements Runner {
+  private readonly store: Store;
+  private readonly engine: Engine;
+  private readonly llm: LlmAdapter;
+  private readonly shopUrl: string;
+  private readonly allowRealWeb: boolean;
+  private readonly gate: Gate;
+  private readonly auth?: AuthService;
+  private readonly detectVerificationGate: (snapshot: Snapshot) => string | null;
+  private readonly getPortalBaseUrl?: () => string;
+  private readonly getApprovalBaseUrl?: () => string;
+  private readonly screenshotDir?: string;
+  private readonly signatureBuilder?: SignatureBuilder;
+  private readonly retriever?: Retriever;
+  private readonly persona?: PersonaService;
+  private readonly skills?: SkillService;
+  private readonly episodes?: EpisodeWriter;
+  private readonly learner?: Learner;
+  private readonly telegramConfigured?: () => boolean;
+  private readonly onAfterTaskFinished?: (taskId: string) => void | Promise<void>;
+  private readonly now: () => Date;
+
+  private readonly eventListeners = new Set<(event: TaskEvent) => void>();
+  private readonly snapshotCache = new Map<string, Snapshot>();
+  private readonly taskApprovalIds = new Map<string, Set<string>>();
+  private readonly pendingSteeringByTask = new Map<string, Array<{ id: string; content: string }>>();
+  private readonly consumedSteeringIds = new Set<string>();
+
+  private activeControl: ActiveRunControl | null = null;
+  private activeRunPromise: Promise<void> | null = null;
+  private lastCompletedSkill: { skillId: string; params: Record<string, string> } | null = null;
+  private mutationQueue: Promise<unknown> = Promise.resolve();
+  private liveFrameCache: LiveBrowserFrame | null = null;
+  private liveFrameInFlight: Promise<LiveBrowserFrame | null> | null = null;
+
+  constructor(deps: TaskRunnerDeps) {
+    this.store = deps.store;
+    this.engine = deps.engine;
+    this.llm = deps.llm;
+    this.shopUrl = deps.shopUrl;
+    this.allowRealWeb = deps.allowRealWeb;
+    this.gate = deps.gate ?? createDefaultGate(deps.shopUrl);
+    this.auth = deps.auth;
+    this.detectVerificationGate = deps.detectVerificationGate ?? (() => null);
+    this.getPortalBaseUrl = deps.getPortalBaseUrl;
+    this.getApprovalBaseUrl = deps.getApprovalBaseUrl;
+    this.screenshotDir = deps.screenshotDir;
+    this.signatureBuilder = deps.signatureBuilder;
+    this.retriever = deps.retriever;
+    this.persona = deps.persona;
+    this.skills = deps.skills;
+    this.episodes = deps.episodes;
+    this.learner = deps.learner;
+    this.telegramConfigured = deps.telegramConfigured;
+    this.onAfterTaskFinished = deps.onAfterTaskFinished;
+    this.now = deps.now ?? (() => new Date());
+  }
+
+  onEvent(cb: (event: TaskEvent) => void): () => void {
+    this.eventListeners.add(cb);
+    return () => {
+      this.eventListeners.delete(cb);
+    };
+  }
+
+  private emit(event: TaskEvent): void {
+    for (const listener of this.eventListeners) {
+      try {
+        listener(event);
+      } catch {
+        // Listener errors must never disrupt the runner loop.
+      }
+    }
+  }
+
+  private withLock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.mutationQueue.then(fn, fn);
+    this.mutationQueue = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  }
+
+  async submitMessage(msg: RunnerMessageInput): Promise<SubmitMessageResult> {
+    return this.withLock(async () => {
+      const now = this.now();
+      const settings = await this.store.settings.get();
+
+      // Never store passcodes/codes in messages or send them to the LLM.
+      if (this.auth?.looksLikePasscode(msg.text)) {
+        const conv = await this.store.conversations.getOrCreateActive(
+          msg.channel,
+          settings.conversationIdleHours,
+          now
+        );
+        await this.store.outbox.enqueue({
+          conversationId: conv.id,
+          channel: msg.channel,
+          kind: "text",
+          payload: { text: SECRET_REJECTION_REASON },
+          nextAttemptAt: now,
+        });
+        return {
+          action: "rejected_secret",
+          reason: SECRET_REJECTION_REASON,
+          conversationId: conv.id,
+        };
+      }
+
+      const conv = await this.store.conversations.getOrCreateActive(
+        msg.channel,
+        settings.conversationIdleHours,
+        now
+      );
+
+      const trimmed = msg.text.trim();
+      const active = await this.store.tasks.getActive();
+
+      let targetTaskId: string | null = null;
+      if (
+        !isStepCommandStop(trimmed) &&
+        !isReplayCommand(trimmed) &&
+        !isNewConversationCommand(trimmed) &&
+        active &&
+        (active.status === "running" ||
+          (active.status === "waiting_user" && active.pendingQuestion !== null))
+      ) {
+        targetTaskId = active.id;
+      }
+
+      const { message, inserted } = await this.store.messages.insertIdempotent({
+        conversationId: conv.id,
+        taskId: targetTaskId,
+        channel: msg.channel,
+        externalId: msg.externalId ?? null,
+        role: "owner",
+        content: msg.text,
+        createdAt: msg.receivedAt ?? now,
+      });
+
+      if (!inserted) {
+        return {
+          action: "replied",
+          reply: "Duplicate message ignored.",
+          conversationId: conv.id,
+        };
+      }
+
+      if (isNewConversationCommand(trimmed)) {
+        await this.store.conversations.close(conv.id, now);
+        if (this.episodes) {
+          try {
+            await this.episodes.writeConversationEpisode(conv.id);
+          } catch {
+            // Episode generation failure does not block starting a new conversation.
+          }
+        }
+        const nextConv = await this.store.conversations.getOrCreateActive(
+          msg.channel,
+          settings.conversationIdleHours,
+          now
+        );
+        return {
+          action: "replied",
+          reply: "Started a new conversation.",
+          conversationId: nextConv.id,
+        };
+      }
+
+      if (isStepCommandStop(trimmed)) {
+        if (active) {
+          await this.cancelActiveInternal();
+          return {
+            action: "cancelled",
+            taskId: active.id,
+            conversationId: conv.id,
+          };
+        }
+        return {
+          action: "replied",
+          reply: "No active task to cancel.",
+          conversationId: conv.id,
+        };
+      }
+
+      if (isReplayCommand(trimmed)) {
+        const replayRes = await this.replayLastSkillInternal(msg.channel, conv.id);
+        if (replayRes.ok) {
+          return {
+            action: "replayed_skill",
+            taskId: replayRes.taskId,
+            conversationId: conv.id,
+          };
+        }
+        return {
+          action: "replied",
+          reply:
+            replayRes.message ??
+            (replayRes.reason === "busy"
+              ? "Busy with another task right now."
+              : "No recent skill available to replay."),
+          conversationId: conv.id,
+        };
+      }
+
+      if (active && active.status === "waiting_user" && active.pendingQuestion !== null) {
+        await this.answerQuestionInternal(active.id, trimmed, true);
+        return {
+          action: "answered_question",
+          taskId: active.id,
+          conversationId: conv.id,
+        };
+      }
+
+      if (active && active.status === "running") {
+        const list = this.pendingSteeringByTask.get(active.id) ?? [];
+        list.push({ id: message.id, content: trimmed });
+        this.pendingSteeringByTask.set(active.id, list);
+        return {
+          action: "injected_to_active",
+          taskId: active.id,
+          conversationId: conv.id,
+        };
+      }
+
+      const startRes = await this.createAndMaybeStartTask(trimmed, msg.channel, conv.id);
+      if (!startRes.ok) {
+        return {
+          action: "replied",
+          reply: startRes.reason,
+          conversationId: conv.id,
+        };
+      }
+      return startRes.status === "queued"
+        ? {
+            action: "queued_task",
+            taskId: startRes.taskId,
+            conversationId: conv.id,
+          }
+        : {
+            action: "started_task",
+            taskId: startRes.taskId,
+            conversationId: conv.id,
+          };
+    });
+  }
+
+  async startTask(goal: string, channel: Channel): Promise<StartTaskResult> {
+    return this.withLock(async () => {
+      const settings = await this.store.settings.get();
+      const conv = await this.store.conversations.getOrCreateActive(
+        channel,
+        settings.conversationIdleHours,
+        this.now()
+      );
+      return this.createAndMaybeStartTask(goal, channel, conv.id);
+    });
+  }
+
+  private async createAndMaybeStartTask(
+    goal: string,
+    channel: Channel,
+    conversationId: string
+  ): Promise<StartTaskResult> {
+    const trimmed = goal.trim();
+    if (trimmed.length === 0) {
+      return { ok: false, reason: "Goal cannot be empty." };
+    }
+
+    const active = await this.store.tasks.getActive();
+    const busy = active !== null || this.activeControl !== null;
+
+    if (busy) {
+      const queued = await this.store.transaction(async (tx) => {
+        const task = await tx.tasks.create({
+          conversationId,
+          channel,
+          mode: "ai",
+          goal: trimmed,
+          status: "queued",
+          checkpoint: createInitialCheckpoint(trimmed),
+        });
+        await tx.outbox.enqueue({
+          taskId: task.id,
+          conversationId,
+          channel,
+          kind: "text",
+          payload: {
+            text: `Busy with another task — queued yours next: "${trimmed}".`,
+          },
+          nextAttemptAt: this.now(),
+        });
+        return task;
+      });
+      this.emit({
+        type: "task-queued",
+        taskId: queued.id,
+        conversationId,
+        goal: queued.goal,
+        channel,
+        at: this.now().getTime(),
+      });
+      return { ok: true, taskId: queued.id, status: "queued" };
+    }
+
+    const task = await this.store.tasks.create({
+      conversationId,
+      channel,
+      mode: "ai",
+      goal: trimmed,
+      status: "running",
+      checkpoint: createInitialCheckpoint(trimmed),
+    });
+
+    this.launchAiTask(task);
+    return { ok: true, taskId: task.id, status: "running" };
+  }
+
+  async replayLastSkill(channel: Channel): Promise<ReplaySkillResult> {
+    return this.withLock(async () => {
+      const settings = await this.store.settings.get();
+      const conv = await this.store.conversations.getOrCreateActive(
+        channel,
+        settings.conversationIdleHours,
+        this.now()
+      );
+      return this.replayLastSkillInternal(channel, conv.id);
+    });
+  }
+
+  private async replayLastSkillInternal(
+    channel: Channel,
+    conversationId: string
+  ): Promise<ReplaySkillResult> {
+    const active = await this.store.tasks.getActive();
+    if (active !== null || this.activeControl !== null) {
+      return { ok: false, reason: "busy", message: "Another task is currently active." };
+    }
+
+    let skill: SkillRecord | null = null;
+    let params: Record<string, string> = {};
+
+    if (this.lastCompletedSkill) {
+      const candidate = this.skills
+        ? await this.skills.get(this.lastCompletedSkill.skillId)
+        : await this.store.skills.get(this.lastCompletedSkill.skillId);
+      if (candidate && candidate.active) {
+        skill = candidate;
+        params = { ...this.lastCompletedSkill.params };
+      }
+    }
+
+    if (!skill) {
+      const allActive = this.skills
+        ? await this.skills.listActive()
+        : await this.store.skills.listActive();
+      const usedSkills = allActive
+        .filter((s) => s.active && s.lastUsedAt !== null)
+        .sort((a, b) => (b.lastUsedAt ?? "").localeCompare(a.lastUsedAt ?? ""));
+      skill = usedSkills[0] ?? allActive.find((s) => s.active) ?? null;
+    }
+
+    if (!skill) {
+      return { ok: false, reason: "none", message: "No skill found to replay." };
+    }
+
+    const goal = `Replay skill: ${skill.name}`;
+    const task = await this.store.tasks.create({
+      conversationId,
+      channel,
+      mode: "replay",
+      goal,
+      status: "running",
+      checkpoint: createInitialCheckpoint(goal),
+      skillId: skill.id,
+    });
+
+    this.launchReplayTask(task, skill, params);
+    return { ok: true, taskId: task.id };
+  }
+
+  async cancelActive(): Promise<boolean> {
+    return this.withLock(() => this.cancelActiveInternal());
+  }
+
+  private async cancelActiveInternal(): Promise<boolean> {
+    const active = await this.store.tasks.getActive();
+    const control = this.activeControl;
+
+    if (!active && !control) {
+      return false;
+    }
+
+    const taskId = active?.id ?? control!.taskId;
+    if (control && control.taskId === taskId) {
+      control.cancelRequested = true;
+    }
+
+    if (active && active.status === "waiting_approval") {
+      const pending = await this.store.approvals.getPendingForTask(taskId);
+      if (pending) {
+        await this.store.approvals.deny(pending.id, "denied");
+        const waiter = control?.approvalWaiters.get(pending.id);
+        if (waiter && !waiter.settled) {
+          waiter.resolve("cancelled");
+        }
+      }
+      if (!control) {
+        await this.finalizeCancelledTask(active, "Task cancelled while waiting for approval.");
+      }
+      return true;
+    }
+
+    if (active && active.status === "waiting_handoff") {
+      const pending = await this.store.handoffs.getPendingForTask(taskId);
+      if (pending) {
+        await this.store.handoffs.resolve(pending.id, "cancelled");
+        const waiter = control?.handoffWaiters.get(pending.id);
+        if (waiter && !waiter.settled) {
+          waiter.resolve("cancelled");
+        }
+      }
+      if (!control) {
+        await this.finalizeCancelledTask(active, "Task cancelled while waiting for handoff.");
+      }
+      return true;
+    }
+
+    if (active && active.status === "waiting_user") {
+      await this.store.tasks.setPendingQuestion(taskId, null);
+      if (control?.userWaiter && !control.userWaiter.settled) {
+        control.userWaiter.resolve({ cancelled: true });
+      } else if (!control) {
+        await this.finalizeCancelledTask(active, "Task cancelled while waiting for answer.");
+      }
+      return true;
+    }
+
+    return true;
+  }
+
+  async answerQuestion(taskId: string, answer: string): Promise<boolean> {
+    return this.answerQuestionInternal(taskId, answer, false);
+  }
+
+  private async answerQuestionInternal(
+    taskId: string,
+    answer: string,
+    alreadyInsertedMessage: boolean
+  ): Promise<boolean> {
+    const task = await this.store.tasks.get(taskId);
+    if (!task || task.status !== "waiting_user") {
+      return false;
+    }
+
+    const trimmed = answer.trim();
+    if (!alreadyInsertedMessage) {
+      await this.store.messages.insertIdempotent({
+        conversationId: task.conversationId,
+        taskId: task.id,
+        channel: task.channel,
+        role: "owner",
+        content: trimmed,
+        createdAt: this.now(),
+      });
+    }
+
+    const waiter =
+      this.activeControl?.taskId === taskId ? this.activeControl.userWaiter : null;
+    if (waiter && !waiter.settled) {
+      waiter.resolve({ cancelled: false, answer: trimmed });
+      return true;
+    }
+
+    return false;
+  }
+
+  async resolveOneTapApproval(
+    approvalId: string,
+    decision: ApprovalDecision
+  ): Promise<boolean> {
+    const approval = await this.store.approvals.get(approvalId);
+    if (!approval || approval.status !== "pending") {
+      return false;
+    }
+
+    if (approval.level === "full" && decision === "approve") {
+      return false;
+    }
+
+    if (decision === "approve") {
+      if (Date.parse(approval.expiresAt) <= this.now().getTime()) {
+        await this.store.approvals.deny(approvalId, "expired");
+        this.wakeApprovalWaiter(approval.taskId, approvalId, "expired");
+        return false;
+      }
+      const updated = await this.store.approvals.approve(approvalId);
+      if (!updated) return false;
+      this.wakeApprovalWaiter(approval.taskId, approvalId, "approved");
+      return true;
+    }
+
+    const targetStatus = decision === "timeout" ? "expired" : "denied";
+    const updated = await this.store.approvals.deny(approvalId, targetStatus);
+    if (!updated) return false;
+    this.wakeApprovalWaiter(approval.taskId, approvalId, targetStatus);
+    return true;
+  }
+
+  /**
+   * Submits a full or one-tap approval decision through `AuthService` and wakes
+   * any waiting task coroutine immediately.
+   */
+  async submitApprovalDecision(
+    input: SubmitApprovalDecisionInput
+  ): Promise<SubmitApprovalDecisionResult> {
+    if (!this.auth) {
+      return {
+        ok: false,
+        status: "denied",
+        error: "AuthService is not configured",
+      };
+    }
+
+    const result = await this.auth.submitApprovalDecision(input);
+    const approval = await this.store.approvals.get(input.approvalId);
+    if (approval && approval.status !== "pending") {
+      this.wakeApprovalWaiter(approval.taskId, approval.id, approval.status);
+    }
+    return result;
+  }
+
+  private wakeApprovalWaiter(
+    taskId: string,
+    approvalId: string,
+    status: ApprovalStatus | "cancelled"
+  ): void {
+    if (this.activeControl?.taskId !== taskId) return;
+    const waiter = this.activeControl.approvalWaiters.get(approvalId);
+    if (waiter && !waiter.settled) {
+      waiter.resolve(status);
+    }
+  }
+
+  async resolveHandoff(
+    handoffId: string,
+    outcome: HandoffOutcome
+  ): Promise<boolean> {
+    const handoff = await this.store.handoffs.get(handoffId);
+    if (!handoff || handoff.status !== "pending") {
+      return false;
+    }
+
+    const updated = await this.store.handoffs.resolve(handoffId, outcome);
+    if (!updated) return false;
+
+    if (this.activeControl?.taskId === handoff.taskId) {
+      const waiter = this.activeControl.handoffWaiters.get(handoffId);
+      if (waiter && !waiter.settled) {
+        waiter.resolve(outcome);
+      }
+    }
+    return true;
+  }
+
+  async status(): Promise<RunnerStatus> {
+    const active = await this.store.tasks.getActive();
+    const recoverable = await this.store.tasks.listRecoverable();
+    const queuedCount = recoverable.filter((t) => t.status === "queued").length;
+
+    if (!active) {
+      return {
+        activeTaskId: null,
+        status: "idle",
+        goal: null,
+        channel: null,
+        queuedCount,
+        pendingApprovalId: null,
+        pendingHandoffId: null,
+        pendingQuestion: null,
+      };
+    }
+
+    let pendingApprovalId: string | null = null;
+    let pendingHandoffId: string | null = null;
+
+    if (active.status === "waiting_approval") {
+      const app = await this.store.approvals.getPendingForTask(active.id);
+      pendingApprovalId = app?.id ?? null;
+    } else if (active.status === "waiting_handoff") {
+      const ho = await this.store.handoffs.getPendingForTask(active.id);
+      pendingHandoffId = ho?.id ?? null;
+    }
+
+    return {
+      activeTaskId: active.id,
+      status: active.status,
+      goal: active.goal,
+      channel: active.channel,
+      queuedCount,
+      pendingApprovalId,
+      pendingHandoffId,
+      pendingQuestion: active.pendingQuestion,
+    };
+  }
+
+  async captureLiveView(): Promise<LiveBrowserFrame | null> {
+    if (!this.engine.screenshotBuffer) {
+      return null;
+    }
+
+    if (
+      this.liveFrameCache &&
+      Date.now() - this.liveFrameCache.capturedAt < 750
+    ) {
+      return this.liveFrameCache;
+    }
+
+    if (this.liveFrameInFlight) {
+      return await this.liveFrameInFlight;
+    }
+
+    const screenshotBuffer = this.engine.screenshotBuffer.bind(this.engine);
+    const capturePromise = (async (): Promise<LiveBrowserFrame | null> => {
+      try {
+        const [png, viewport, url] = await Promise.all([
+          screenshotBuffer(),
+          this.engine.viewport
+            ? this.engine.viewport().catch(() => ({ width: 1280, height: 720 }))
+            : Promise.resolve({ width: 1280, height: 720 }),
+          this.engine.url().catch(() => ""),
+        ]);
+
+        if (!png || png.length === 0) {
+          return null;
+        }
+
+        const frame: LiveBrowserFrame = {
+          png,
+          url,
+          viewport,
+          capturedAt: Date.now(),
+        };
+        this.liveFrameCache = frame;
+        return frame;
+      } catch {
+        return null;
+      } finally {
+        this.liveFrameInFlight = null;
+      }
+    })();
+
+    this.liveFrameInFlight = capturePromise;
+    return await capturePromise;
+  }
+
+  async setCallControlUrl(callId: string, url: string): Promise<void> {
+    const existing = await this.store.calls.getByVapiCallId(callId);
+    await this.store.calls.upsertCall({
+      vapiCallId: callId,
+      conversationId: existing?.conversationId ?? null,
+      taskId: existing?.taskId ?? null,
+      direction: existing?.direction ?? "inbound",
+      controlUrl: url,
+      status: existing?.status ?? "in-progress",
+    });
+  }
+
+  /**
+   * Resolves once the currently active background task loop (if any) settles.
+   */
+  async waitForIdle(): Promise<void> {
+    while (this.activeRunPromise) {
+      await this.activeRunPromise;
+    }
+  }
+
+  async resumePending(): Promise<void> {
+    const recoverable = await this.store.tasks.listRecoverable();
+    if (recoverable.length === 0) return;
+
+    const activeTask = recoverable.find((t) => t.status !== "queued");
+    if (!activeTask) {
+      await this.startNextQueuedIfAny();
+      return;
+    }
+
+    if (activeTask.status === "running") {
+      await this.resumeRunningTask(activeTask);
+      return;
+    }
+
+    if (activeTask.status === "waiting_approval") {
+      const pendingApproval = await this.store.approvals.getPendingForTask(
+        activeTask.id
+      );
+      if (pendingApproval) {
+        this.launchResumedWaitingApproval(activeTask, pendingApproval);
+        return;
+      }
+      await this.store.tasks.updateStatus(activeTask.id, "running");
+      const refreshed = (await this.store.tasks.get(activeTask.id)) ?? activeTask;
+      await this.resumeRunningTask(refreshed);
+      return;
+    }
+
+    if (activeTask.status === "waiting_handoff") {
+      const pendingHandoff = await this.store.handoffs.getPendingForTask(
+        activeTask.id
+      );
+      if (pendingHandoff) {
+        this.launchResumedWaitingHandoff(activeTask, pendingHandoff);
+        return;
+      }
+      await this.store.tasks.updateStatus(activeTask.id, "running");
+      const refreshed = (await this.store.tasks.get(activeTask.id)) ?? activeTask;
+      await this.resumeRunningTask(refreshed);
+      return;
+    }
+
+    if (activeTask.status === "waiting_user") {
+      this.launchResumedWaitingUser(activeTask);
+    }
+  }
+
+  private async resumeRunningTask(task: TaskRecord): Promise<void> {
+    let current = task;
+    const llmCalls = await this.store.llmCalls.listByTask(task.id);
+    const loopCalls = llmCalls.filter((c) => c.purpose === "loop");
+    const lastLoopCall = loopCalls[loopCalls.length - 1] ?? null;
+
+    if (current.checkpoint.inflightStep !== null) {
+      const inflight = current.checkpoint.inflightStep;
+      const stepTurn = lastLoopCall?.turn ?? Math.max(1, current.turnCount + 1);
+      const stepToolCallId = isUuid(inflight.toolCallId)
+        ? inflight.toolCallId
+        : undefined;
+
+      current = await this.store.transaction(async (tx) => {
+        await tx.toolCalls.append({
+          id: stepToolCallId,
+          taskId: current.id,
+          llmCallId: lastLoopCall?.id ?? null,
+          turn: stepTurn,
+          toolName: inflight.step.action,
+          args: inflight.step as unknown as Record<string, unknown>,
+          resultText: OUTCOME_UNKNOWN_TEXT,
+          resultJson: {
+            status: "outcome_unknown",
+            step: inflight.step,
+          },
+          isError: true,
+          durationMs: 0,
+        });
+
+        const cleared = clearInflightStep(current.checkpoint);
+        const updated = await tx.tasks.updateCheckpoint(current.id, cleared);
+        return updated ?? { ...current, checkpoint: cleared };
+      });
+
+      this.emit({
+        type: "step",
+        taskId: current.id,
+        turn: stepTurn,
+        index: 0,
+        step: inflight.step,
+        ok: false,
+        status: "outcome_unknown",
+        ms: 0,
+        error: OUTCOME_UNKNOWN_TEXT,
+        at: this.now().getTime(),
+      });
+
+      if (lastLoopCall && current.turnCount < lastLoopCall.turn) {
+        current =
+          (await this.store.tasks.incrementTurns(current.id, 1)) ?? current;
+      }
+    } else if (lastLoopCall && current.turnCount < lastLoopCall.turn) {
+      current =
+        (await this.store.tasks.incrementTurns(current.id, 0)) ?? current;
+    }
+
+    const control = this.createRunControl(current);
+    this.activeControl = control;
+    this.emit({
+      type: "task-started",
+      taskId: current.id,
+      conversationId: current.conversationId,
+      goal: current.goal,
+      channel: current.channel,
+      mode: current.mode,
+      at: this.now().getTime(),
+    });
+
+    const promise = (async () => {
+      try {
+        const snap = await this.takeLookSnapshot(current.id, current.turnCount + 1);
+        const gateReason = this.detectVerificationGate(snap);
+        if (gateReason) {
+          const hoTurn = Math.max(1, current.turnCount);
+          const hoOutcome = await this.performHandoffPause(
+            current,
+            control,
+            hoTurn,
+            null,
+            randomUUID(),
+            gateReason
+          );
+          if (hoOutcome.cancelled) {
+            return;
+          }
+          if (hoOutcome.isError) {
+            await this.runTaskLoop(current, control);
+            return;
+          }
+        } else {
+          await this.appendRecoveryLook(current, snap);
+        }
+        await this.runTaskLoop(current, control);
+      } catch (err) {
+        await this.handleUnexpectedRunError(current, err);
+      } finally {
+        this.cleanupControl(control);
+      }
+    })();
+
+    this.activeRunPromise = promise;
+  }
+
+  private async appendRecoveryLook(
+    task: TaskRecord,
+    snap: Snapshot
+  ): Promise<void> {
+    const tc = await this.store.toolCalls.append({
+      taskId: task.id,
+      llmCallId: null,
+      turn: Math.max(1, task.turnCount),
+      toolName: "look",
+      args: { recovery: true },
+      resultText: formatSnapshotResultText(snap),
+      resultJson: {
+        snapshot: stripSnapshotBase64(snap),
+        isRecoveryLook: true,
+      },
+      isError: false,
+      screenshotPath: snap.screenshotPath ?? null,
+      durationMs: 0,
+    });
+    this.snapshotCache.set(tc.id, snap);
+  }
+
+  private launchResumedWaitingApproval(
+    task: TaskRecord,
+    approval: ApprovalRecord
+  ): void {
+    const control = this.createRunControl(task);
+    this.activeControl = control;
+    this.recordTaskApprovalId(task.id, approval.id);
+    this.emit({
+      type: "task-started",
+      taskId: task.id,
+      conversationId: task.conversationId,
+      goal: task.goal,
+      channel: task.channel,
+      mode: task.mode,
+      at: this.now().getTime(),
+    });
+
+    const promise = (async () => {
+      try {
+        const decisionStatus = await this.waitForApproval(
+          control,
+          approval.id,
+          approval.expiresAt
+        );
+        this.emit({
+          type: "approval-resolved",
+          taskId: task.id,
+          approvalId: approval.id,
+          status:
+            decisionStatus === "cancelled" ? "denied" : decisionStatus,
+          at: this.now().getTime(),
+        });
+
+        if (decisionStatus === "cancelled" || control.cancelRequested) {
+          await this.finalizeCancelledTask(
+            task,
+            "Task cancelled while waiting for approval."
+          );
+          return;
+        }
+
+        const llmCalls = await this.store.llmCalls.listByTask(task.id);
+        const loopCalls = llmCalls.filter((c) => c.purpose === "loop");
+        const lastLoopCall = loopCalls[loopCalls.length - 1] ?? null;
+        const turn = lastLoopCall?.turn ?? Math.max(1, task.turnCount + 1);
+        const toolCallId = isUuid(approval.toolCallId)
+          ? approval.toolCallId
+          : randomUUID();
+
+        let current = task;
+        let failed = false;
+
+        if (decisionStatus !== "approved") {
+          failed = true;
+          current = await this.store.transaction(async (tx) => {
+            await tx.toolCalls.append({
+              id: toolCallId,
+              taskId: task.id,
+              llmCallId: lastLoopCall?.id ?? null,
+              turn,
+              toolName: "act",
+              args: { steps: [approval.step] },
+              resultText: `Approval ${decisionStatus}; step was not executed.`,
+              resultJson: { approvalId: approval.id, status: decisionStatus },
+              isError: true,
+              durationMs: 0,
+            });
+            const updated = await tx.tasks.updateStatus(task.id, "running");
+            return updated ?? current;
+          });
+        } else {
+          const execRes = await this.executeApprovedStepAfterDecision(
+            current,
+            approval,
+            turn,
+            lastLoopCall?.id ?? null,
+            toolCallId
+          );
+          current = execRes.task;
+          failed = execRes.failed;
+        }
+
+        if (current.turnCount < turn) {
+          const failedDelta = failed ? 1 : -current.consecutiveFailedTurns;
+          current =
+            (await this.store.tasks.incrementTurns(current.id, failedDelta)) ??
+            current;
+        }
+        await this.runTaskLoop(current, control);
+      } catch (err) {
+        await this.handleUnexpectedRunError(task, err);
+      } finally {
+        this.cleanupControl(control);
+      }
+    })();
+
+    this.activeRunPromise = promise;
+  }
+
+  private launchResumedWaitingHandoff(
+    task: TaskRecord,
+    handoff: HandoffRecord
+  ): void {
+    const control = this.createRunControl(task);
+    this.activeControl = control;
+    this.emit({
+      type: "task-started",
+      taskId: task.id,
+      conversationId: task.conversationId,
+      goal: task.goal,
+      channel: task.channel,
+      mode: task.mode,
+      at: this.now().getTime(),
+    });
+
+    const promise = (async () => {
+      try {
+        const outcome = await this.waitForHandoff(
+          control,
+          handoff.id,
+          handoff.expiresAt
+        );
+        this.emit({
+          type: "handoff-resolved",
+          taskId: task.id,
+          handoffId: handoff.id,
+          status: outcome,
+          at: this.now().getTime(),
+        });
+
+        const llmCalls = await this.store.llmCalls.listByTask(task.id);
+        const loopCalls = llmCalls.filter((c) => c.purpose === "loop");
+        const lastLoopCall = loopCalls[loopCalls.length - 1] ?? null;
+        const turn = lastLoopCall?.turn ?? Math.max(1, task.turnCount + 1);
+        const toolCallId = isUuid(handoff.toolCallId)
+          ? handoff.toolCallId
+          : randomUUID();
+
+        if (outcome === "cancelled" || control.cancelRequested) {
+          await this.store.toolCalls.append({
+            id: toolCallId,
+            taskId: task.id,
+            llmCallId: lastLoopCall?.id ?? null,
+            turn,
+            toolName: "hand_off",
+            args: { reason: handoff.reason },
+            resultText: "Verification handoff was cancelled by the owner.",
+            resultJson: { handoffId: handoff.id, outcome: "cancelled" },
+            isError: true,
+            durationMs: 0,
+          });
+          await this.finalizeCancelledTask(
+            task,
+            "Cancelled during verification handoff."
+          );
+          return;
+        }
+
+        let current = task;
+        let failed = false;
+
+        if (outcome === "expired") {
+          failed = true;
+          current = await this.store.transaction(async (tx) => {
+            await tx.toolCalls.append({
+              id: toolCallId,
+              taskId: task.id,
+              llmCallId: lastLoopCall?.id ?? null,
+              turn,
+              toolName: "hand_off",
+              args: { reason: handoff.reason },
+              resultText: "Verification handoff expired before completion.",
+              resultJson: { handoffId: handoff.id, outcome: "expired" },
+              isError: true,
+              durationMs: 0,
+            });
+            return (await tx.tasks.updateStatus(task.id, "running")) ?? current;
+          });
+        } else {
+          const resumed = await this.completeHandoffResume(
+            current,
+            handoff.id,
+            handoff.reason,
+            turn,
+            lastLoopCall?.id ?? null,
+            toolCallId
+          );
+          current = resumed.task;
+          failed = resumed.isError;
+        }
+
+        if (current.turnCount < turn) {
+          const failedDelta = failed ? 1 : -current.consecutiveFailedTurns;
+          current =
+            (await this.store.tasks.incrementTurns(current.id, failedDelta)) ??
+            current;
+        }
+        await this.runTaskLoop(current, control);
+      } catch (err) {
+        await this.handleUnexpectedRunError(task, err);
+      } finally {
+        this.cleanupControl(control);
+      }
+    })();
+
+    this.activeRunPromise = promise;
+  }
+
+  private launchResumedWaitingUser(task: TaskRecord): void {
+    const control = this.createRunControl(task);
+    this.activeControl = control;
+    this.emit({
+      type: "task-started",
+      taskId: task.id,
+      conversationId: task.conversationId,
+      goal: task.goal,
+      channel: task.channel,
+      mode: task.mode,
+      at: this.now().getTime(),
+    });
+
+    const promise = (async () => {
+      try {
+        const res = await this.waitForUserAnswer(control);
+        if (res.cancelled || control.cancelRequested) {
+          await this.finalizeCancelledTask(
+            task,
+            "Task cancelled while waiting for answer."
+          );
+          return;
+        }
+
+        const answer = res.answer ?? "";
+        this.emit({
+          type: "question-answered",
+          taskId: task.id,
+          answer,
+          channel: task.channel,
+          at: this.now().getTime(),
+        });
+
+        const llmCalls = await this.store.llmCalls.listByTask(task.id);
+        const loopCalls = llmCalls.filter((c) => c.purpose === "loop");
+        const lastLoopCall = loopCalls[loopCalls.length - 1] ?? null;
+        const turn = lastLoopCall?.turn ?? Math.max(1, task.turnCount + 1);
+
+        let current = await this.store.transaction(async (tx) => {
+          await tx.toolCalls.append({
+            taskId: task.id,
+            llmCallId: lastLoopCall?.id ?? null,
+            turn,
+            toolName: "ask_user",
+            args: { question: task.pendingQuestion ?? "" },
+            resultText: `Owner answered: ${answer}`,
+            resultJson: { question: task.pendingQuestion, answer },
+            isError: false,
+            durationMs: 0,
+          });
+          return (
+            (await tx.tasks.updateStatus(task.id, "running", {
+              pendingQuestion: null,
+            })) ?? task
+          );
+        });
+
+        if (current.turnCount < turn) {
+          current =
+            (await this.store.tasks.incrementTurns(
+              current.id,
+              -current.consecutiveFailedTurns
+            )) ?? current;
+        }
+        await this.runTaskLoop(current, control);
+      } catch (err) {
+        await this.handleUnexpectedRunError(task, err);
+      } finally {
+        this.cleanupControl(control);
+      }
+    })();
+
+    this.activeRunPromise = promise;
+  }
+
+  private createRunControl(task: TaskRecord): ActiveRunControl {
+    const startedAtMs = task.startedAt
+      ? Date.parse(task.startedAt)
+      : this.now().getTime();
+    return {
+      taskId: task.id,
+      cancelRequested: false,
+      startedAtMs: Number.isNaN(startedAtMs) ? this.now().getTime() : startedAtMs,
+      approvalWaiters: new Map(),
+      handoffWaiters: new Map(),
+      userWaiter: null,
+    };
+  }
+
+  private cleanupControl(control: ActiveRunControl): void {
+    if (this.activeControl === control) {
+      this.activeControl = null;
+      this.activeRunPromise = null;
+    }
+  }
+
+  private launchAiTask(task: TaskRecord): void {
+    const control = this.createRunControl(task);
+    this.activeControl = control;
+
+    this.emit({
+      type: "task-started",
+      taskId: task.id,
+      conversationId: task.conversationId,
+      goal: task.goal,
+      channel: task.channel,
+      mode: task.mode,
+      at: this.now().getTime(),
+    });
+
+    const promise = (async () => {
+      try {
+        await this.runTaskLoop(task, control);
+      } catch (err) {
+        await this.handleUnexpectedRunError(task, err);
+      } finally {
+        this.cleanupControl(control);
+      }
+    })();
+
+    this.activeRunPromise = promise;
+  }
+
+  private launchReplayTask(
+    task: TaskRecord,
+    skill: SkillRecord,
+    params: Record<string, string>
+  ): void {
+    const control = this.createRunControl(task);
+    this.activeControl = control;
+
+    this.emit({
+      type: "task-started",
+      taskId: task.id,
+      conversationId: task.conversationId,
+      goal: task.goal,
+      channel: task.channel,
+      mode: task.mode,
+      at: this.now().getTime(),
+    });
+
+    const promise = (async () => {
+      try {
+        const res = await this.executeSkillSteps(
+          task,
+          control,
+          1,
+          null,
+          randomUUID(),
+          skill,
+          params
+        );
+
+        if (res.cancelled) {
+          return;
+        }
+
+        if (!res.isError) {
+          this.lastCompletedSkill = { skillId: skill.id, params };
+          const updated =
+            (await this.store.tasks.incrementTurns(task.id, 0)) ?? task;
+          await this.finishTask(
+            updated,
+            control,
+            "done",
+            `Replayed skill "${skill.name}" successfully.`,
+            true
+          );
+          return;
+        }
+
+        // Fall back to the AI loop from the current page on step failure (§8.2).
+        const updated =
+          (await this.store.tasks.incrementTurns(task.id, 1)) ?? task;
+        await this.runTaskLoop(updated, control);
+      } catch (err) {
+        await this.handleUnexpectedRunError(task, err);
+      } finally {
+        this.cleanupControl(control);
+      }
+    })();
+
+    this.activeRunPromise = promise;
+  }
+
+  private async runTaskLoop(
+    initialTask: TaskRecord,
+    control: ActiveRunControl
+  ): Promise<void> {
+    let task = (await this.store.tasks.get(initialTask.id)) ?? initialTask;
+    let previousSignature: PageSignature | null = null;
+    let samePageTurns = 0;
+    let lastObservedUrl = "";
+    let lastStepFailed = task.consecutiveFailedTurns > 0;
+
+    while (true) {
+      if (control.cancelRequested) {
+        await this.finalizeCancelledTask(task, "Task cancelled by owner.");
+        return;
+      }
+
+      const settings = await this.store.settings.get();
+      if (task.turnCount >= settings.maxTurns) {
+        await this.finishTask(
+          task,
+          control,
+          "failed",
+          `Task stopped after reaching the maximum turn limit (${settings.maxTurns}).`,
+          false
+        );
+        return;
+      }
+
+      if (task.consecutiveFailedTurns >= settings.maxConsecutiveFailedTurns) {
+        await this.finishTask(
+          task,
+          control,
+          "failed",
+          `Task stopped after ${task.consecutiveFailedTurns} consecutive failed turns.`,
+          false
+        );
+        return;
+      }
+
+      const nextTurn = task.turnCount + 1;
+      const { turns, pendingOwnerMessages, latestSnapshot } =
+        await this.buildContextTurnsFromStore(task.id);
+
+      const currentUrl = await this.safeEngineUrl();
+      if (currentUrl && currentUrl === lastObservedUrl) {
+        samePageTurns += 1;
+      } else {
+        samePageTurns = 1;
+        lastObservedUrl = currentUrl;
+      }
+
+      const retrievedMemoryText = await this.retrieveTurnMemory(
+        task,
+        nextTurn,
+        settings,
+        latestSnapshot ?? { url: currentUrl, title: "", elements: [] },
+        lastStepFailed,
+        samePageTurns,
+        previousSignature,
+        (sig) => {
+          previousSignature = sig;
+        }
+      );
+
+      const stablePersonaText = this.persona
+        ? await this.persona.formatStableFactsBlock()
+        : undefined;
+
+      const context = buildLlmContext({
+        goal: task.goal,
+        checkpoint: task.checkpoint,
+        turns,
+        stablePersonaText,
+        retrievedMemoryText,
+        pendingOwnerMessages,
+        fullTurnsKept: settings.fullTurnsKept,
+        contextTokenBudget: settings.contextTokenBudget,
+      });
+
+      const llmResp = await this.llm.call({
+        systemBlocks: context.systemBlocks,
+        tools: context.tools,
+        messages: context.messages,
+        effort: "low",
+      });
+
+      this.markSteeringConsumed(task.id, pendingOwnerMessages);
+
+      const llmCall = await this.store.llmCalls.append({
+        taskId: task.id,
+        turn: nextTurn,
+        purpose: "loop",
+        model: llmResp.model,
+        inputTokens: llmResp.usage.inputTokens,
+        outputTokens: llmResp.usage.outputTokens,
+        cacheReadTokens: llmResp.usage.cacheReadTokens,
+        cacheWriteTokens: llmResp.usage.cacheWriteTokens,
+        durationMs: llmResp.durationMs,
+        stopReason: llmResp.stopReason,
+        responseText: llmResp.text,
+      });
+
+      this.emit({
+        type: "ai-call",
+        taskId: task.id,
+        turn: nextTurn,
+        model: llmResp.model,
+        inputTokens: llmResp.usage.inputTokens,
+        outputTokens: llmResp.usage.outputTokens,
+        cacheReadTokens: llmResp.usage.cacheReadTokens,
+        ms: llmResp.durationMs,
+        at: this.now().getTime(),
+      });
+
+      if (control.cancelRequested) {
+        await this.finalizeCancelledTask(task, "Task cancelled by owner.");
+        return;
+      }
+
+      const turnOutcome = await this.executeTurnTools(
+        task,
+        control,
+        nextTurn,
+        llmCall.id,
+        llmResp,
+        settings
+      );
+
+      if (turnOutcome.terminated || turnOutcome.cancelled) {
+        return;
+      }
+
+      const refreshed = (await this.store.tasks.get(task.id)) ?? task;
+      const failedDelta = turnOutcome.turnFailed
+        ? 1
+        : -refreshed.consecutiveFailedTurns;
+      task =
+        (await this.store.tasks.incrementTurns(task.id, failedDelta)) ??
+        refreshed;
+      lastStepFailed = turnOutcome.turnFailed;
+
+      if (task.consecutiveFailedTurns >= settings.maxConsecutiveFailedTurns) {
+        await this.finishTask(
+          task,
+          control,
+          "failed",
+          `Task stopped after ${task.consecutiveFailedTurns} consecutive failed turns.`,
+          false
+        );
+        return;
+      }
+
+      if (task.turnCount >= settings.maxTurns) {
+        await this.finishTask(
+          task,
+          control,
+          "failed",
+          `Task stopped after reaching the maximum turn limit (${settings.maxTurns}).`,
+          false
+        );
+        return;
+      }
+    }
+  }
+
+  private async executeTurnTools(
+    initialTask: TaskRecord,
+    control: ActiveRunControl,
+    turn: number,
+    llmCallId: string,
+    llmResp: LlmCallResponse,
+    settings: AppSettings
+  ): Promise<TurnExecutionOutcome> {
+    if (llmResp.toolUses.length === 0) {
+      return { terminated: false, turnFailed: true, cancelled: false };
+    }
+
+    let task = initialTask;
+    let anyError = false;
+    let anyBrowserProgress = false;
+    let anyNonError = false;
+
+    for (const toolUse of llmResp.toolUses) {
+      if (control.cancelRequested) {
+        await this.finalizeCancelledTask(task, "Task cancelled by owner.");
+        return { terminated: true, turnFailed: false, cancelled: true };
+      }
+
+      const toolCallId = isUuid(toolUse.id) ? toolUse.id : randomUUID();
+      const res = await this.executeSingleTool(
+        task,
+        control,
+        turn,
+        llmCallId,
+        toolCallId,
+        toolUse,
+        settings
+      );
+
+      task = (await this.store.tasks.get(task.id)) ?? task;
+
+      if (res.cancelled) {
+        return { terminated: true, turnFailed: false, cancelled: true };
+      }
+      if (res.terminated) {
+        return { terminated: true, turnFailed: false, cancelled: false };
+      }
+
+      if (res.isError) {
+        anyError = true;
+      } else {
+        anyNonError = true;
+        if (
+          toolUse.name === "look" ||
+          toolUse.name === "navigate" ||
+          toolUse.name === "act" ||
+          toolUse.name === "run_skill" ||
+          toolUse.name === "ask_user" ||
+          toolUse.name === "hand_off" ||
+          toolUse.name === "recall"
+        ) {
+          anyBrowserProgress = true;
+        }
+      }
+    }
+
+    const turnFailed =
+      !anyNonError || (anyError && !anyBrowserProgress);
+    return { terminated: false, turnFailed, cancelled: false };
+  }
+
+  private async executeSingleTool(
+    task: TaskRecord,
+    control: ActiveRunControl,
+    turn: number,
+    llmCallId: string,
+    toolCallId: string,
+    toolUse: LlmToolUse,
+    settings: AppSettings
+  ): Promise<{ isError: boolean; terminated: boolean; cancelled: boolean }> {
+    const startMs = Date.now();
+    const args = toolUse.input ?? {};
+
+    switch (toolUse.name) {
+      case "look":
+        return this.handleLookTool(
+          task,
+          control,
+          turn,
+          llmCallId,
+          toolCallId,
+          args,
+          startMs
+        );
+      case "navigate":
+        return this.handleNavigateTool(
+          task,
+          turn,
+          llmCallId,
+          toolCallId,
+          args,
+          startMs
+        );
+      case "act":
+        return this.handleActTool(
+          task,
+          control,
+          turn,
+          llmCallId,
+          toolCallId,
+          args,
+          settings
+        );
+      case "note":
+        return this.handleNoteTool(
+          task,
+          turn,
+          llmCallId,
+          toolCallId,
+          args,
+          startMs
+        );
+      case "recall":
+        return this.handleRecallTool(
+          task,
+          turn,
+          llmCallId,
+          toolCallId,
+          args,
+          startMs
+        );
+      case "ask_user":
+        return this.handleAskUserTool(
+          task,
+          control,
+          turn,
+          llmCallId,
+          toolCallId,
+          args,
+          startMs
+        );
+      case "hand_off":
+        return this.handleHandOffTool(
+          task,
+          control,
+          turn,
+          llmCallId,
+          toolCallId,
+          args
+        );
+      case "run_skill":
+        return this.handleRunSkillTool(
+          task,
+          control,
+          turn,
+          llmCallId,
+          toolCallId,
+          args
+        );
+      case "finish":
+        return this.handleFinishTool(
+          task,
+          control,
+          turn,
+          llmCallId,
+          toolCallId,
+          args,
+          startMs
+        );
+      default: {
+        await this.store.toolCalls.append({
+          id: toolCallId,
+          taskId: task.id,
+          llmCallId,
+          turn,
+          toolName: toolUse.name,
+          args,
+          resultText: `Unknown tool "${toolUse.name}"`,
+          resultJson: { error: "unknown_tool" },
+          isError: true,
+          durationMs: Date.now() - startMs,
+        });
+        return { isError: true, terminated: false, cancelled: false };
+      }
+    }
+  }
+
+  private async takeLookSnapshot(
+    taskId: string,
+    turn: number,
+    opts: { query?: string; includeScreenshot?: boolean } = {}
+  ): Promise<Snapshot> {
+    const includeScreenshot = Boolean(opts.includeScreenshot);
+    const screenshotPath =
+      includeScreenshot && this.screenshotDir
+        ? path.join(this.screenshotDir, `${taskId}-t${turn}-${randomUUID()}.png`)
+        : undefined;
+    const snap = await this.engine.snapshot({
+      query: opts.query,
+      includeScreenshot,
+      screenshotPath,
+    });
+    if (snap.hasSensitiveValue) {
+      delete snap.screenshotBase64;
+      delete snap.screenshotPath;
+    }
+    return snap;
+  }
+
+  private async handleLookTool(
+    task: TaskRecord,
+    control: ActiveRunControl,
+    turn: number,
+    llmCallId: string,
+    toolCallId: string,
+    args: Record<string, unknown>,
+    startMs: number
+  ): Promise<{ isError: boolean; terminated: boolean; cancelled: boolean }> {
+    const query = typeof args.query === "string" ? args.query : undefined;
+    const includeScreenshot = args.includeScreenshot === true;
+
+    let snap = await this.takeLookSnapshot(task.id, turn, {
+      query,
+      includeScreenshot,
+    });
+
+    const gateReason = this.detectVerificationGate(snap);
+    if (gateReason) {
+      const hoRes = await this.performHandoffPause(
+        task,
+        control,
+        turn,
+        llmCallId,
+        toolCallId,
+        gateReason,
+        false
+      );
+      if (hoRes.cancelled) {
+        return { isError: true, terminated: true, cancelled: true };
+      }
+      if (hoRes.isError) {
+        await this.store.toolCalls.append({
+          id: toolCallId,
+          taskId: task.id,
+          llmCallId,
+          turn,
+          toolName: "look",
+          args,
+          resultText: hoRes.resultText,
+          resultJson: { gateReason, handoffError: true },
+          isError: true,
+          durationMs: Date.now() - startMs,
+        });
+        return { isError: true, terminated: false, cancelled: false };
+      }
+      snap = await this.takeLookSnapshot(task.id, turn, {
+        query,
+        includeScreenshot,
+      });
+    }
+
+    const resultText = formatSnapshotResultText(snap);
+    const tc = await this.store.toolCalls.append({
+      id: toolCallId,
+      taskId: task.id,
+      llmCallId,
+      turn,
+      toolName: "look",
+      args,
+      resultText,
+      resultJson: { snapshot: stripSnapshotBase64(snap) },
+      isError: false,
+      screenshotPath: snap.screenshotPath ?? null,
+      durationMs: Date.now() - startMs,
+    });
+    this.snapshotCache.set(tc.id, snap);
+
+    return { isError: false, terminated: false, cancelled: false };
+  }
+
+  private async handleNavigateTool(
+    task: TaskRecord,
+    turn: number,
+    llmCallId: string,
+    toolCallId: string,
+    args: Record<string, unknown>,
+    startMs: number
+  ): Promise<{ isError: boolean; terminated: boolean; cancelled: boolean }> {
+    const url = typeof args.url === "string" ? args.url.trim() : "";
+    if (!url) {
+      await this.store.toolCalls.append({
+        id: toolCallId,
+        taskId: task.id,
+        llmCallId,
+        turn,
+        toolName: "navigate",
+        args,
+        resultText: "Invalid navigate arguments: url is required.",
+        resultJson: { error: "invalid_args" },
+        isError: true,
+        durationMs: Date.now() - startMs,
+      });
+      return { isError: true, terminated: false, cancelled: false };
+    }
+
+    const originCheck = this.gate.checkOrigin(url, this.allowRealWeb);
+    if (!originCheck.allowed) {
+      await this.store.toolCalls.append({
+        id: toolCallId,
+        taskId: task.id,
+        llmCallId,
+        turn,
+        toolName: "navigate",
+        args,
+        resultText: originCheck.reason ?? `Navigation to "${url}" blocked.`,
+        resultJson: { blocked: true, origin: originCheck.origin },
+        isError: true,
+        durationMs: Date.now() - startMs,
+      });
+      return { isError: true, terminated: false, cancelled: false };
+    }
+
+    const step: Step = { action: "navigate", url };
+    const inflightCp = setInflightStep(
+      task.checkpoint,
+      step,
+      toolCallId,
+      this.now()
+    );
+    await this.store.tasks.updateCheckpoint(task.id, inflightCp);
+
+    let ok = true;
+    let errorMsg: string | undefined;
+    try {
+      await this.engine.open(url);
+    } catch (err) {
+      ok = false;
+      errorMsg = err instanceof Error ? err.message : String(err);
+    }
+
+    const durationMs = Date.now() - startMs;
+    const clearedCp = clearInflightStep(inflightCp);
+    const resultText = ok
+      ? `Navigated to ${url}`
+      : `Failed to navigate to ${url}: ${errorMsg}`;
+
+    await this.store.transaction(async (tx) => {
+      await tx.tasks.updateCheckpoint(task.id, clearedCp);
+      await tx.toolCalls.append({
+        id: toolCallId,
+        taskId: task.id,
+        llmCallId,
+        turn,
+        toolName: "navigate",
+        args,
+        resultText,
+        resultJson: { url, ok, ...(errorMsg ? { error: errorMsg } : {}) },
+        isError: !ok,
+        durationMs,
+      });
+    });
+
+    this.emit({
+      type: "step",
+      taskId: task.id,
+      turn,
+      index: 0,
+      step,
+      ok,
+      status: ok ? "ok" : "failed",
+      ms: durationMs,
+      ...(errorMsg ? { error: errorMsg } : {}),
+      at: this.now().getTime(),
+    });
+
+    return { isError: !ok, terminated: false, cancelled: false };
+  }
+
+  private async handleActTool(
+    task: TaskRecord,
+    control: ActiveRunControl,
+    turn: number,
+    llmCallId: string,
+    toolCallId: string,
+    args: Record<string, unknown>,
+    settings: AppSettings
+  ): Promise<{ isError: boolean; terminated: boolean; cancelled: boolean }> {
+    const rawSteps = args.steps;
+    if (!Array.isArray(rawSteps) || rawSteps.length === 0) {
+      await this.store.toolCalls.append({
+        id: toolCallId,
+        taskId: task.id,
+        llmCallId,
+        turn,
+        toolName: "act",
+        args,
+        resultText: "Invalid act arguments: steps must be a non-empty array.",
+        resultJson: { error: "invalid_args" },
+        isError: true,
+        durationMs: 0,
+      });
+      return { isError: true, terminated: false, cancelled: false };
+    }
+
+    const steps = rawSteps as Step[];
+    const res = await this.executeStepSequence(
+      task,
+      control,
+      turn,
+      llmCallId,
+      toolCallId,
+      "act",
+      args,
+      steps,
+      settings,
+      true
+    );
+    return res;
+  }
+
+  private async executeStepSequence(
+    initialTask: TaskRecord,
+    control: ActiveRunControl,
+    turn: number,
+    llmCallId: string | null,
+    toolCallId: string,
+    toolName: "act" | "run_skill",
+    args: Record<string, unknown>,
+    steps: Step[],
+    settings: AppSettings,
+    stopOnUrlChange: boolean
+  ): Promise<{ isError: boolean; terminated: boolean; cancelled: boolean }> {
+    const startMs = Date.now();
+    let task = initialTask;
+    let currentUrl = await this.safeEngineUrl();
+    const outcomes: StepOutcome[] = [];
+    const approvalIds: string[] = [];
+    let stoppedReason: string | null = null;
+    let hadError = false;
+
+    for (let i = 0; i < steps.length; i += 1) {
+      if (control.cancelRequested) {
+        await this.finalizeCancelledTask(task, "Task cancelled by owner.");
+        return { isError: true, terminated: true, cancelled: true };
+      }
+
+      const step = steps[i];
+
+      if (step.action === "navigate") {
+        const originCheck = this.gate.checkOrigin(step.url, this.allowRealWeb);
+        if (!originCheck.allowed) {
+          const reason =
+            originCheck.reason ?? `Navigation to "${step.url}" blocked.`;
+          outcomes.push({ step, ok: false, error: reason, ms: 0, status: "failed" });
+          this.emitStep(task.id, turn, i, step, false, "failed", 0, reason);
+          hadError = true;
+          stoppedReason = reason;
+          break;
+        }
+      }
+
+      const snapForGate = await this.getCurrentSnapshotForGate(currentUrl);
+      const signature = await this.buildSignatureForState(
+        task,
+        snapForGate,
+        currentUrl,
+        task.consecutiveFailedTurns > 0,
+        1
+      );
+      const classification = this.gate.classifyStep(step, signature, currentUrl);
+
+      if (classification.needsApproval) {
+        if (task.channel === "phone" && this.telegramConfigured?.() === false) {
+          await this.store.toolCalls.append({
+            id: toolCallId,
+            taskId: task.id,
+            llmCallId,
+            turn,
+            toolName,
+            args,
+            resultText: TELEGRAM_MISSING_REASON,
+            resultJson: { error: "telegram_not_configured" },
+            isError: true,
+            durationMs: Date.now() - startMs,
+          });
+          await this.finalizeCancelledTask(task, TELEGRAM_MISSING_REASON);
+          return { isError: true, terminated: true, cancelled: true };
+        }
+
+        const level: ApprovalLevel = classification.level ?? "full";
+        const summary = this.gate.buildApprovalSummary(step, snapForGate);
+        const site = safeHostname(currentUrl || this.shopUrl);
+        const approvalResult = await this.createPendingApproval(
+          task,
+          toolCallId,
+          level,
+          step,
+          site,
+          summary,
+          settings.approvalTimeoutSeconds
+        );
+        approvalIds.push(approvalResult.approval.id);
+        this.recordTaskApprovalId(task.id, approvalResult.approval.id);
+
+        this.emit({
+          type: "approval-requested",
+          taskId: task.id,
+          approvalId: approvalResult.approval.id,
+          level,
+          summary,
+          approvalUrl: approvalResult.approvalUrl,
+          channel: task.channel,
+          at: this.now().getTime(),
+        });
+
+        const decisionStatus = await this.waitForApproval(
+          control,
+          approvalResult.approval.id,
+          approvalResult.approval.expiresAt
+        );
+
+        this.emit({
+          type: "approval-resolved",
+          taskId: task.id,
+          approvalId: approvalResult.approval.id,
+          status:
+            decisionStatus === "cancelled" ? "denied" : decisionStatus,
+          at: this.now().getTime(),
+        });
+
+        if (decisionStatus === "cancelled" || control.cancelRequested) {
+          await this.finalizeCancelledTask(
+            task,
+            "Task cancelled while waiting for approval."
+          );
+          return { isError: true, terminated: true, cancelled: true };
+        }
+
+        if (decisionStatus !== "approved") {
+          task =
+            (await this.store.tasks.updateStatus(task.id, "running")) ?? task;
+          const errMsg = `Approval ${decisionStatus}; step "${formatStepText(step)}" was not executed.`;
+          outcomes.push({ step, ok: false, error: errMsg, ms: 0, status: "failed" });
+          this.emitStep(task.id, turn, i, step, false, "failed", 0, errMsg);
+          hadError = true;
+          stoppedReason = errMsg;
+          break;
+        }
+
+        const consumed = this.auth
+          ? await this.auth.consumeApprovalForExecution(approvalResult.approval.id)
+          : await this.store.approvals.consumeApproved(approvalResult.approval.id);
+
+        if (!consumed) {
+          task =
+            (await this.store.tasks.updateStatus(task.id, "running")) ?? task;
+          const errMsg =
+            "Approval could not be consumed (already used or invalid); step was not executed.";
+          outcomes.push({ step, ok: false, error: errMsg, ms: 0, status: "failed" });
+          this.emitStep(task.id, turn, i, step, false, "failed", 0, errMsg);
+          hadError = true;
+          stoppedReason = errMsg;
+          break;
+        }
+      }
+
+      const stepOutcome = await this.runSingleStepWithInflight(
+        task,
+        step,
+        toolCallId,
+        classification.needsApproval
+      );
+      task = (await this.store.tasks.get(task.id)) ?? task;
+      outcomes.push(stepOutcome);
+
+      const statusTag = stepOutcome.ok ? "ok" : "failed";
+      this.emitStep(
+        task.id,
+        turn,
+        i,
+        step,
+        stepOutcome.ok,
+        statusTag,
+        stepOutcome.ms,
+        stepOutcome.error
+      );
+
+      if (!stepOutcome.ok) {
+        hadError = true;
+        stoppedReason = stepOutcome.error ?? "Step failed";
+        break;
+      }
+
+      const urlAfter = await this.safeEngineUrl();
+      if (stopOnUrlChange && urlAfter && currentUrl && urlAfter !== currentUrl) {
+        currentUrl = urlAfter;
+        if (i < steps.length - 1) {
+          stoppedReason = `Page URL changed to ${urlAfter}; stopped remaining steps.`;
+        }
+        break;
+      }
+      currentUrl = urlAfter || currentUrl;
+    }
+
+    const lines = outcomes.map(
+      (o, idx) =>
+        `Step ${idx + 1} (${formatStepText(o.step)}): ${o.ok ? "ok" : `failed (${o.error ?? "error"})`}`
+    );
+    if (stoppedReason && !hadError) {
+      lines.push(stoppedReason);
+    }
+
+    const resultText =
+      lines.length > 0 ? lines.join("\n") : "No steps executed.";
+    const clearedCp = clearInflightStep(task.checkpoint);
+
+    await this.store.transaction(async (tx) => {
+      await tx.tasks.updateCheckpoint(task.id, clearedCp);
+      await tx.toolCalls.append({
+        id: toolCallId,
+        taskId: task.id,
+        llmCallId,
+        turn,
+        toolName,
+        args,
+        resultText,
+        resultJson: {
+          outcomes,
+          approvalIds,
+          ...(approvalIds.length > 0 ? { approvalId: approvalIds[0] } : {}),
+          stoppedReason,
+          urlAfter: currentUrl,
+        },
+        isError: hadError,
+        durationMs: Date.now() - startMs,
+      });
+    });
+
+    return { isError: hadError, terminated: false, cancelled: false };
+  }
+
+  private async runSingleStepWithInflight(
+    task: TaskRecord,
+    step: Step,
+    toolCallId: string,
+    restoreRunningStatus: boolean
+  ): Promise<StepOutcome> {
+    const inflightCp = setInflightStep(
+      task.checkpoint,
+      step,
+      toolCallId,
+      this.now()
+    );
+    await this.store.transaction(async (tx) => {
+      if (restoreRunningStatus) {
+        await tx.tasks.updateStatus(task.id, "running");
+      }
+      await tx.tasks.updateCheckpoint(task.id, inflightCp);
+    });
+
+    const stepStart = Date.now();
+    let outcome: StepOutcome;
+    try {
+      const results = await this.engine.act([step]);
+      outcome = results[0] ?? {
+        step,
+        ok: false,
+        error: "Engine returned no outcome",
+        ms: Date.now() - stepStart,
+        status: "failed",
+      };
+    } catch (err) {
+      outcome = {
+        step,
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+        ms: Date.now() - stepStart,
+        status: "failed",
+      };
+    }
+
+    await this.store.tasks.updateCheckpoint(task.id, clearInflightStep(inflightCp));
+    return outcome;
+  }
+
+  private async executeApprovedStepAfterDecision(
+    task: TaskRecord,
+    approval: ApprovalRecord,
+    turn: number,
+    llmCallId: string | null,
+    toolCallId: string
+  ): Promise<{ task: TaskRecord; failed: boolean }> {
+    const consumed = this.auth
+      ? await this.auth.consumeApprovalForExecution(approval.id)
+      : await this.store.approvals.consumeApproved(approval.id);
+
+    if (!consumed) {
+      const updated = await this.store.transaction(async (tx) => {
+        await tx.toolCalls.append({
+          id: toolCallId,
+          taskId: task.id,
+          llmCallId,
+          turn,
+          toolName: "act",
+          args: { steps: [approval.step] },
+          resultText: "Approval could not be consumed; step was not executed.",
+          resultJson: { approvalId: approval.id, status: "consume_failed" },
+          isError: true,
+          durationMs: 0,
+        });
+        return (await tx.tasks.updateStatus(task.id, "running")) ?? task;
+      });
+      return { task: updated, failed: true };
+    }
+
+    const outcome = await this.runSingleStepWithInflight(
+      task,
+      approval.step,
+      toolCallId,
+      true
+    );
+    this.emitStep(
+      task.id,
+      turn,
+      0,
+      approval.step,
+      outcome.ok,
+      outcome.ok ? "ok" : "failed",
+      outcome.ms,
+      outcome.error
+    );
+
+    const freshTask = (await this.store.tasks.get(task.id)) ?? task;
+    const cleared = clearInflightStep(freshTask.checkpoint);
+    const updated = await this.store.transaction(async (tx) => {
+      await tx.tasks.updateCheckpoint(task.id, cleared);
+      await tx.toolCalls.append({
+        id: toolCallId,
+        taskId: task.id,
+        llmCallId,
+        turn,
+        toolName: "act",
+        args: { steps: [approval.step] },
+        resultText: outcome.ok
+          ? `Approved step (${formatStepText(approval.step)}): ok`
+          : `Approved step (${formatStepText(approval.step)}) failed: ${outcome.error ?? "error"}`,
+        resultJson: {
+          approvalId: approval.id,
+          outcomes: [outcome],
+        },
+        isError: !outcome.ok,
+        durationMs: outcome.ms,
+      });
+      return { ...freshTask, checkpoint: cleared };
+    });
+
+    return { task: updated, failed: !outcome.ok };
+  }
+
+  private async handleNoteTool(
+    task: TaskRecord,
+    turn: number,
+    llmCallId: string,
+    toolCallId: string,
+    args: Record<string, unknown>,
+    startMs: number
+  ): Promise<{ isError: boolean; terminated: boolean; cancelled: boolean }> {
+    const kind = args.kind;
+    const text = typeof args.text === "string" ? args.text : "";
+    const resultArg = typeof args.result === "string" ? args.result : "";
+
+    if (
+      (kind !== "criteria" && kind !== "checked" && kind !== "next") ||
+      text.trim().length === 0
+    ) {
+      await this.store.toolCalls.append({
+        id: toolCallId,
+        taskId: task.id,
+        llmCallId,
+        turn,
+        toolName: "note",
+        args,
+        resultText: "Invalid note arguments: kind and non-empty text required.",
+        resultJson: { error: "invalid_args" },
+        isError: true,
+        durationMs: Date.now() - startMs,
+      });
+      return { isError: true, terminated: false, cancelled: false };
+    }
+
+    let nextCp: Checkpoint = task.checkpoint;
+    let resultText: string;
+    let eventText: string | null = null;
+
+    if (kind === "criteria") {
+      const res = addCriterion(nextCp, text);
+      nextCp = res.checkpoint;
+      if (res.added) {
+        eventText = text.trim();
+        resultText = `Added criterion: ${eventText}`;
+      } else {
+        resultText = `Criterion already recorded: ${text.trim()}`;
+      }
+    } else if (kind === "checked") {
+      const res = addCheckedItem(nextCp, text, resultArg, this.now());
+      nextCp = res.checkpoint;
+      if (res.added) {
+        eventText = resultArg.trim()
+          ? `${text.trim()} => ${resultArg.trim()}`
+          : text.trim();
+        resultText = `Recorded checked item: ${eventText}`;
+      } else {
+        resultText = `Checked item already recorded: ${text.trim()}`;
+      }
+    } else {
+      nextCp = setNextIntention(nextCp, text);
+      eventText = text.trim();
+      resultText = `Updated next intention: ${eventText}`;
+    }
+
+    await this.store.transaction(async (tx) => {
+      await tx.tasks.updateCheckpoint(task.id, nextCp);
+      await tx.toolCalls.append({
+        id: toolCallId,
+        taskId: task.id,
+        llmCallId,
+        turn,
+        toolName: "note",
+        args,
+        resultText,
+        resultJson: { kind, text: text.trim(), result: resultArg.trim() },
+        isError: false,
+        durationMs: Date.now() - startMs,
+      });
+    });
+
+    if (eventText !== null) {
+      this.emit({
+        type: "note-added",
+        taskId: task.id,
+        kind,
+        text: eventText,
+        at: this.now().getTime(),
+      });
+    }
+
+    return { isError: false, terminated: false, cancelled: false };
+  }
+
+  private async handleRecallTool(
+    task: TaskRecord,
+    turn: number,
+    llmCallId: string,
+    toolCallId: string,
+    args: Record<string, unknown>,
+    startMs: number
+  ): Promise<{ isError: boolean; terminated: boolean; cancelled: boolean }> {
+    const query = typeof args.query === "string" ? args.query.trim() : "";
+    if (!query) {
+      await this.store.toolCalls.append({
+        id: toolCallId,
+        taskId: task.id,
+        llmCallId,
+        turn,
+        toolName: "recall",
+        args,
+        resultText: "Invalid recall arguments: query is required.",
+        resultJson: { error: "invalid_args" },
+        isError: true,
+        durationMs: Date.now() - startMs,
+      });
+      return { isError: true, terminated: false, cancelled: false };
+    }
+
+    let resultText: string;
+    let resultJson: Record<string, unknown>;
+
+    if (this.retriever) {
+      const retrieved = await this.retriever.recall({
+        taskId: task.id,
+        turn,
+        query,
+      });
+      resultText =
+        retrieved.items.length > 0
+          ? retrieved.items.map((it) => `[${it.kind}] ${it.text}`).join("\n")
+          : "No matching memory entries found.";
+      resultJson = {
+        items: retrieved.items,
+        totalTokens: retrieved.totalTokens,
+      };
+    } else {
+      const episodes = await this.store.episodes.search(query, undefined, 5);
+      resultText =
+        episodes.length > 0
+          ? episodes
+              .map(
+                (ep) =>
+                  `[episode:${ep.kind}] ${ep.goal ?? ep.channel}: ${ep.summary}`
+              )
+              .join("\n")
+          : "No matching episodes found.";
+      resultJson = { episodeIds: episodes.map((e) => e.id) };
+    }
+
+    await this.store.toolCalls.append({
+      id: toolCallId,
+      taskId: task.id,
+      llmCallId,
+      turn,
+      toolName: "recall",
+      args,
+      resultText,
+      resultJson,
+      isError: false,
+      durationMs: Date.now() - startMs,
+    });
+
+    return { isError: false, terminated: false, cancelled: false };
+  }
+
+  private async handleAskUserTool(
+    task: TaskRecord,
+    control: ActiveRunControl,
+    turn: number,
+    llmCallId: string,
+    toolCallId: string,
+    args: Record<string, unknown>,
+    startMs: number
+  ): Promise<{ isError: boolean; terminated: boolean; cancelled: boolean }> {
+    const question =
+      typeof args.question === "string" ? args.question.trim() : "";
+    if (!question) {
+      await this.store.toolCalls.append({
+        id: toolCallId,
+        taskId: task.id,
+        llmCallId,
+        turn,
+        toolName: "ask_user",
+        args,
+        resultText: "Invalid ask_user arguments: question is required.",
+        resultJson: { error: "invalid_args" },
+        isError: true,
+        durationMs: Date.now() - startMs,
+      });
+      return { isError: true, terminated: false, cancelled: false };
+    }
+
+    await this.store.transaction(async (tx) => {
+      await tx.tasks.updateStatus(task.id, "waiting_user", {
+        pendingQuestion: question,
+      });
+      await tx.outbox.enqueue({
+        taskId: task.id,
+        conversationId: task.conversationId,
+        channel: task.channel,
+        kind: "question",
+        payload: { text: question, question },
+        nextAttemptAt: this.now(),
+      });
+    });
+
+    this.emit({
+      type: "question-asked",
+      taskId: task.id,
+      question,
+      channel: task.channel,
+      at: this.now().getTime(),
+    });
+
+    const waitRes = await this.waitForUserAnswer(control);
+    if (waitRes.cancelled || control.cancelRequested) {
+      await this.finalizeCancelledTask(
+        task,
+        "Task cancelled while waiting for answer."
+      );
+      return { isError: true, terminated: true, cancelled: true };
+    }
+
+    const answer = waitRes.answer ?? "";
+    this.emit({
+      type: "question-answered",
+      taskId: task.id,
+      answer,
+      channel: task.channel,
+      at: this.now().getTime(),
+    });
+
+    await this.store.transaction(async (tx) => {
+      await tx.tasks.updateStatus(task.id, "running", { pendingQuestion: null });
+      await tx.toolCalls.append({
+        id: toolCallId,
+        taskId: task.id,
+        llmCallId,
+        turn,
+        toolName: "ask_user",
+        args,
+        resultText: `Owner answered: ${answer}`,
+        resultJson: { question, answer },
+        isError: false,
+        durationMs: Date.now() - startMs,
+      });
+    });
+
+    return { isError: false, terminated: false, cancelled: false };
+  }
+
+  private async handleHandOffTool(
+    task: TaskRecord,
+    control: ActiveRunControl,
+    turn: number,
+    llmCallId: string,
+    toolCallId: string,
+    args: Record<string, unknown>
+  ): Promise<{ isError: boolean; terminated: boolean; cancelled: boolean }> {
+    const reason =
+      typeof args.reason === "string" && args.reason.trim().length > 0
+        ? args.reason.trim()
+        : "Human verification required";
+
+    const res = await this.performHandoffPause(
+      task,
+      control,
+      turn,
+      llmCallId,
+      toolCallId,
+      reason
+    );
+    return {
+      isError: res.isError,
+      terminated: res.cancelled,
+      cancelled: res.cancelled,
+    };
+  }
+
+  private async performHandoffPause(
+    task: TaskRecord,
+    control: ActiveRunControl,
+    turn: number,
+    llmCallId: string | null,
+    toolCallId: string,
+    reason: string,
+    takeLookAndRecordToolCall = true
+  ): Promise<{ isError: boolean; cancelled: boolean; resultText: string }> {
+    const startMs = Date.now();
+    if (task.channel === "phone" && this.telegramConfigured?.() === false) {
+      await this.store.toolCalls.append({
+        id: toolCallId,
+        taskId: task.id,
+        llmCallId,
+        turn,
+        toolName: "hand_off",
+        args: { reason },
+        resultText: TELEGRAM_MISSING_REASON,
+        resultJson: { error: "telegram_not_configured" },
+        isError: true,
+        durationMs: 0,
+      });
+      await this.finalizeCancelledTask(task, TELEGRAM_MISSING_REASON);
+      return { isError: true, cancelled: true, resultText: TELEGRAM_MISSING_REASON };
+    }
+
+    const settings = await this.store.settings.get();
+    const rawToken = randomUUID();
+    const tokenHash = sha256Hex(rawToken);
+    const currentUrl = await this.safeEngineUrl();
+    const portalBase = (
+      this.getPortalBaseUrl?.() ?? "http://127.0.0.1:4300"
+    ).replace(/\/+$/, "");
+    const portalUrl = `${portalBase}/portal/${encodeURIComponent(rawToken)}`;
+    const expiresAt = new Date(
+      this.now().getTime() + settings.handoffTimeoutSeconds * 1000
+    );
+
+    const handoff = await this.store.transaction(async (tx) => {
+      const created = await tx.handoffs.create({
+        taskId: task.id,
+        toolCallId,
+        reason,
+        url: currentUrl || this.shopUrl,
+        tokenHash,
+        expiresAt,
+      });
+      await tx.tasks.updateStatus(task.id, "waiting_handoff");
+
+      const payload = {
+        handoffId: created.id,
+        taskId: task.id,
+        reason,
+        url: currentUrl || this.shopUrl,
+        portalUrl,
+      };
+      await tx.outbox.enqueue({
+        taskId: task.id,
+        conversationId: task.conversationId,
+        channel: task.channel,
+        kind: "handoff_request",
+        payload,
+        nextAttemptAt: this.now(),
+      });
+      if (task.channel === "phone" && this.telegramConfigured?.() === true) {
+        await tx.outbox.enqueue({
+          taskId: task.id,
+          conversationId: task.conversationId,
+          channel: "telegram",
+          kind: "handoff_request",
+          payload,
+          nextAttemptAt: this.now(),
+        });
+      }
+      return created;
+    });
+
+    this.emit({
+      type: "handoff-requested",
+      taskId: task.id,
+      handoffId: handoff.id,
+      reason,
+      url: currentUrl || this.shopUrl,
+      portalUrl,
+      channel: task.channel,
+      at: this.now().getTime(),
+    });
+
+    const outcome = await this.waitForHandoff(
+      control,
+      handoff.id,
+      handoff.expiresAt
+    );
+
+    this.emit({
+      type: "handoff-resolved",
+      taskId: task.id,
+      handoffId: handoff.id,
+      status: outcome,
+      at: this.now().getTime(),
+    });
+
+    if (outcome === "cancelled" || control.cancelRequested) {
+      const msg = "Verification handoff was cancelled by the owner.";
+      await this.store.toolCalls.append({
+        id: toolCallId,
+        taskId: task.id,
+        llmCallId,
+        turn,
+        toolName: "hand_off",
+        args: { reason },
+        resultText: msg,
+        resultJson: { handoffId: handoff.id, outcome: "cancelled" },
+        isError: true,
+        durationMs: Date.now() - startMs,
+      });
+      await this.finalizeCancelledTask(
+        task,
+        "Cancelled during verification handoff."
+      );
+      return { isError: true, cancelled: true, resultText: msg };
+    }
+
+    if (outcome === "expired") {
+      const msg = "Verification handoff expired before completion.";
+      await this.store.transaction(async (tx) => {
+        await tx.tasks.updateStatus(task.id, "running");
+        await tx.toolCalls.append({
+          id: toolCallId,
+          taskId: task.id,
+          llmCallId,
+          turn,
+          toolName: "hand_off",
+          args: { reason },
+          resultText: msg,
+          resultJson: { handoffId: handoff.id, outcome: "expired" },
+          isError: true,
+          durationMs: Date.now() - startMs,
+        });
+      });
+      return { isError: true, cancelled: false, resultText: msg };
+    }
+
+    if (!takeLookAndRecordToolCall) {
+      const resumedUrl = await this.safeEngineUrl();
+      const originCheck = this.gate.checkOrigin(resumedUrl, this.allowRealWeb);
+      await this.store.tasks.updateStatus(task.id, "running");
+      if (!originCheck.allowed) {
+        const msg =
+          originCheck.reason ??
+          `Handoff resumed on disallowed origin "${resumedUrl}".`;
+        return { isError: true, cancelled: false, resultText: msg };
+      }
+      return { isError: false, cancelled: false, resultText: "Resumed" };
+    }
+
+    const resumed = await this.completeHandoffResume(
+      task,
+      handoff.id,
+      reason,
+      turn,
+      llmCallId,
+      toolCallId,
+      Date.now() - startMs
+    );
+    return {
+      isError: resumed.isError,
+      cancelled: false,
+      resultText: resumed.resultText,
+    };
+  }
+
+  private async completeHandoffResume(
+    task: TaskRecord,
+    handoffId: string,
+    reason: string,
+    turn: number,
+    llmCallId: string | null,
+    toolCallId: string,
+    durationMs = 0
+  ): Promise<{ task: TaskRecord; isError: boolean; resultText: string }> {
+    const resumedUrl = await this.safeEngineUrl();
+    const originCheck = this.gate.checkOrigin(resumedUrl, this.allowRealWeb);
+    if (!originCheck.allowed) {
+      const msg =
+        originCheck.reason ??
+        `Handoff resumed on disallowed origin "${resumedUrl}".`;
+      const updated = await this.store.transaction(async (tx) => {
+        await tx.toolCalls.append({
+          id: toolCallId,
+          taskId: task.id,
+          llmCallId,
+          turn,
+          toolName: "hand_off",
+          args: { reason },
+          resultText: msg,
+          resultJson: { handoffId, outcome: "resumed", blockedOrigin: true },
+          isError: true,
+          durationMs,
+        });
+        return (await tx.tasks.updateStatus(task.id, "running")) ?? task;
+      });
+      return { task: updated, isError: true, resultText: msg };
+    }
+
+    const freshSnap = await this.takeLookSnapshot(task.id, turn);
+    const resultText = `Owner completed handoff and resumed.\n${formatSnapshotResultText(freshSnap)}`;
+
+    const updated = await this.store.transaction(async (tx) => {
+      const tc = await tx.toolCalls.append({
+        id: toolCallId,
+        taskId: task.id,
+        llmCallId,
+        turn,
+        toolName: "hand_off",
+        args: { reason },
+        resultText,
+        resultJson: {
+          handoffId,
+          outcome: "resumed",
+          url: resumedUrl,
+          snapshot: stripSnapshotBase64(freshSnap),
+        },
+        isError: false,
+        durationMs,
+      });
+      this.snapshotCache.set(tc.id, freshSnap);
+      return (await tx.tasks.updateStatus(task.id, "running")) ?? task;
+    });
+
+    return { task: updated, isError: false, resultText };
+  }
+
+  private async handleRunSkillTool(
+    task: TaskRecord,
+    control: ActiveRunControl,
+    turn: number,
+    llmCallId: string,
+    toolCallId: string,
+    args: Record<string, unknown>
+  ): Promise<{ isError: boolean; terminated: boolean; cancelled: boolean }> {
+    const skillId = typeof args.skillId === "string" ? args.skillId.trim() : "";
+    const params =
+      args.params && typeof args.params === "object" && !Array.isArray(args.params)
+        ? (args.params as Record<string, string>)
+        : {};
+
+    const skill = skillId
+      ? this.skills
+        ? await this.skills.get(skillId)
+        : await this.store.skills.get(skillId)
+      : null;
+
+    if (!skill || !skill.active) {
+      await this.store.toolCalls.append({
+        id: toolCallId,
+        taskId: task.id,
+        llmCallId,
+        turn,
+        toolName: "run_skill",
+        args,
+        resultText: `Skill "${skillId}" not found or inactive.`,
+        resultJson: { skillId, error: "skill_not_found" },
+        isError: true,
+        durationMs: 0,
+      });
+      return { isError: true, terminated: false, cancelled: false };
+    }
+
+    return this.executeSkillSteps(
+      task,
+      control,
+      turn,
+      llmCallId,
+      toolCallId,
+      skill,
+      params
+    );
+  }
+
+  private async executeSkillSteps(
+    task: TaskRecord,
+    control: ActiveRunControl,
+    turn: number,
+    llmCallId: string | null,
+    toolCallId: string,
+    skill: SkillRecord,
+    params: Record<string, string>
+  ): Promise<{ isError: boolean; terminated: boolean; cancelled: boolean }> {
+    let steps: Step[];
+    try {
+      steps = this.skills
+        ? this.skills.instantiateSteps(skill, params)
+        : instantiateSkillStepsFallback(skill, params);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await this.store.toolCalls.append({
+        id: toolCallId,
+        taskId: task.id,
+        llmCallId,
+        turn,
+        toolName: "run_skill",
+        args: { skillId: skill.id, params },
+        resultText: `Failed to instantiate skill "${skill.name}": ${msg}`,
+        resultJson: { skillId: skill.id, error: msg },
+        isError: true,
+        durationMs: 0,
+      });
+      return { isError: true, terminated: false, cancelled: false };
+    }
+
+    const settings = await this.store.settings.get();
+    const res = await this.executeStepSequence(
+      task,
+      control,
+      turn,
+      llmCallId,
+      toolCallId,
+      "run_skill",
+      { skillId: skill.id, params },
+      steps,
+      settings,
+      false
+    );
+
+    if (!res.isError && !res.cancelled) {
+      this.lastCompletedSkill = { skillId: skill.id, params };
+    }
+
+    return res;
+  }
+
+  private async handleFinishTool(
+    task: TaskRecord,
+    control: ActiveRunControl,
+    turn: number,
+    llmCallId: string,
+    toolCallId: string,
+    args: Record<string, unknown>,
+    startMs: number
+  ): Promise<{ isError: boolean; terminated: boolean; cancelled: boolean }> {
+    const claim: FinishClaim = {
+      status: args.status === "could_not" ? "could_not" : "done",
+      summary: typeof args.summary === "string" ? args.summary : "",
+      evidence: Array.isArray(args.evidence)
+        ? (args.evidence as FinishClaim["evidence"])
+        : [],
+      ...(Array.isArray(args.checkedRefs)
+        ? { checkedRefs: args.checkedRefs as string[] }
+        : {}),
+    };
+
+    const rawToolCalls = await this.store.toolCalls.listByTask(task.id);
+    const toolCallsForVerification = this.normalizeResolvedUnknowns(rawToolCalls);
+    const approvals = await this.collectTaskApprovals(task.id, rawToolCalls);
+
+    const verification = await verifyTaskCompletion({
+      task,
+      claim,
+      toolCalls: toolCallsForVerification,
+      approvals,
+      llm: this.llm,
+    });
+
+    if (verification.llmResponse) {
+      await this.store.llmCalls.append({
+        taskId: task.id,
+        turn,
+        purpose: "completion_check",
+        model: verification.llmResponse.model,
+        inputTokens: verification.llmResponse.usage.inputTokens,
+        outputTokens: verification.llmResponse.usage.outputTokens,
+        cacheReadTokens: verification.llmResponse.usage.cacheReadTokens,
+        cacheWriteTokens: verification.llmResponse.usage.cacheWriteTokens,
+        durationMs: verification.llmResponse.durationMs,
+        stopReason: "end_turn",
+        responseText: JSON.stringify(verification.llmResponse.data),
+      });
+    }
+
+    if (!verification.accepted) {
+      const nextCp = incrementFinishRejections(task.checkpoint);
+      await this.store.transaction(async (tx) => {
+        await tx.tasks.updateCheckpoint(task.id, nextCp);
+        await tx.toolCalls.append({
+          id: toolCallId,
+          taskId: task.id,
+          llmCallId,
+          turn,
+          toolName: "finish",
+          args,
+          resultText: `Finish rejected: ${verification.rejectionReason}`,
+          resultJson: {
+            accepted: false,
+            rejectionReason: verification.rejectionReason,
+          },
+          isError: true,
+          durationMs: Date.now() - startMs,
+        });
+      });
+      return { isError: true, terminated: false, cancelled: false };
+    }
+
+    await this.store.toolCalls.append({
+      id: toolCallId,
+      taskId: task.id,
+      llmCallId,
+      turn,
+      toolName: "finish",
+      args,
+      resultText: verification.summary,
+      resultJson: {
+        accepted: true,
+        terminalStatus: verification.terminalStatus,
+        reason: verification.reason,
+      },
+      isError: false,
+      durationMs: Date.now() - startMs,
+    });
+
+    const incremented =
+      (await this.store.tasks.incrementTurns(
+        task.id,
+        -task.consecutiveFailedTurns
+      )) ?? task;
+
+    await this.finishTask(
+      incremented,
+      control,
+      verification.terminalStatus,
+      verification.summary,
+      Boolean(incremented.skillId)
+    );
+    return { isError: false, terminated: true, cancelled: false };
+  }
+
+  /**
+   * Keeps historical `outcome_unknown` records intact in Postgres while allowing
+   * `verifyTaskCompletion` to accept completion once a subsequent successful `look`
+   * has inspected the page after the crash.
+   */
+  private normalizeResolvedUnknowns(
+    toolCalls: ToolCallRecord[]
+  ): ToolCallRecord[] {
+    let lastValidLookIdx = -1;
+    for (let i = toolCalls.length - 1; i >= 0; i -= 1) {
+      if (toolCalls[i].toolName === "look" && !toolCalls[i].isError) {
+        lastValidLookIdx = i;
+        break;
+      }
+    }
+
+    return toolCalls.map((tc, idx) => {
+      if (
+        tc.resultJson?.status === "outcome_unknown" &&
+        lastValidLookIdx > idx
+      ) {
+        return {
+          ...tc,
+          resultJson: {
+            ...tc.resultJson,
+            status: "resolved_by_look",
+          },
+        };
+      }
+      return tc;
+    });
+  }
+
+  private async collectTaskApprovals(
+    taskId: string,
+    toolCalls: ToolCallRecord[]
+  ): Promise<ApprovalRecord[]> {
+    const ids = new Set(this.taskApprovalIds.get(taskId) ?? []);
+    for (const tc of toolCalls) {
+      const single = tc.resultJson?.approvalId;
+      if (typeof single === "string") ids.add(single);
+      const list = tc.resultJson?.approvalIds;
+      if (Array.isArray(list)) {
+        for (const item of list) {
+          if (typeof item === "string") ids.add(item);
+        }
+      }
+    }
+    const pending = await this.store.approvals.getPendingForTask(taskId);
+    if (pending) ids.add(pending.id);
+
+    const records: ApprovalRecord[] = [];
+    for (const id of ids) {
+      const rec = await this.store.approvals.get(id);
+      if (rec && rec.taskId === taskId) {
+        records.push(rec);
+      }
+    }
+    return records;
+  }
+
+  private recordTaskApprovalId(taskId: string, approvalId: string): void {
+    const set = this.taskApprovalIds.get(taskId) ?? new Set<string>();
+    set.add(approvalId);
+    this.taskApprovalIds.set(taskId, set);
+  }
+
+  private async finishTask(
+    task: TaskRecord,
+    control: ActiveRunControl,
+    terminalStatus: TerminalTaskStatus,
+    summary: string,
+    showRunAgain: boolean
+  ): Promise<void> {
+    const finishedAt = this.now();
+    await this.store.transaction(async (tx) => {
+      await tx.tasks.finish(task.id, terminalStatus, summary, finishedAt);
+      await tx.outbox.enqueue({
+        taskId: task.id,
+        conversationId: task.conversationId,
+        channel: task.channel,
+        kind: "text",
+        payload: {
+          text: summary,
+          status: terminalStatus,
+          ...(showRunAgain ? { showRunAgain: true } : {}),
+        },
+        nextAttemptAt: finishedAt,
+      });
+    });
+
+    const elapsedMs = Math.max(0, finishedAt.getTime() - control.startedAtMs);
+    this.emit({
+      type: "task-finished",
+      taskId: task.id,
+      status: terminalStatus,
+      summary,
+      turns: task.turnCount,
+      ms: elapsedMs,
+      mode: task.mode,
+      channel: task.channel,
+      at: finishedAt.getTime(),
+    });
+
+    await this.runPostTaskHooks(task, terminalStatus);
+    this.cleanupControl(control);
+    await this.startNextQueuedIfAny();
+  }
+
+  private async finalizeCancelledTask(
+    task: TaskRecord,
+    summary: string
+  ): Promise<void> {
+    const finishedAt = this.now();
+    await this.store.transaction(async (tx) => {
+      await tx.tasks.setPendingQuestion(task.id, null);
+      await tx.tasks.finish(task.id, "cancelled", summary, finishedAt);
+      await tx.outbox.enqueue({
+        taskId: task.id,
+        conversationId: task.conversationId,
+        channel: task.channel,
+        kind: "text",
+        payload: { text: summary, status: "cancelled" },
+        nextAttemptAt: finishedAt,
+      });
+    });
+
+    const control = this.activeControl;
+    const elapsedMs = control
+      ? Math.max(0, finishedAt.getTime() - control.startedAtMs)
+      : 0;
+    this.emit({
+      type: "task-finished",
+      taskId: task.id,
+      status: "cancelled",
+      summary,
+      turns: task.turnCount,
+      ms: elapsedMs,
+      mode: task.mode,
+      channel: task.channel,
+      at: finishedAt.getTime(),
+    });
+
+    await this.runPostTaskHooks(task, "cancelled");
+    if (control && control.taskId === task.id) {
+      this.cleanupControl(control);
+    }
+    await this.startNextQueuedIfAny();
+  }
+
+  private async handleUnexpectedRunError(
+    task: TaskRecord,
+    err: unknown
+  ): Promise<void> {
+    const latest = await this.store.tasks.get(task.id);
+    if (
+      !latest ||
+      latest.status === "done" ||
+      latest.status === "unconfirmed" ||
+      latest.status === "could_not" ||
+      latest.status === "failed" ||
+      latest.status === "cancelled"
+    ) {
+      return;
+    }
+
+    const msg = err instanceof Error ? err.message : String(err);
+    const control = this.activeControl ?? this.createRunControl(latest);
+    await this.finishTask(
+      latest,
+      control,
+      "failed",
+      `Task failed: ${msg}`,
+      false
+    );
+  }
+
+  private async runPostTaskHooks(
+    task: TaskRecord,
+    terminalStatus: TerminalTaskStatus
+  ): Promise<void> {
+    if (this.skills && task.mode === "replay" && task.skillId) {
+      try {
+        await this.skills.recordOutcome(
+          task.skillId,
+          terminalStatus === "done"
+        );
+      } catch {
+        // Post-task hook errors must not break runner teardown.
+      }
+    }
+    if (this.episodes) {
+      try {
+        await this.episodes.writeTaskEpisode(task.id);
+      } catch {
+        // Ignore hook errors.
+      }
+    }
+    if (this.learner) {
+      try {
+        await this.learner.learnFromTask(task.id);
+      } catch {
+        // Ignore hook errors.
+      }
+    }
+    if (this.onAfterTaskFinished) {
+      try {
+        await this.onAfterTaskFinished(task.id);
+      } catch {
+        // Ignore hook errors.
+      }
+    }
+  }
+
+  private async startNextQueuedIfAny(): Promise<void> {
+    await this.withLock(async () => {
+      const active = await this.store.tasks.getActive();
+      if (active !== null || this.activeControl !== null) {
+        return;
+      }
+      const next = await this.store.tasks.getNextQueued();
+      if (!next) {
+        return;
+      }
+      const started = await this.store.tasks.updateStatus(next.id, "running", {
+        startedAt: this.now(),
+      });
+      if (!started) return;
+      this.launchAiTask(started);
+    });
+  }
+
+  private async createPendingApproval(
+    task: TaskRecord,
+    toolCallId: string,
+    level: ApprovalLevel,
+    step: Step,
+    site: string,
+    summary: string,
+    ttlSeconds: number
+  ): Promise<{ approval: ApprovalRecord; rawToken: string; approvalUrl?: string }> {
+    let approval: ApprovalRecord;
+    let rawToken: string;
+
+    if (this.auth) {
+      const created = await this.auth.createApprovalRequest({
+        taskId: task.id,
+        toolCallId,
+        level,
+        step,
+        site,
+        summary,
+        ttlSeconds,
+      });
+      approval = created.approval;
+      rawToken = created.rawToken;
+    } else {
+      rawToken = randomUUID();
+      approval = await this.store.approvals.create({
+        taskId: task.id,
+        toolCallId,
+        level,
+        step,
+        site,
+        summary,
+        tokenHash: sha256Hex(rawToken),
+        expiresAt: new Date(this.now().getTime() + ttlSeconds * 1000),
+      });
+    }
+
+    const baseUrl = (
+      this.getApprovalBaseUrl?.() ??
+      this.getPortalBaseUrl?.() ??
+      "http://127.0.0.1:4200"
+    ).replace(/\/+$/, "");
+    const approvalUrl =
+      level === "full" || this.getApprovalBaseUrl || this.getPortalBaseUrl
+        ? `${baseUrl}/approve/${encodeURIComponent(approval.id)}?token=${encodeURIComponent(rawToken)}`
+        : undefined;
+
+    await this.store.transaction(async (tx) => {
+      await tx.tasks.updateStatus(task.id, "waiting_approval");
+      const payload = {
+        approvalId: approval.id,
+        taskId: task.id,
+        level,
+        summary,
+        ...(approvalUrl ? { approvalUrl } : {}),
+      };
+      await tx.outbox.enqueue({
+        taskId: task.id,
+        conversationId: task.conversationId,
+        channel: task.channel,
+        kind: "approval_request",
+        payload,
+        nextAttemptAt: this.now(),
+      });
+      if (task.channel === "phone" && this.telegramConfigured?.() === true) {
+        await tx.outbox.enqueue({
+          taskId: task.id,
+          conversationId: task.conversationId,
+          channel: "telegram",
+          kind: "approval_request",
+          payload,
+          nextAttemptAt: this.now(),
+        });
+      }
+    });
+
+    return { approval, rawToken, approvalUrl };
+  }
+
+  private waitForApproval(
+    control: ActiveRunControl,
+    approvalId: string,
+    expiresAtIso: string
+  ): Promise<ApprovalStatus | "cancelled"> {
+    return new Promise((resolve) => {
+      const entry: WaiterEntry<ApprovalStatus | "cancelled"> = {
+        settled: false,
+        resolve: () => undefined,
+      };
+      let timer: ReturnType<typeof setInterval> | null = null;
+
+      const finish = (status: ApprovalStatus | "cancelled") => {
+        if (entry.settled) return;
+        entry.settled = true;
+        if (timer !== null) clearInterval(timer);
+        control.approvalWaiters.delete(approvalId);
+        resolve(status);
+      };
+
+      entry.resolve = finish;
+      control.approvalWaiters.set(approvalId, entry);
+
+      timer = setInterval(() => {
+        void (async () => {
+          if (entry.settled) return;
+          if (control.cancelRequested) {
+            finish("cancelled");
+            return;
+          }
+          const rec = await this.store.approvals.get(approvalId);
+          if (!rec) {
+            finish("denied");
+            return;
+          }
+          if (rec.status !== "pending") {
+            finish(rec.status);
+            return;
+          }
+          if (Date.parse(expiresAtIso) <= this.now().getTime()) {
+            await this.store.approvals.deny(approvalId, "expired");
+            finish("expired");
+          }
+        })();
+      }, WAITER_POLL_MS);
+      timer.unref?.();
+    });
+  }
+
+  private waitForHandoff(
+    control: ActiveRunControl,
+    handoffId: string,
+    expiresAtIso: string
+  ): Promise<HandoffOutcome> {
+    return new Promise((resolve) => {
+      const entry: WaiterEntry<HandoffOutcome> = {
+        settled: false,
+        resolve: () => undefined,
+      };
+      let timer: ReturnType<typeof setInterval> | null = null;
+
+      const finish = (outcome: HandoffOutcome) => {
+        if (entry.settled) return;
+        entry.settled = true;
+        if (timer !== null) clearInterval(timer);
+        control.handoffWaiters.delete(handoffId);
+        resolve(outcome);
+      };
+
+      entry.resolve = finish;
+      control.handoffWaiters.set(handoffId, entry);
+
+      timer = setInterval(() => {
+        void (async () => {
+          if (entry.settled) return;
+          if (control.cancelRequested) {
+            finish("cancelled");
+            return;
+          }
+          const rec = await this.store.handoffs.get(handoffId);
+          if (!rec) {
+            finish("cancelled");
+            return;
+          }
+          if (rec.status !== "pending") {
+            finish(rec.status);
+            return;
+          }
+          if (Date.parse(expiresAtIso) <= this.now().getTime()) {
+            await this.store.handoffs.resolve(handoffId, "expired");
+            finish("expired");
+          }
+        })();
+      }, WAITER_POLL_MS);
+      timer.unref?.();
+    });
+  }
+
+  private waitForUserAnswer(
+    control: ActiveRunControl
+  ): Promise<{ cancelled: boolean; answer?: string }> {
+    return new Promise((resolve) => {
+      const entry: WaiterEntry<{ cancelled: boolean; answer?: string }> = {
+        settled: false,
+        resolve: () => undefined,
+      };
+      let timer: ReturnType<typeof setInterval> | null = null;
+
+      const finish = (val: { cancelled: boolean; answer?: string }) => {
+        if (entry.settled) return;
+        entry.settled = true;
+        if (timer !== null) clearInterval(timer);
+        if (control.userWaiter === entry) {
+          control.userWaiter = null;
+        }
+        resolve(val);
+      };
+
+      entry.resolve = finish;
+      control.userWaiter = entry;
+
+      timer = setInterval(() => {
+        if (entry.settled) return;
+        if (control.cancelRequested) {
+          finish({ cancelled: true });
+        }
+      }, WAITER_POLL_MS);
+      timer.unref?.();
+    });
+  }
+
+  private async buildContextTurnsFromStore(taskId: string): Promise<{
+    turns: ContextTurn[];
+    pendingOwnerMessages: string[];
+    latestSnapshot?: Snapshot;
+  }> {
+    const [llmCalls, toolCalls, taskMessages] = await Promise.all([
+      this.store.llmCalls.listByTask(taskId),
+      this.store.toolCalls.listByTask(taskId),
+      this.store.messages.listByTask(taskId),
+    ]);
+
+    const loopCalls = llmCalls.filter((c) => c.purpose === "loop");
+    const toolsByLlmId = new Map<string, ToolCallRecord[]>();
+    const orphanTools: ToolCallRecord[] = [];
+
+    for (const tc of toolCalls) {
+      if (tc.llmCallId) {
+        const arr = toolsByLlmId.get(tc.llmCallId) ?? [];
+        arr.push(tc);
+        toolsByLlmId.set(tc.llmCallId, arr);
+      } else {
+        orphanTools.push(tc);
+      }
+    }
+
+    let latestSnapshot: Snapshot | undefined;
+    const toContextTool = (
+      tc: ToolCallRecord
+    ): { call: ContextToolCall; result: ContextToolResult } => {
+      const cachedSnap = this.snapshotCache.get(tc.id);
+      const storedSnap = tc.resultJson?.snapshot as Snapshot | undefined;
+      const snap = cachedSnap ?? storedSnap;
+      if (tc.toolName === "look" && snap) {
+        latestSnapshot = snap;
+      }
+      return {
+        call: { id: tc.id, name: tc.toolName, input: tc.args },
+        result: {
+          toolCallId: tc.id,
+          toolName: tc.toolName,
+          resultText: tc.resultText,
+          isError: tc.isError,
+          ...(snap ? { snapshot: snap } : {}),
+          ...(cachedSnap?.screenshotBase64
+            ? { screenshotBase64: cachedSnap.screenshotBase64 }
+            : {}),
+        },
+      };
+    };
+
+    const turns: ContextTurn[] = [];
+    for (const llmCall of loopCalls) {
+      const matching = toolsByLlmId.get(llmCall.id) ?? [];
+      const calls: ContextToolCall[] = [];
+      const results: ContextToolResult[] = [];
+      for (const tc of matching) {
+        const mapped = toContextTool(tc);
+        calls.push(mapped.call);
+        results.push(mapped.result);
+      }
+      turns.push({
+        turn: llmCall.turn,
+        assistantText: llmCall.responseText ?? "",
+        toolCalls: calls,
+        toolResults: results,
+      });
+    }
+
+    for (const orphan of orphanTools) {
+      const mapped = toContextTool(orphan);
+      turns.push({
+        turn: orphan.turn,
+        assistantText: "(Resumed task after restart; inspecting page state.)",
+        toolCalls: [mapped.call],
+        toolResults: [mapped.result],
+      });
+    }
+
+    // Collect pending steering messages not yet consumed by an LLM turn.
+    const pendingOwnerMessages: string[] = [];
+    const liveQueue = this.pendingSteeringByTask.get(taskId) ?? [];
+    for (const item of liveQueue) {
+      if (!this.consumedSteeringIds.has(item.id)) {
+        pendingOwnerMessages.push(item.content);
+      }
+    }
+
+    if (pendingOwnerMessages.length === 0 && taskMessages.length > 0) {
+      const lastLoopCreatedAt = loopCalls[loopCalls.length - 1]?.createdAt;
+      const askAnswerSet = new Set(
+        toolCalls
+          .filter((tc) => tc.toolName === "ask_user")
+          .map((tc) => String(tc.resultJson?.answer ?? ""))
+      );
+      for (const m of taskMessages) {
+        if (m.role !== "owner") continue;
+        if (this.consumedSteeringIds.has(m.id)) continue;
+        if (askAnswerSet.has(m.content.trim())) continue;
+        if (!lastLoopCreatedAt || m.createdAt > lastLoopCreatedAt) {
+          pendingOwnerMessages.push(m.content);
+        }
+      }
+    }
+
+    return { turns, pendingOwnerMessages, latestSnapshot };
+  }
+
+  private markSteeringConsumed(taskId: string, consumedTexts: string[]): void {
+    if (consumedTexts.length === 0) return;
+    const queue = this.pendingSteeringByTask.get(taskId);
+    if (!queue) return;
+    for (const item of queue) {
+      this.consumedSteeringIds.add(item.id);
+    }
+    this.pendingSteeringByTask.delete(taskId);
+  }
+
+  private async retrieveTurnMemory(
+    task: TaskRecord,
+    turn: number,
+    settings: AppSettings,
+    snapshot: Snapshot,
+    lastStepFailed: boolean,
+    samePageTurns: number,
+    previousSignature: PageSignature | null,
+    onSignature: (sig: PageSignature) => void
+  ): Promise<string | undefined> {
+    if (!settings.memoryEnabled || !this.retriever || !this.signatureBuilder) {
+      return undefined;
+    }
+
+    const signature = await this.signatureBuilder.build({
+      snapshot,
+      goal: task.goal,
+      lastStepFailed,
+      samePageTurns,
+      previousSignature,
+    });
+    onSignature(signature);
+
+    const retrieval = await this.retriever.retrieveForTurn({
+      taskId: task.id,
+      turn,
+      signature,
+      budgetTokens: settings.retrievalTokenBudget,
+    });
+
+    this.emit({
+      type: "retrieval",
+      taskId: task.id,
+      turn,
+      signature: retrieval.signature,
+      packedCount: retrieval.items.length,
+      totalTokens: retrieval.totalTokens,
+      cacheHit: retrieval.cacheHit,
+      at: this.now().getTime(),
+    });
+
+    if (retrieval.items.length === 0) {
+      return undefined;
+    }
+    return retrieval.items
+      .map((item) => `[${item.kind}] ${item.text}`)
+      .join("\n");
+  }
+
+  private async getCurrentSnapshotForGate(url: string): Promise<Snapshot> {
+    const values = Array.from(this.snapshotCache.values());
+    const latest = values[values.length - 1];
+    if (latest && latest.url === url) {
+      return latest;
+    }
+    return {
+      url,
+      title: "",
+      elements: [],
+    };
+  }
+
+  private async buildSignatureForState(
+    task: TaskRecord,
+    snapshot: Snapshot,
+    url: string,
+    lastStepFailed: boolean,
+    samePageTurns: number
+  ): Promise<PageSignature> {
+    if (this.signatureBuilder) {
+      return this.signatureBuilder.build({
+        snapshot,
+        goal: task.goal,
+        lastStepFailed,
+        samePageTurns,
+      });
+    }
+    return buildFallbackSignature(url, task.goal, snapshot);
+  }
+
+  private async safeEngineUrl(): Promise<string> {
+    try {
+      return await this.engine.url();
+    } catch {
+      return "";
+    }
+  }
+
+  private emitStep(
+    taskId: string,
+    turn: number,
+    index: number,
+    step: Step,
+    ok: boolean,
+    status: "ok" | "failed" | "outcome_unknown",
+    ms: number,
+    error?: string
+  ): void {
+    this.emit({
+      type: "step",
+      taskId,
+      turn,
+      index,
+      step,
+      ok,
+      status,
+      ms,
+      ...(error ? { error } : {}),
+      at: this.now().getTime(),
+    });
+  }
+}

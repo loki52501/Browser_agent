@@ -1,0 +1,531 @@
+import crypto from "node:crypto";
+import express from "express";
+import type { Runner } from "../runner/Runner";
+import type {
+  ChannelApprovalPrompt,
+  ChannelHandoffPrompt,
+  ChannelSendOptions,
+  ChannelSender,
+  OutboundCallRequest,
+  OutboundCallResult,
+} from "./Channel";
+
+/** Initial spoken greeting configured on the Vapi assistant. */
+export const VAPI_FIRST_MESSAGE =
+  "Hi, your browser is ready. What should I do?";
+
+/** System prompt configured on the Vapi voice assistant. */
+export const VAPI_SYSTEM_PROMPT = [
+  "You are the voice of a browser assistant.",
+  "When the caller asks for something to be done, call start_task with their words and tell them you are on it.",
+  "Never say a task is finished, and never invent a result, unless a system message has told you.",
+  "When a system message asks for a decision, put the question to the caller in one sentence and call decide with approve or cancel.",
+  "When a system message says human verification, login, MFA, or a bot check is needed, tell the caller to open the Verification Portal link sent to their Telegram or screen, and if they tell you they finished or want to cancel, call decide with approve or cancel.",
+  "If the caller asks the same thing again, call run_again.",
+  "If they ask how it is going, call task_status.",
+  "If they ask to stop or cancel the current task, call stop_task.",
+  "Keep every reply under two sentences.",
+].join(" ");
+
+/** Function tool definitions registered with the Vapi assistant. */
+export const VAPI_TOOLS: object[] = [
+  {
+    type: "function",
+    function: {
+      name: "start_task",
+      description:
+        "Start a new browser task using the caller's request in their own words.",
+      parameters: {
+        type: "object",
+        properties: {
+          goal: {
+            type: "string",
+            description: "The caller's request in their own words.",
+          },
+        },
+        required: ["goal"],
+      },
+    },
+    messages: [{ type: "request-start", content: "" }],
+  },
+  {
+    type: "function",
+    function: {
+      name: "run_again",
+      description:
+        "Replay the last completed browser skill without calling the planner.",
+      parameters: {
+        type: "object",
+        properties: {},
+      },
+    },
+    messages: [{ type: "request-start", content: "" }],
+  },
+  {
+    type: "function",
+    function: {
+      name: "decide",
+      description:
+        "Approve or cancel the browser action currently waiting for the caller's decision, or resume/cancel after human verification.",
+      parameters: {
+        type: "object",
+        properties: {
+          decision: {
+            type: "string",
+            enum: ["approve", "cancel"],
+            description:
+              "Whether to approve/resume or cancel the pending action.",
+          },
+        },
+        required: ["decision"],
+      },
+    },
+    messages: [{ type: "request-start", content: "" }],
+  },
+  {
+    type: "function",
+    function: {
+      name: "task_status",
+      description:
+        "Check whether the browser assistant is idle, running a task, or waiting for approval or verification.",
+      parameters: {
+        type: "object",
+        properties: {},
+      },
+    },
+    messages: [{ type: "request-start", content: "" }],
+  },
+  {
+    type: "function",
+    function: {
+      name: "stop_task",
+      description: "Stop or cancel the currently active browser task.",
+      parameters: {
+        type: "object",
+        properties: {},
+      },
+    },
+    messages: [{ type: "request-start", content: "" }],
+  },
+];
+
+/** Lifecycle event emitted from Vapi webhook call reports. */
+export type VapiCallEvent =
+  | {
+      type: "status-update";
+      vapiCallId: string;
+      status: string;
+      controlUrl?: string;
+    }
+  | {
+      type: "end-of-call-report";
+      vapiCallId: string;
+      endedReason?: string;
+      transcript?: string;
+    };
+
+/** Dependencies for handling Vapi webhook requests. */
+export interface VapiDeps {
+  secret: string;
+  runner: Runner;
+  onCallEvent?: (event: VapiCallEvent) => Promise<void> | void;
+}
+
+/** Configuration for the outbound Vapi `ChannelSender`. */
+export interface VapiSenderOptions {
+  getControlUrl?: () => string | undefined;
+  vapiApiKey?: string;
+  vapiAssistantId?: string;
+  vapiPhoneNumberId?: string;
+  ownerPhoneNumber?: string;
+  fetchFn?: typeof fetch;
+  apiBaseUrl?: string;
+}
+
+function secretsEqual(expected: string, actual: string | undefined): boolean {
+  if (!expected || !actual) return false;
+  const a = Buffer.from(expected, "utf8");
+  const b = Buffer.from(actual, "utf8");
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function oneLine(text: string): string {
+  return text.replace(/\r?\n+/g, " ").trim();
+}
+
+function parseArgs(raw: unknown): Record<string, unknown> {
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>;
+  }
+  if (typeof raw === "string") {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+
+async function runToolCall(
+  name: unknown,
+  rawArgs: unknown,
+  deps: VapiDeps,
+  callId: string | undefined
+): Promise<string> {
+  const args = parseArgs(rawArgs);
+
+  switch (name) {
+    case "start_task": {
+      const goal = typeof args.goal === "string" ? args.goal.trim() : "";
+      if (!goal) {
+        return "Please tell me what you want me to do.";
+      }
+      const res = await deps.runner.submitMessage({
+        channel: "phone",
+        callId,
+        text: goal,
+      });
+      switch (res.action) {
+        case "started_task":
+          return "Started.";
+        case "queued_task":
+          return "Busy with another task. Queued yours next.";
+        case "injected_to_active":
+          return "Sent to the active task.";
+        case "answered_question":
+          return "Got your answer, continuing.";
+        case "replayed_skill":
+          return "Replaying the last order.";
+        case "cancelled":
+          return "Cancelled.";
+        case "rejected_secret":
+          return res.reason;
+        case "replied":
+          return res.reply;
+      }
+    }
+
+    case "run_again": {
+      const res = await deps.runner.submitMessage({
+        channel: "phone",
+        callId,
+        text: "again",
+      });
+      if (res.action === "replayed_skill") {
+        return "Replaying the last order.";
+      }
+      if (res.action === "queued_task") {
+        return "Busy with another task.";
+      }
+      if (res.action === "replied") {
+        return res.reply;
+      }
+      return "Started.";
+    }
+
+    case "decide": {
+      const decision =
+        args.decision === "approve" || args.decision === "cancel"
+          ? args.decision
+          : null;
+      const st = await deps.runner.status();
+
+      if (st.pendingApprovalId) {
+        if (!decision) return "Please say approve or cancel.";
+        const resolved = await deps.runner.resolveOneTapApproval(
+          st.pendingApprovalId,
+          decision === "approve" ? "approve" : "deny"
+        );
+        if (!resolved) {
+          return "Approval requires the secure web page or is no longer pending.";
+        }
+        return decision === "approve" ? "Approved." : "Cancelled.";
+      }
+
+      if (st.pendingHandoffId) {
+        if (!decision) return "Please say approve to resume or cancel.";
+        const outcome = decision === "approve" ? "resumed" : "cancelled";
+        const resolved = await deps.runner.resolveHandoff(
+          st.pendingHandoffId,
+          outcome
+        );
+        if (!resolved) return "Nothing is waiting for a decision.";
+        return outcome === "resumed" ? "Resumed." : "Cancelled.";
+      }
+
+      return "Nothing is waiting for a decision.";
+    }
+
+    case "task_status": {
+      const st = await deps.runner.status();
+      if (st.status === "idle") {
+        return "No task is running right now.";
+      }
+      if (st.status === "waiting_approval") {
+        return st.goal
+          ? oneLine(`Waiting for your approval on: ${st.goal}.`)
+          : "Waiting for your approval.";
+      }
+      if (st.status === "waiting_handoff") {
+        return st.goal
+          ? oneLine(
+              `Waiting for you to complete verification in the portal for: ${st.goal}.`
+            )
+          : "Waiting for you to complete verification in the portal.";
+      }
+      if (st.status === "waiting_user") {
+        return st.pendingQuestion
+          ? oneLine(`Waiting for your answer: ${st.pendingQuestion}`)
+          : "Waiting for your answer.";
+      }
+      if (st.status === "queued") {
+        return st.goal
+          ? oneLine(`A task is queued: ${st.goal}.`)
+          : "A task is queued.";
+      }
+      return st.goal
+        ? oneLine(`Currently working on: ${st.goal}.`)
+        : "Currently working on a task.";
+    }
+
+    case "stop_task": {
+      const cancelled = await deps.runner.cancelActive();
+      return cancelled
+        ? "Cancelled the current task."
+        : "No task is running right now.";
+    }
+
+    default:
+      return "Unknown tool.";
+  }
+}
+
+/**
+ * Validates and dispatches an inbound Vapi webhook payload (`tool-calls`, `status-update`, `end-of-call-report`).
+ */
+export async function handleVapiWebhook(
+  body: unknown,
+  secretHeader: string | undefined,
+  deps: VapiDeps
+): Promise<{ status: number; json: unknown }> {
+  if (!secretsEqual(deps.secret, secretHeader)) {
+    return { status: 401, json: {} };
+  }
+
+  if (!body || typeof body !== "object") {
+    return { status: 200, json: {} };
+  }
+
+  const message = (body as { message?: Record<string, any> }).message;
+  if (!message || typeof message !== "object") {
+    return { status: 200, json: {} };
+  }
+
+  const callId =
+    typeof message.call?.id === "string" && message.call.id.length > 0
+      ? message.call.id
+      : undefined;
+  const controlUrl =
+    typeof message.call?.monitor?.controlUrl === "string" &&
+    message.call.monitor.controlUrl.length > 0
+      ? message.call.monitor.controlUrl
+      : undefined;
+
+  if (callId && controlUrl && deps.runner.setCallControlUrl) {
+    await deps.runner.setCallControlUrl(callId, controlUrl);
+  }
+
+  if (message.type === "status-update") {
+    if (callId && deps.onCallEvent) {
+      await deps.onCallEvent({
+        type: "status-update",
+        vapiCallId: callId,
+        status:
+          typeof message.status === "string" ? message.status : "unknown",
+        controlUrl,
+      });
+    }
+    return { status: 200, json: {} };
+  }
+
+  if (message.type === "end-of-call-report") {
+    if (callId && deps.onCallEvent) {
+      await deps.onCallEvent({
+        type: "end-of-call-report",
+        vapiCallId: callId,
+        endedReason:
+          typeof message.endedReason === "string"
+            ? message.endedReason
+            : undefined,
+        transcript:
+          typeof message.transcript === "string"
+            ? message.transcript
+            : undefined,
+      });
+    }
+    return { status: 200, json: {} };
+  }
+
+  if (message.type !== "tool-calls") {
+    return { status: 200, json: {} };
+  }
+
+  const toolCallList = Array.isArray(message.toolCallList)
+    ? message.toolCallList
+    : [];
+  const results: { toolCallId: string; result: string }[] = [];
+
+  for (const call of toolCallList) {
+    const toolCallId = typeof call?.id === "string" ? call.id : "";
+    const rawResult = await runToolCall(
+      call?.function?.name,
+      call?.function?.arguments,
+      deps,
+      callId
+    );
+    results.push({ toolCallId, result: oneLine(rawResult) });
+  }
+
+  return { status: 200, json: { results } };
+}
+
+function firstHeader(value: string | string[] | undefined): string | undefined {
+  return Array.isArray(value) ? value[0] : value;
+}
+
+/**
+ * Creates an Express router for Vapi webhook callbacks (portal routes are mounted separately in `main.ts`).
+ */
+export function createVapiRouter(deps: VapiDeps): express.Router {
+  const router = express.Router();
+  router.use(express.json({ limit: "5mb" }));
+
+  const handler: express.RequestHandler = async (req, res) => {
+    const secretHeader =
+      firstHeader(req.headers["x-vapi-secret"]) ??
+      firstHeader(req.headers["x-demo-secret"]);
+    const result = await handleVapiWebhook(req.body, secretHeader, deps);
+    res.status(result.status).json(result.json);
+  };
+
+  router.post("/vapi", handler);
+  router.post("/", handler);
+  return router;
+}
+
+/**
+ * Creates a `ChannelSender` for phone delivery (in-call control messages and outbound `/call/phone` callbacks).
+ */
+export function createVapiSender(opts: VapiSenderOptions): ChannelSender {
+  const fetchFn = opts.fetchFn ?? fetch;
+  const apiBaseUrl = (opts.apiBaseUrl ?? "https://api.vapi.ai").replace(
+    /\/+$/,
+    ""
+  );
+
+  function hasOutboundConfig(): boolean {
+    return Boolean(
+      opts.vapiApiKey &&
+        opts.vapiAssistantId &&
+        opts.vapiPhoneNumberId &&
+        opts.ownerPhoneNumber
+    );
+  }
+
+  async function postControlMessage(content: string): Promise<void> {
+    const controlUrl = opts.getControlUrl?.();
+    if (!controlUrl) {
+      throw new Error("No active Vapi call controlUrl");
+    }
+    const response = await fetchFn(controlUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        type: "add-message",
+        message: { role: "system", content },
+        triggerResponseEnabled: true,
+      }),
+    });
+    if (!response.ok) {
+      throw new Error(`Vapi control POST failed with HTTP ${response.status}`);
+    }
+  }
+
+  return {
+    channel: "phone",
+
+    isConfigured(): boolean {
+      return Boolean(opts.getControlUrl?.()) || hasOutboundConfig();
+    },
+
+    async sendText(text: string, _opts?: ChannelSendOptions): Promise<void> {
+      await postControlMessage(text);
+    },
+
+    async sendApprovalRequest(prompt: ChannelApprovalPrompt): Promise<void> {
+      const msg =
+        prompt.level === "one_tap"
+          ? `The browser is ready for the next step: ${prompt.summary}. Ask the caller whether to go ahead, then call decide with their answer.`
+          : `A security-sensitive step requires the owner's approval page: ${prompt.summary}. Tell the caller to open the approval link sent to their Telegram or screen.`;
+      await postControlMessage(msg);
+    },
+
+    async sendHandoffRequest(prompt: ChannelHandoffPrompt): Promise<void> {
+      await postControlMessage(
+        `The website needs the caller's verification: ${prompt.reason}. Tell the caller to open the Verification Portal link sent to their Telegram or screen to complete login, MFA, or bot check, then tap Resume or tell you when done.`
+      );
+    },
+
+    async placeOutboundCall(
+      req: OutboundCallRequest
+    ): Promise<OutboundCallResult> {
+      if (!hasOutboundConfig()) {
+        return {
+          placed: false,
+          error: "Vapi outbound calling is not configured",
+        };
+      }
+
+      try {
+        const response = await fetchFn(`${apiBaseUrl}/call/phone`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${opts.vapiApiKey}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            assistantId: opts.vapiAssistantId,
+            phoneNumberId: opts.vapiPhoneNumberId,
+            customer: { number: opts.ownerPhoneNumber },
+            assistantOverrides: {
+              firstMessage: req.text,
+            },
+          }),
+        });
+
+        if (!response.ok) {
+          return {
+            placed: false,
+            error: `Vapi /call/phone failed with HTTP ${response.status}`,
+          };
+        }
+
+        const data = (await response.json()) as { id?: string };
+        return {
+          placed: true,
+          vapiCallId: typeof data.id === "string" ? data.id : undefined,
+        };
+      } catch (err) {
+        return {
+          placed: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+  };
+}
