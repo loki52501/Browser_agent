@@ -149,6 +149,19 @@ describe("resolveStep", () => {
       error: 'ambiguous: button "Add to cart"',
     });
   });
+
+  // The act tool tells the model `nth` is a zero-based match index.
+  it("picks duplicates by zero-based nth", () => {
+    const dupes = parseSnapshot(
+      ['- button "Check Seats" [ref=e10]', '- button "Check Seats" [ref=e11]', '- button "Check Seats" [ref=e12]'].join("\n"),
+    );
+    const pick = (nth: number) => resolveStep(dupes, { action: "click", role: "button", name: "Check Seats", nth });
+    expect(pick(0)).toEqual({ ref: "@e10" });
+    expect(pick(1)).toEqual({ ref: "@e11" });
+    expect(pick(2)).toEqual({ ref: "@e12" });
+    expect(pick(3)).toEqual({ error: 'not found: button "Check Seats" [#3]' });
+    expect(resolveStep(els, { action: "click", role: "link", name: "Grade-A English Willow Bat", nth: 0 })).toEqual({ ref: "@e2" });
+  });
 });
 
 describe("filterElementsByQuery", () => {

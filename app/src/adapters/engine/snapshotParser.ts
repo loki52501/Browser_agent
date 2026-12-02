@@ -107,8 +107,9 @@ export function resolveStep(
     return { error: `step action "${step.action}" does not target a DOM ref` };
   }
   const matches = elements.filter((el) => el.ref && el.role === step.role && el.name === step.name);
-  if (step.nth && step.nth >= 1) {
-    const picked = matches[step.nth - 1];
+  // `nth` is a zero-based match index (the act tool's schema says so).
+  if (step.nth !== undefined && Number.isInteger(step.nth) && step.nth >= 0) {
+    const picked = matches[step.nth];
     if (!picked) {
       return { error: `not found: ${step.role} "${step.name}" [#${step.nth}]` };
     }
