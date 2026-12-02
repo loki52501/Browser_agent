@@ -3,255 +3,254 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Agent Browser · Mission Control</title>
+  <title>Agent monitor</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Recursive:slnt,wght,CASL,CRSV,MONO@-15..0,300..1000,0..1,0..1,0..1&display=swap">
   <style>
+    /*
+      Quiet desk: warm paper, one ink, and colour only when it means something.
+      saffron = the agent needs you, sage = done or passing, brick = failed.
+      The task goal is the owner's own words, so it gets the warm casual face;
+      machine text (URLs, errors) gets the mono face from the same family.
+    */
     *, *::before, *::after {
       box-sizing: border-box;
     }
 
     :root {
-      --bg: #070b14;
-      --bg-grad: radial-gradient(1100px 520px at 14% -8%, rgba(99, 102, 241, 0.16), transparent 62%),
-                 radial-gradient(900px 460px at 88% -6%, rgba(56, 189, 248, 0.13), transparent 60%);
-      --surface: #0d1424;
-      --surface-2: #121c30;
-      --surface-3: #17233b;
-      --border: rgba(148, 163, 184, 0.14);
-      --border-strong: rgba(148, 163, 184, 0.24);
-      --ink: #f8fafc;
-      --ink-soft: #cbd5e1;
-      --muted: #8b9bb4;
-      --accent: #818cf8;
-      --accent-2: #38bdf8;
-      --ok: #34d399;
-      --ok-bg: rgba(16, 185, 129, 0.16);
-      --warn: #fbbf24;
-      --warn-bg: rgba(245, 158, 11, 0.16);
-      --fail: #f87171;
-      --fail-bg: rgba(239, 68, 68, 0.16);
-      --radius: 14px;
-      --radius-sm: 10px;
-      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
-      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+      --paper: #F0E9E0;
+      --sheet: #F8F4EE;
+      --well: #E5DCCF;
+      --ink: #2A221C;
+      --ink-soft: #4A3F36;
+      --pencil: #6E6054;
+      --rule: rgba(42, 34, 28, 0.12);
+      --rule-strong: rgba(42, 34, 28, 0.24);
+      --hover: rgba(42, 34, 28, 0.06);
+
+      --saffron: #D4962E;
+      --saffron-ink: #87590C;
+      --saffron-wash: #F4E3C3;
+      --sage: #4C6B46;
+      --sage-wash: #E1E5D4;
+      --brick: #A8432F;
+      --brick-wash: #F3DDD4;
+
+      --font: "Recursive", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+      --font-mono: "Recursive", "Cascadia Mono", ui-monospace, Consolas, monospace;
+      --radius: 10px;
+      --radius-sm: 7px;
     }
 
     html, body {
       margin: 0;
       padding: 0;
       height: 100vh;
-      width: 100vw;
+      width: 100%;
       overflow: hidden;
-      background-color: var(--bg);
-      background-image: var(--bg-grad);
-      color: var(--ink);
-      font-family: var(--sans);
+      background: var(--paper);
+      color: var(--ink-soft);
+      font-family: var(--font);
+      font-size: 15px;
+      line-height: 1.5;
       -webkit-font-smoothing: antialiased;
     }
 
-    /* Custom subtle scrollbars */
+    ::selection {
+      background: var(--saffron-wash);
+      color: var(--ink);
+    }
+
     ::-webkit-scrollbar {
-      width: 7px;
-      height: 7px;
+      width: 8px;
+      height: 8px;
     }
     ::-webkit-scrollbar-track {
       background: transparent;
     }
     ::-webkit-scrollbar-thumb {
-      background: rgba(148, 163, 184, 0.22);
+      background-color: rgba(42, 34, 28, 0.16);
+      background-clip: padding-box;
+      border: 2px solid transparent;
       border-radius: 999px;
     }
     ::-webkit-scrollbar-thumb:hover {
-      background: rgba(148, 163, 184, 0.38);
+      background-color: rgba(42, 34, 28, 0.3);
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--ink);
+      outline-offset: 2px;
     }
 
     .hidden {
       display: none !important;
     }
 
+    .visually-hidden {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      margin: -1px;
+      padding: 0;
+      overflow: hidden;
+      clip: rect(0 0 0 0);
+      white-space: nowrap;
+      border: 0;
+    }
+
     .app-shell {
       height: 100vh;
       display: flex;
       flex-direction: column;
-      gap: 10px;
-      padding: 12px 16px;
+      gap: 18px;
+      padding: 26px 34px 24px;
     }
 
-    /* Top bar */
+    /* Header: what the agent is doing, in the owner's own words */
     .topbar {
       display: flex;
       flex-direction: column;
-      gap: 10px;
-      background: rgba(13, 20, 36, 0.9);
-      backdrop-filter: blur(12px);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      padding: 12px 16px;
+      gap: 8px;
       flex-shrink: 0;
     }
 
-    .topbar-row {
+    .topbar-meta {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 16px;
-      min-width: 0;
-    }
-
-    .brand-and-goal {
-      display: flex;
-      align-items: center;
-      gap: 14px;
-      min-width: 0;
-      flex: 1;
+      min-height: 22px;
     }
 
     .brand-pill {
       display: inline-flex;
       align-items: center;
       gap: 8px;
-      padding: 6px 11px;
-      border-radius: 999px;
-      background: var(--surface-2);
-      border: 1px solid var(--border-strong);
-      font-size: 0.78rem;
-      font-weight: 700;
-      letter-spacing: 0.06em;
-      text-transform: uppercase;
-      color: var(--ink-soft);
-      flex-shrink: 0;
+      font-size: 0.85rem;
+      font-weight: 500;
+      color: var(--pencil);
     }
 
     .live-dot {
-      width: 8px;
-      height: 8px;
-      border-radius: 999px;
-      background: var(--ok);
-      box-shadow: 0 0 8px rgba(52, 211, 153, 0.65);
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--sage);
       flex-shrink: 0;
     }
     .live-dot.offline {
-      background: var(--warn);
-      box-shadow: 0 0 8px rgba(251, 191, 36, 0.65);
+      background: var(--saffron);
     }
 
-    .goal-wrap {
-      min-width: 0;
-      flex: 1;
+    .badges {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      flex-wrap: wrap;
+      gap: 18px;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 0.85rem;
+      font-weight: 500;
+      color: var(--pencil);
+      white-space: nowrap;
+    }
+    .badge-running {
+      color: var(--ink);
+      font-weight: 600;
+    }
+    .badge-waiting {
+      color: var(--saffron-ink);
+      font-weight: 600;
+    }
+    .badge-done {
+      color: var(--sage);
+      font-weight: 600;
+    }
+    .badge-fail {
+      color: var(--brick);
+      font-weight: 600;
+    }
+    .badge-neutral {
+      color: var(--pencil);
+      font-weight: 600;
+    }
+    .badge-waiting::before,
+    .badge-done::before,
+    .badge-fail::before,
+    .badge-neutral::before {
+      content: "";
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+
+    .pulse-ring {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--ink);
+      animation: breathe 2s ease-in-out infinite;
+    }
+    @keyframes breathe {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.35; transform: scale(0.7); }
     }
 
     .goal-title {
       margin: 0;
-      font-size: clamp(1.05rem, 1.45vw, 1.32rem);
-      font-weight: 700;
-      line-height: 1.25;
-      letter-spacing: -0.015em;
+      max-width: 46ch;
+      font-size: clamp(1.55rem, 2.2vw, 2.1rem);
+      font-weight: 560;
+      font-variation-settings: "CASL" 0.75;
+      line-height: 1.2;
+      letter-spacing: -0.012em;
+      color: var(--ink);
       display: -webkit-box;
       -webkit-line-clamp: 2;
       -webkit-box-orient: vertical;
       overflow: hidden;
     }
     .goal-title.idle {
-      color: var(--muted);
-      font-weight: 600;
+      color: var(--pencil);
+      font-weight: 480;
     }
 
-    .badges {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      flex-shrink: 0;
-      flex-wrap: wrap;
-      justify-content: flex-end;
-    }
-
-    .badge {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      padding: 5px 11px;
-      border-radius: 999px;
-      font-size: 0.78rem;
-      font-weight: 700;
-      letter-spacing: 0.02em;
-      border: 1px solid var(--border-strong);
-      background: var(--surface-2);
-      color: var(--ink-soft);
-      white-space: nowrap;
-    }
-    .badge-ai {
-      background: rgba(99, 102, 241, 0.18);
-      border-color: rgba(129, 140, 248, 0.55);
-      color: #e0e7ff;
-    }
-    .badge-replay {
-      background: rgba(16, 185, 129, 0.18);
-      border-color: rgba(52, 211, 153, 0.55);
-      color: #d1fae5;
-    }
-    .badge-channel {
-      background: rgba(56, 189, 248, 0.14);
-      border-color: rgba(56, 189, 248, 0.5);
-      color: #e0f2fe;
-    }
-    .badge-running {
-      background: rgba(99, 102, 241, 0.2);
-      border-color: #818cf8;
-      color: #eef2ff;
-    }
-    .badge-waiting {
-      background: var(--warn-bg);
-      border-color: rgba(251, 191, 36, 0.6);
-      color: #fef3c7;
-    }
-    .badge-done {
-      background: var(--ok-bg);
-      border-color: rgba(52, 211, 153, 0.6);
-      color: #d1fae5;
-    }
-    .badge-fail {
-      background: var(--fail-bg);
-      border-color: rgba(248, 113, 113, 0.6);
-      color: #fee2e2;
-    }
-
-    .pulse-ring {
-      width: 7px;
-      height: 7px;
-      border-radius: 999px;
-      background: #a5b4fc;
-      animation: pulse 1.5s infinite ease-in-out;
-    }
-    @keyframes pulse {
-      0%, 100% { opacity: 1; transform: scale(1); }
-      50% { opacity: 0.45; transform: scale(0.75); }
-    }
-
-    /* Quick Command Bar */
     .cmd-bar {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 6px;
+      max-width: 1080px;
+      margin-top: 6px;
     }
 
     .cmd-input {
       flex: 1;
       min-width: 0;
-      background: var(--bg);
-      border: 1px solid var(--border-strong);
-      border-radius: var(--radius-sm);
+      margin-right: 10px;
+      padding: 9px 2px;
+      background: transparent;
+      border: 0;
+      border-bottom: 1.5px solid var(--rule-strong);
+      border-radius: 0;
       color: var(--ink);
-      padding: 8px 12px;
-      font-family: var(--sans);
-      font-size: 0.9rem;
+      font-family: var(--font);
+      font-size: 0.95rem;
       outline: none;
-      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+      transition: border-color 0.15s ease;
     }
     .cmd-input:focus {
-      border-color: var(--accent);
-      box-shadow: 0 0 0 3px rgba(129, 140, 248, 0.18);
+      border-bottom-color: var(--ink);
     }
     .cmd-input::placeholder {
-      color: #64748b;
+      color: var(--pencil);
     }
 
     .btn {
@@ -259,71 +258,62 @@
       align-items: center;
       justify-content: center;
       gap: 6px;
-      border: 1px solid var(--border-strong);
-      background: var(--surface-2);
-      color: var(--ink);
-      font-family: var(--sans);
-      font-size: 0.84rem;
-      font-weight: 600;
       padding: 8px 13px;
+      border: 1px solid transparent;
       border-radius: var(--radius-sm);
-      cursor: pointer;
+      background: transparent;
+      color: var(--ink);
+      font-family: var(--font);
+      font-size: 0.875rem;
+      font-weight: 600;
+      line-height: 1.2;
       white-space: nowrap;
-      transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+      cursor: pointer;
+      transition: background-color 0.15s ease, opacity 0.15s ease;
     }
     .btn:hover:not(:disabled) {
-      background: var(--surface-3);
-      border-color: rgba(148, 163, 184, 0.4);
+      background: var(--hover);
     }
     .btn:disabled {
-      opacity: 0.45;
+      opacity: 0.38;
       cursor: not-allowed;
     }
     .btn-primary {
-      background: #4f46e5;
-      border-color: #6366f1;
-      color: #fff;
+      background: var(--ink);
+      color: var(--sheet);
     }
     .btn-primary:hover:not(:disabled) {
-      background: #4338ca;
-      border-color: #818cf8;
+      background: #46392F;
     }
     .btn-danger {
-      background: rgba(239, 68, 68, 0.18);
-      border-color: rgba(248, 113, 113, 0.5);
-      color: #fecaca;
+      color: var(--brick);
     }
     .btn-danger:hover:not(:disabled) {
-      background: rgba(239, 68, 68, 0.3);
+      background: var(--brick-wash);
     }
     .btn-ok {
-      background: rgba(16, 185, 129, 0.22);
-      border-color: rgba(52, 211, 153, 0.55);
-      color: #d1fae5;
+      background: var(--sage);
+      color: var(--sheet);
     }
     .btn-ok:hover:not(:disabled) {
-      background: rgba(16, 185, 129, 0.34);
+      background: #3F5A3A;
     }
     .btn-sm {
-      padding: 5px 10px;
-      font-size: 0.78rem;
-      border-radius: 8px;
+      padding: 6px 10px;
+      font-size: 0.82rem;
     }
 
     .toast {
-      font-size: 0.8rem;
-      color: var(--accent-2);
-      padding: 4px 10px;
-      border-radius: 8px;
-      background: rgba(56, 189, 248, 0.12);
-      border: 1px solid rgba(56, 189, 248, 0.35);
+      max-width: 300px;
+      padding: 0 6px;
+      font-size: 0.82rem;
+      color: var(--pencil);
       white-space: nowrap;
-      max-width: 280px;
       overflow: hidden;
       text-overflow: ellipsis;
     }
 
-    /* Action Banners */
+    /* Attention: the only loud thing on screen, and only while the agent needs you */
     .banners {
       display: flex;
       flex-direction: column;
@@ -335,33 +325,39 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 14px;
-      border-radius: 12px;
-      padding: 10px 14px;
-      border: 1px solid;
+      gap: 18px;
+      padding: 12px 14px 12px 16px;
+      border-radius: var(--radius);
+      border-left: 3px solid var(--saffron);
+      background: var(--saffron-wash);
+      color: var(--ink);
+      animation: arrive 0.35s ease-out;
     }
+    @keyframes arrive {
+      from { opacity: 0; transform: translateY(-4px); }
+      to { opacity: 1; transform: none; }
+    }
+
     .banner-left {
       display: flex;
-      align-items: center;
-      gap: 12px;
+      align-items: baseline;
+      flex-wrap: wrap;
+      gap: 2px 14px;
       min-width: 0;
       flex: 1;
     }
     .banner-pill {
-      font-size: 0.72rem;
-      font-weight: 800;
-      letter-spacing: 0.08em;
-      text-transform: uppercase;
-      padding: 4px 9px;
-      border-radius: 7px;
       flex-shrink: 0;
+      font-size: 0.85rem;
+      font-weight: 700;
+      color: var(--saffron-ink);
     }
     .banner-text {
-      font-size: 0.92rem;
-      font-weight: 600;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
+      min-width: 0;
+      font-size: 0.95rem;
+      font-weight: 500;
+      color: var(--ink);
+      overflow-wrap: anywhere;
     }
     .banner-actions {
       display: flex;
@@ -369,193 +365,139 @@
       gap: 8px;
       flex-shrink: 0;
     }
-    .banner-approval {
-      background: linear-gradient(90deg, rgba(69, 26, 3, 0.92), rgba(92, 40, 8, 0.88));
-      border-color: #f59e0b;
-      color: #fef3c7;
-    }
-    .banner-approval .banner-pill {
-      background: #fbbf24;
-      color: #1c1002;
-    }
-    .banner-question {
-      background: linear-gradient(90deg, rgba(30, 27, 75, 0.92), rgba(49, 46, 129, 0.88));
-      border-color: #818cf8;
-      color: #e0e7ff;
-    }
-    .banner-question .banner-pill {
-      background: #818cf8;
-      color: #1e1b4b;
-    }
-    .banner-handoff {
-      background: linear-gradient(90deg, rgba(8, 47, 73, 0.92), rgba(12, 74, 110, 0.88));
-      border-color: #38bdf8;
-      color: #e0f2fe;
-    }
-    .banner-handoff .banner-pill {
-      background: #38bdf8;
-      color: #082f49;
-    }
-
     .banner-link {
       display: inline-flex;
       align-items: center;
-      gap: 6px;
+      padding: 7px 12px;
+      border-radius: var(--radius-sm);
+      background: var(--ink);
+      color: var(--sheet);
+      font-size: 0.85rem;
+      font-weight: 600;
       text-decoration: none;
-      font-size: 0.82rem;
-      font-weight: 700;
-      padding: 6px 12px;
-      border-radius: 8px;
-      background: #38bdf8;
-      color: #082f49;
     }
-    .banner-link.warn {
-      background: #fbbf24;
-      color: #1c1002;
+    .banner-link:hover {
+      background: #46392F;
     }
 
     .queue-strip {
       display: flex;
-      align-items: center;
-      gap: 10px;
-      padding: 7px 12px;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 10px;
+      align-items: baseline;
+      gap: 14px;
       flex-shrink: 0;
       overflow: hidden;
+      font-size: 0.85rem;
+      color: var(--pencil);
     }
     .queue-label {
-      font-size: 0.74rem;
-      font-weight: 800;
-      letter-spacing: 0.08em;
-      text-transform: uppercase;
-      color: var(--accent);
       flex-shrink: 0;
+      font-weight: 600;
+      color: var(--ink);
     }
     .queue-items {
       display: flex;
-      gap: 6px;
-      overflow-x: auto;
+      gap: 18px;
       min-width: 0;
+      overflow-x: auto;
     }
     .queue-chip {
-      font-size: 0.8rem;
-      padding: 3px 9px;
-      border-radius: 6px;
-      background: var(--surface-2);
-      border: 1px solid var(--border);
       color: var(--ink-soft);
       white-space: nowrap;
     }
 
-    /* Resizable 2-Pane Workspace */
+    /* Workspace: task detail on the left, the agent's browser on the right */
     .workspace {
       flex: 1;
       min-height: 0;
       display: grid;
-      grid-template-columns: minmax(360px, var(--left-pane, 50%)) 10px minmax(360px, 1fr);
-      gap: 0;
+      grid-template-columns: minmax(360px, var(--left-pane, 50%)) 30px minmax(360px, 1fr);
     }
 
     .splitter {
-      cursor: col-resize;
       display: flex;
-      align-items: center;
       justify-content: center;
+      cursor: col-resize;
       user-select: none;
     }
     .splitter-bar {
-      width: 4px;
-      height: 56px;
-      border-radius: 999px;
-      background: rgba(148, 163, 184, 0.24);
-      transition: background 0.15s ease, height 0.15s ease;
+      width: 1px;
+      height: 100%;
+      background: var(--rule);
+      transition: background-color 0.15s ease;
     }
     .splitter:hover .splitter-bar,
     .splitter.dragging .splitter-bar {
-      background: var(--accent-2);
-      height: 96px;
+      background: var(--ink);
     }
 
-    /* Left Pane: Tracking & Analysis */
     .left-pane {
       min-height: 0;
       min-width: 0;
       display: flex;
       flex-direction: column;
-      gap: 10px;
     }
 
     .kpi-grid {
       display: grid;
       grid-template-columns: repeat(4, minmax(0, 1fr));
-      gap: 8px;
+      gap: 22px;
+      padding-bottom: 18px;
       flex-shrink: 0;
     }
-
     .kpi-card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 10px 12px;
       display: flex;
       flex-direction: column;
-      gap: 4px;
+      gap: 1px;
       min-width: 0;
     }
-
     .kpi-label {
-      font-size: 0.7rem;
-      font-weight: 700;
-      letter-spacing: 0.08em;
-      text-transform: uppercase;
-      color: var(--muted);
+      font-size: 0.8rem;
+      font-weight: 500;
+      color: var(--pencil);
     }
-
     .kpi-val {
-      font-family: var(--mono);
-      font-variant-numeric: tabular-nums;
-      font-size: clamp(1.15rem, 1.55vw, 1.45rem);
-      font-weight: 800;
-      line-height: 1.1;
+      font-size: clamp(1.3rem, 1.7vw, 1.6rem);
+      font-weight: 600;
+      line-height: 1.25;
+      letter-spacing: -0.01em;
       color: var(--ink);
+      font-variant-numeric: tabular-nums;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
     }
-    .kpi-val.accent { color: #a5b4fc; }
-    .kpi-val.ok { color: var(--ok); }
-
+    .kpi-val.accent {
+      color: var(--ink);
+    }
+    .kpi-val.ok {
+      color: var(--sage);
+    }
     .kpi-sub {
-      font-size: 0.74rem;
-      color: var(--muted);
+      font-size: 0.8rem;
+      color: var(--pencil);
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
     }
 
     .mini-bar {
-      height: 4px;
-      border-radius: 999px;
-      background: var(--surface-3);
-      overflow: hidden;
       display: flex;
-      margin-top: 2px;
+      height: 2px;
+      margin-top: 8px;
+      border-radius: 2px;
+      background: var(--rule);
+      overflow: hidden;
     }
-    .mini-seg-ai { background: #818cf8; height: 100%; }
-    .mini-seg-step { background: #38bdf8; height: 100%; }
-    .mini-seg-ok { background: #34d399; height: 100%; }
-    .mini-seg-fail { background: #f87171; height: 100%; }
-    .mini-seg-unk { background: #fbbf24; height: 100%; }
+    .mini-seg-ai { height: 100%; background: var(--ink); }
+    .mini-seg-step { height: 100%; background: var(--pencil); opacity: 0.45; }
+    .mini-seg-ok { height: 100%; background: var(--sage); }
+    .mini-seg-fail { height: 100%; background: var(--brick); }
+    .mini-seg-unk { height: 100%; background: var(--saffron); }
 
-    /* Tabbed Panel */
+    /* Tabs */
     .panel-card {
       flex: 1;
       min-height: 0;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
       display: flex;
       flex-direction: column;
       overflow: hidden;
@@ -563,51 +505,43 @@
 
     .tabs-header {
       display: flex;
-      align-items: center;
+      align-items: flex-end;
       justify-content: space-between;
-      gap: 10px;
-      padding: 8px 12px;
-      border-bottom: 1px solid var(--border);
-      background: rgba(18, 28, 48, 0.7);
       flex-shrink: 0;
+      border-bottom: 1px solid var(--rule);
     }
-
     .tabs {
       display: flex;
-      gap: 4px;
+      gap: 24px;
     }
-
     .tab-btn {
-      border: 1px solid transparent;
-      background: transparent;
-      color: var(--muted);
-      font-family: var(--sans);
-      font-size: 0.82rem;
-      font-weight: 700;
-      padding: 6px 11px;
-      border-radius: 8px;
-      cursor: pointer;
       display: inline-flex;
-      align-items: center;
+      align-items: baseline;
       gap: 6px;
+      margin-bottom: -1px;
+      padding: 8px 0 9px;
+      border: 0;
+      border-bottom: 2px solid transparent;
+      background: none;
+      color: var(--pencil);
+      font-family: var(--font);
+      font-size: 0.92rem;
+      font-weight: 500;
+      cursor: pointer;
     }
     .tab-btn:hover {
       color: var(--ink);
-      background: rgba(148, 163, 184, 0.08);
     }
     .tab-btn.active {
-      background: var(--surface-3);
-      border-color: var(--border-strong);
+      border-bottom-color: var(--ink);
       color: var(--ink);
+      font-weight: 600;
     }
-
     .tab-count {
-      font-family: var(--mono);
-      font-size: 0.72rem;
-      padding: 1px 6px;
-      border-radius: 999px;
-      background: rgba(148, 163, 184, 0.14);
-      color: var(--ink-soft);
+      font-size: 0.78rem;
+      font-weight: 500;
+      color: var(--pencil);
+      font-variant-numeric: tabular-nums;
     }
 
     .tab-body {
@@ -618,79 +552,88 @@
       overflow: hidden;
     }
 
-    /* Filter Toolbar */
     .toolbar {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
-      padding: 8px 12px;
-      border-bottom: 1px solid var(--border);
-      flex-shrink: 0;
       flex-wrap: wrap;
+      gap: 10px;
+      padding: 10px 0;
+      flex-shrink: 0;
     }
-
     .filter-chips {
       display: flex;
-      gap: 5px;
       flex-wrap: wrap;
+      gap: 2px;
     }
-
     .chip {
-      border: 1px solid var(--border);
-      background: var(--surface-2);
-      color: var(--muted);
-      font-size: 0.74rem;
-      font-weight: 700;
       padding: 4px 9px;
-      border-radius: 999px;
+      border: 0;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--pencil);
+      font-family: var(--font);
+      font-size: 0.84rem;
+      font-weight: 500;
       cursor: pointer;
     }
-    .chip.active {
-      background: rgba(99, 102, 241, 0.22);
-      border-color: rgba(129, 140, 248, 0.6);
-      color: #e0e7ff;
+    .chip:hover {
+      color: var(--ink);
     }
-
+    .chip.active {
+      background: var(--hover);
+      color: var(--ink);
+      font-weight: 600;
+    }
     .toolbar-right {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 14px;
     }
 
     .search-input {
-      background: var(--bg);
-      border: 1px solid var(--border);
-      border-radius: 8px;
+      width: 170px;
+      padding: 6px 10px;
+      border: 1px solid var(--rule);
+      border-radius: var(--radius-sm);
+      background: var(--sheet);
       color: var(--ink);
-      font-size: 0.78rem;
-      padding: 5px 9px;
-      width: 150px;
+      font-family: var(--font);
+      font-size: 0.84rem;
       outline: none;
+      transition: border-color 0.15s ease;
     }
     .search-input:focus {
-      border-color: var(--accent);
+      border-color: var(--ink);
+    }
+    .search-input::placeholder {
+      color: var(--pencil);
+    }
+    .answer-input {
+      width: 240px;
     }
 
     .toggle-label {
       display: inline-flex;
       align-items: center;
-      gap: 5px;
-      font-size: 0.75rem;
-      color: var(--muted);
+      gap: 6px;
+      font-size: 0.84rem;
+      color: var(--pencil);
       cursor: pointer;
       user-select: none;
     }
+    .toggle-label input {
+      margin: 0;
+      accent-color: var(--ink);
+    }
 
-    /* Scrollable Lists */
     .scroll-area {
       flex: 1;
       min-height: 0;
-      overflow-y: auto;
-      padding: 10px 12px;
       display: flex;
       flex-direction: column;
-      gap: 6px;
+      padding-right: 6px;
+      overflow-y: auto;
     }
 
     .empty-state {
@@ -698,224 +641,182 @@
       display: flex;
       align-items: center;
       justify-content: center;
+      max-width: 46ch;
+      margin: 0 auto;
+      padding: 32px 24px;
+      color: var(--pencil);
+      font-size: 0.92rem;
       text-align: center;
-      color: var(--muted);
-      font-size: 0.9rem;
-      padding: 24px;
     }
 
-    /* Step Row */
+    /* Steps */
     .step-row {
       display: flex;
       flex-direction: column;
-      gap: 4px;
-      background: var(--surface-2);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 8px 10px;
+      gap: 3px;
+      padding: 10px 2px;
+      border-bottom: 1px solid var(--rule);
     }
-    .step-row.failed {
-      border-color: rgba(248, 113, 113, 0.45);
-      background: rgba(127, 29, 29, 0.16);
-    }
-
     .step-main {
       display: grid;
-      grid-template-columns: 34px 36px 56px minmax(0, 1fr) 92px 22px;
+      grid-template-columns: 26px 32px 66px minmax(0, 1fr) 74px 16px;
       align-items: center;
-      gap: 8px;
+      gap: 10px;
     }
-
-    .step-num {
-      font-family: var(--mono);
-      font-size: 0.75rem;
-      color: var(--muted);
-    }
-
+    .step-num,
     .turn-pill {
-      font-family: var(--mono);
-      font-size: 0.7rem;
-      font-weight: 700;
-      padding: 2px 5px;
-      border-radius: 5px;
-      background: rgba(148, 163, 184, 0.12);
-      color: var(--ink-soft);
-      text-align: center;
+      font-size: 0.8rem;
+      color: var(--pencil);
+      font-variant-numeric: tabular-nums;
     }
-
     .action-tag {
-      font-family: var(--mono);
-      font-size: 0.68rem;
-      font-weight: 800;
-      text-transform: uppercase;
-      padding: 2px 6px;
-      border-radius: 5px;
-      text-align: center;
-      letter-spacing: 0.04em;
+      font-size: 0.82rem;
+      color: var(--pencil);
     }
-    .act-click { background: rgba(129, 140, 248, 0.2); color: #c7d2fe; }
-    .act-fill { background: rgba(56, 189, 248, 0.2); color: #bae6fd; }
-    .act-navigate { background: rgba(52, 211, 153, 0.2); color: #a7f3d0; }
-    .act-select { background: rgba(192, 132, 252, 0.2); color: #e9d5ff; }
-    .act-other { background: rgba(148, 163, 184, 0.18); color: #cbd5e1; }
-
     .step-desc {
-      font-size: 0.88rem;
-      font-weight: 600;
+      font-size: 0.92rem;
+      font-weight: 500;
       color: var(--ink);
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
     }
-
     .step-latency {
       display: flex;
       flex-direction: column;
       align-items: flex-end;
-      gap: 3px;
+      gap: 4px;
     }
     .step-ms {
-      font-family: var(--mono);
-      font-size: 0.76rem;
-      color: var(--ink-soft);
+      font-size: 0.8rem;
+      color: var(--pencil);
       font-variant-numeric: tabular-nums;
     }
     .lat-track {
-      width: 72px;
-      height: 3px;
-      border-radius: 999px;
-      background: rgba(148, 163, 184, 0.16);
+      width: 56px;
+      height: 2px;
+      border-radius: 2px;
+      background: var(--rule);
       overflow: hidden;
     }
     .lat-fill {
       height: 100%;
-      background: var(--accent-2);
-      border-radius: 999px;
+      background: var(--pencil);
+      opacity: 0.6;
     }
     .step-row.failed .lat-fill {
-      background: var(--fail);
+      background: var(--brick);
+      opacity: 1;
     }
-
     .status-dot-sm {
-      width: 20px;
-      height: 20px;
-      border-radius: 999px;
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      font-size: 0.75rem;
-      font-weight: 800;
+      font-size: 0.9rem;
+      font-weight: 700;
+      line-height: 1;
     }
-    .status-dot-sm.ok { background: var(--ok-bg); color: var(--ok); }
-    .status-dot-sm.fail { background: var(--fail-bg); color: var(--fail); }
-    .status-dot-sm.warn { background: var(--warn-bg); color: var(--warn); }
+    .status-dot-sm.ok { color: var(--sage); }
+    .status-dot-sm.fail { color: var(--brick); }
+    .status-dot-sm.warn { color: var(--saffron-ink); }
 
     .step-error {
-      margin-left: 34px;
-      font-family: var(--mono);
-      font-size: 0.76rem;
-      color: #fca5a5;
-      background: rgba(0, 0, 0, 0.24);
-      padding: 5px 8px;
-      border-radius: 6px;
-      word-break: break-word;
+      margin-left: 154px;
+      font-family: var(--font-mono);
+      font-variation-settings: "MONO" 1, "CASL" 0;
+      font-size: 0.78rem;
+      line-height: 1.45;
+      color: var(--brick);
+      overflow-wrap: anywhere;
     }
 
     /* Timeline */
     .tl-item {
       display: grid;
-      grid-template-columns: 66px 64px minmax(0, 1fr) auto;
-      align-items: start;
-      gap: 8px;
-      padding: 7px 9px;
-      background: var(--surface-2);
-      border: 1px solid var(--border);
-      border-radius: 9px;
+      grid-template-columns: 62px 72px minmax(0, 1fr) auto;
+      align-items: baseline;
+      gap: 10px;
+      padding: 9px 2px;
+      border-bottom: 1px solid var(--rule);
     }
     .tl-time {
-      font-family: var(--mono);
-      font-size: 0.73rem;
-      color: var(--muted);
-      padding-top: 2px;
+      font-size: 0.8rem;
+      color: var(--pencil);
+      font-variant-numeric: tabular-nums;
     }
     .tl-kind {
-      font-family: var(--mono);
-      font-size: 0.68rem;
-      font-weight: 800;
-      text-transform: uppercase;
-      padding: 2px 6px;
-      border-radius: 5px;
-      text-align: center;
-      background: rgba(148, 163, 184, 0.14);
-      color: var(--ink-soft);
+      font-size: 0.82rem;
+      color: var(--pencil);
     }
-    .tl-kind.ai { background: rgba(129, 140, 248, 0.2); color: #c7d2fe; }
-    .tl-kind.memory { background: rgba(56, 189, 248, 0.18); color: #bae6fd; }
-    .tl-kind.step { background: rgba(52, 211, 153, 0.18); color: #a7f3d0; }
-    .tl-kind.gate, .tl-kind.portal, .tl-kind.ask { background: var(--warn-bg); color: #fde68a; }
-    .tl-kind.done { background: rgba(16, 185, 129, 0.22); color: #d1fae5; }
-    .tl-main { min-width: 0; }
+    .tl-kind.gate,
+    .tl-kind.portal,
+    .tl-kind.ask {
+      color: var(--saffron-ink);
+      font-weight: 600;
+    }
+    .tl-kind.done {
+      color: var(--sage);
+      font-weight: 600;
+    }
+    .tl-main {
+      min-width: 0;
+    }
     .tl-title {
-      font-size: 0.83rem;
-      font-weight: 700;
+      font-size: 0.9rem;
+      font-weight: 500;
       color: var(--ink);
+      overflow-wrap: anywhere;
     }
     .tl-detail {
-      font-size: 0.78rem;
-      color: var(--muted);
-      margin-top: 2px;
-      word-break: break-word;
+      margin-top: 1px;
+      font-size: 0.82rem;
+      color: var(--pencil);
+      overflow-wrap: anywhere;
     }
     .tl-ms {
-      font-family: var(--mono);
-      font-size: 0.74rem;
-      color: var(--muted);
+      font-size: 0.8rem;
+      color: var(--pencil);
       white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+    .tl-item.tl-fail .tl-title,
+    .tl-item.tl-fail .tl-kind {
+      color: var(--brick);
     }
 
-    /* Memory & Notes */
+    /* Memory and notes */
     .subcard {
-      background: var(--surface-2);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 10px 12px;
       display: flex;
       flex-direction: column;
-      gap: 8px;
+      gap: 10px;
+      padding: 16px 0 18px;
+      border-bottom: 1px solid var(--rule);
+    }
+    .subcard:last-child {
+      border-bottom: 0;
     }
     .subcard-title {
-      font-size: 0.74rem;
-      font-weight: 800;
-      letter-spacing: 0.08em;
-      text-transform: uppercase;
-      color: var(--muted);
       display: flex;
+      align-items: baseline;
       justify-content: space-between;
-      align-items: center;
+      gap: 12px;
+      font-size: 0.92rem;
+      font-weight: 600;
+      color: var(--ink);
     }
     .kv-grid {
       display: grid;
       grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 8px;
-    }
-    .kv-box {
-      background: var(--bg);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 6px 8px;
+      gap: 18px;
     }
     .kv-k {
-      font-size: 0.68rem;
-      text-transform: uppercase;
-      color: var(--muted);
-      letter-spacing: 0.06em;
+      font-size: 0.8rem;
+      color: var(--pencil);
     }
     .kv-v {
-      font-family: var(--mono);
-      font-size: 0.82rem;
-      font-weight: 700;
+      font-size: 0.92rem;
+      font-weight: 500;
       color: var(--ink);
-      margin-top: 2px;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
@@ -923,42 +824,48 @@
     .tag-cloud {
       display: flex;
       flex-wrap: wrap;
-      gap: 5px;
+      gap: 6px;
+    }
+    .tag-cloud:empty {
+      display: none;
     }
     .sig-tag {
-      font-family: var(--mono);
-      font-size: 0.72rem;
-      padding: 2px 7px;
-      border-radius: 6px;
-      background: rgba(56, 189, 248, 0.14);
-      border: 1px solid rgba(56, 189, 248, 0.3);
-      color: #bae6fd;
+      padding: 2px 9px;
+      border-radius: 999px;
+      background: var(--hover);
+      color: var(--ink-soft);
+      font-size: 0.8rem;
+    }
+    .note-list {
+      display: flex;
+      flex-direction: column;
     }
     .note-row {
       display: flex;
-      align-items: flex-start;
-      gap: 8px;
-      font-size: 0.82rem;
+      align-items: baseline;
+      gap: 12px;
+      padding: 6px 0;
+      font-size: 0.88rem;
       color: var(--ink-soft);
-      padding: 5px 8px;
-      background: var(--bg);
-      border: 1px solid var(--border);
-      border-radius: 8px;
+    }
+    .note-badge,
+    .note-row .turn-pill {
+      flex-shrink: 0;
+      min-width: 62px;
     }
     .note-badge {
-      font-family: var(--mono);
-      font-size: 0.68rem;
-      font-weight: 800;
-      text-transform: uppercase;
-      padding: 2px 6px;
-      border-radius: 5px;
-      flex-shrink: 0;
+      font-size: 0.8rem;
+      font-weight: 600;
     }
-    .nb-criteria { background: rgba(129, 140, 248, 0.2); color: #c7d2fe; }
-    .nb-checked { background: var(--ok-bg); color: var(--ok); }
-    .nb-next { background: rgba(56, 189, 248, 0.2); color: #bae6fd; }
+    .nb-criteria { color: var(--ink); }
+    .nb-checked { color: var(--sage); }
+    .nb-next { color: var(--pencil); }
 
-    /* Runs History Table */
+    /* Runs */
+    .runs-note {
+      font-size: 0.9rem;
+      color: var(--ink-soft);
+    }
     .table-wrap {
       width: 100%;
       overflow-x: auto;
@@ -966,90 +873,81 @@
     table.runs-table {
       width: 100%;
       border-collapse: collapse;
-      font-size: 0.8rem;
+      font-size: 0.86rem;
     }
     table.runs-table th {
+      padding: 6px 12px 8px 0;
+      border-bottom: 1px solid var(--rule);
+      color: var(--pencil);
+      font-size: 0.8rem;
+      font-weight: 500;
       text-align: left;
-      font-size: 0.7rem;
-      text-transform: uppercase;
-      letter-spacing: 0.06em;
-      color: var(--muted);
-      padding: 6px 8px;
-      border-bottom: 1px solid var(--border);
     }
     table.runs-table td {
-      padding: 7px 8px;
-      border-bottom: 1px solid var(--border);
+      padding: 9px 12px 9px 0;
+      border-bottom: 1px solid var(--rule);
       color: var(--ink-soft);
       font-variant-numeric: tabular-nums;
+      white-space: nowrap;
     }
     table.runs-table td.goal-cell {
-      max-width: 200px;
-      white-space: nowrap;
+      max-width: 260px;
       overflow: hidden;
       text-overflow: ellipsis;
       color: var(--ink);
-      font-weight: 600;
+      font-weight: 500;
     }
 
     .summary-footer {
-      padding: 10px 14px;
-      border-radius: 10px;
-      font-size: 0.88rem;
-      font-weight: 600;
-      border: 1px solid;
       flex-shrink: 0;
+      margin-top: 10px;
+      padding: 12px 16px;
+      border-left: 3px solid;
+      border-radius: var(--radius);
+      color: var(--ink);
+      font-size: 0.92rem;
     }
-    .summary-footer.done { background: var(--ok-bg); border-color: rgba(52, 211, 153, 0.55); color: #d1fae5; }
-    .summary-footer.warn { background: var(--warn-bg); border-color: rgba(251, 191, 36, 0.55); color: #fef3c7; }
-    .summary-footer.fail { background: var(--fail-bg); border-color: rgba(248, 113, 113, 0.55); color: #fee2e2; }
+    .summary-footer.done { background: var(--sage-wash); border-left-color: var(--sage); }
+    .summary-footer.warn { background: var(--saffron-wash); border-left-color: var(--saffron); }
+    .summary-footer.fail { background: var(--brick-wash); border-left-color: var(--brick); }
+    .summary-footer.neutral { background: var(--hover); border-left-color: var(--pencil); }
 
-    /* Right Pane: Live Browser Screen */
+    /* The agent's browser: the one raised surface on the page */
     .browser-pane {
       min-height: 0;
       min-width: 0;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
       display: flex;
       flex-direction: column;
       overflow: hidden;
+      border-radius: 14px;
+      background: var(--sheet);
+      box-shadow: 0 1px 2px rgba(42, 34, 28, 0.06), 0 18px 40px -28px rgba(42, 34, 28, 0.45);
     }
 
     .browser-chrome {
       display: flex;
       align-items: center;
-      gap: 8px;
-      padding: 8px 12px;
-      background: rgba(18, 28, 48, 0.85);
-      border-bottom: 1px solid var(--border);
+      gap: 6px;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--rule);
       flex-shrink: 0;
     }
 
     .stream-pill {
       display: inline-flex;
       align-items: center;
-      gap: 6px;
-      font-family: var(--mono);
-      font-size: 0.72rem;
-      font-weight: 800;
-      padding: 4px 8px;
-      border-radius: 999px;
-      border: 1px solid var(--border);
-      background: var(--surface-3);
-      color: var(--muted);
+      gap: 7px;
       flex-shrink: 0;
+      padding-right: 6px;
+      font-size: 0.84rem;
+      font-weight: 500;
+      color: var(--pencil);
     }
-    .stream-pill.live {
-      background: rgba(16, 185, 129, 0.18);
-      border-color: rgba(52, 211, 153, 0.5);
-      color: var(--ok);
-    }
-    .stream-pill.paused {
-      background: var(--warn-bg);
-      border-color: rgba(251, 191, 36, 0.5);
-      color: var(--warn);
-    }
+    .stream-pill .live-dot { background: var(--rule-strong); }
+    .stream-pill.live { color: var(--sage); }
+    .stream-pill.live .live-dot { background: var(--sage); }
+    .stream-pill.paused { color: var(--saffron-ink); }
+    .stream-pill.paused .live-dot { background: var(--saffron); }
 
     .url-bar {
       flex: 1;
@@ -1057,16 +955,16 @@
       display: flex;
       align-items: center;
       gap: 6px;
-      background: var(--bg);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 4px 8px;
+      padding: 3px 3px 3px 10px;
+      border-radius: var(--radius-sm);
+      background: var(--paper);
     }
     .url-text {
       flex: 1;
       min-width: 0;
-      font-family: var(--mono);
-      font-size: 0.76rem;
+      font-family: var(--font-mono);
+      font-variation-settings: "MONO" 1, "CASL" 0;
+      font-size: 0.78rem;
       color: var(--ink-soft);
       white-space: nowrap;
       overflow: hidden;
@@ -1074,111 +972,103 @@
     }
 
     .vp-badge {
-      font-family: var(--mono);
-      font-size: 0.72rem;
-      color: var(--muted);
-      padding: 4px 7px;
-      border-radius: 6px;
-      background: var(--bg);
-      border: 1px solid var(--border);
       flex-shrink: 0;
+      padding: 0 4px;
+      font-size: 0.8rem;
+      color: var(--pencil);
+      font-variant-numeric: tabular-nums;
     }
 
     .select-sm {
-      background: var(--surface-2);
-      border: 1px solid var(--border-strong);
-      border-radius: 8px;
+      padding: 4px 6px;
+      border: 1px solid var(--rule);
+      border-radius: 6px;
+      background: transparent;
       color: var(--ink);
-      font-family: var(--mono);
-      font-size: 0.75rem;
-      padding: 4px 7px;
+      font-family: var(--font);
+      font-size: 0.8rem;
       outline: none;
+      cursor: pointer;
+    }
+    .select-sm:focus-visible {
+      border-color: var(--ink);
     }
 
     .viewport-stage {
       flex: 1;
       min-height: 0;
-      background: #04070e;
       position: relative;
       display: flex;
       align-items: center;
       justify-content: center;
-      padding: 10px;
+      padding: 18px;
       overflow: hidden;
+      background: var(--well);
     }
 
     .browser-img {
+      display: block;
       max-width: 100%;
       max-height: 100%;
       width: auto;
       height: auto;
       object-fit: contain;
-      border-radius: 8px;
-      border: 1px solid rgba(148, 163, 184, 0.2);
-      box-shadow: 0 18px 42px rgba(0, 0, 0, 0.6);
-      background: #0b101b;
-      display: block;
+      border-radius: 6px;
+      background: #fff;
+      box-shadow: 0 1px 2px rgba(42, 34, 28, 0.12), 0 14px 34px -18px rgba(42, 34, 28, 0.55);
     }
 
     .browser-idle {
       display: flex;
       flex-direction: column;
       align-items: center;
-      justify-content: center;
-      gap: 10px;
+      gap: 6px;
+      max-width: 300px;
+      color: var(--pencil);
+      font-size: 0.9rem;
       text-align: center;
-      color: var(--muted);
-      max-width: 340px;
-      padding: 24px;
     }
-    .browser-idle-icon {
-      width: 52px;
-      height: 52px;
-      border-radius: 14px;
-      background: var(--surface-2);
-      border: 1px solid var(--border-strong);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-size: 1.4rem;
-      color: var(--accent-2);
+    .browser-idle-title {
+      color: var(--ink);
+      font-size: 1rem;
+      font-weight: 600;
     }
 
     .browser-hud {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 10px;
-      padding: 8px 12px;
-      background: rgba(18, 28, 48, 0.75);
-      border-top: 1px solid var(--border);
-      font-size: 0.78rem;
-      color: var(--muted);
+      gap: 14px;
+      padding: 10px 14px;
+      border-top: 1px solid var(--rule);
       flex-shrink: 0;
+      font-size: 0.84rem;
+      color: var(--pencil);
     }
     .hud-step {
       min-width: 0;
+      color: var(--ink-soft);
+      white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
-      white-space: nowrap;
-      color: var(--ink-soft);
-      font-weight: 600;
     }
     .hud-meta {
       display: flex;
       align-items: center;
-      gap: 10px;
+      gap: 14px;
       flex-shrink: 0;
-      font-family: var(--mono);
-      font-size: 0.73rem;
+      font-size: 0.8rem;
+      font-variant-numeric: tabular-nums;
     }
     .hud-link {
-      color: var(--accent-2);
-      text-decoration: none;
-      font-weight: 700;
+      color: var(--ink);
+      font-weight: 600;
+      text-decoration: underline;
+      text-decoration-color: var(--rule-strong);
+      text-underline-offset: 3px;
     }
     .hud-link:hover {
-      text-decoration: underline;
+      text-decoration-color: var(--ink);
     }
 
     @media (max-width: 1060px) {
@@ -1189,10 +1079,11 @@
       .app-shell {
         height: auto;
         min-height: 100vh;
+        padding: 20px 20px 24px;
       }
       .workspace {
         grid-template-columns: 1fr !important;
-        gap: 12px;
+        gap: 20px;
       }
       .splitter {
         display: none;
@@ -1205,119 +1096,181 @@
       }
       .kpi-grid {
         grid-template-columns: repeat(2, minmax(0, 1fr));
+        row-gap: 14px;
+      }
+    }
+
+    @media (max-width: 640px) {
+      .app-shell {
+        padding: 16px 14px 20px;
+      }
+      .topbar-meta {
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 6px;
+      }
+      .badges {
+        justify-content: flex-start;
+        gap: 14px;
+      }
+      .goal-title {
+        -webkit-line-clamp: 4;
+      }
+      .cmd-bar {
+        flex-wrap: wrap;
+      }
+      .cmd-input {
+        flex-basis: 100%;
+        margin-right: 0;
+      }
+      .banner {
+        flex-direction: column;
+        align-items: flex-start;
+      }
+      .answer-input {
+        width: 100%;
+      }
+      .step-main {
+        grid-template-columns: 22px 58px minmax(0, 1fr) 16px;
+      }
+      .turn-pill,
+      .step-latency {
+        display: none;
+      }
+      .step-error {
+        margin-left: 0;
+      }
+      .tl-item {
+        grid-template-columns: 56px minmax(0, 1fr);
+      }
+      .tl-kind,
+      .tl-ms {
+        display: none;
+      }
+      .kv-grid {
+        grid-template-columns: 1fr;
+      }
+      .browser-chrome {
+        flex-wrap: wrap;
+      }
+      .vp-badge,
+      #stream-cadence {
+        display: none;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation: none !important;
+        transition: none !important;
       }
     }
   </style>
 </head>
 <body>
   <div class="app-shell">
-    <!-- Top Header & Quick Command Bar -->
     <header class="topbar">
-      <div class="topbar-row">
-        <div class="brand-and-goal">
-          <div class="brand-pill">
-            <span id="live-dot" class="live-dot"></span>
-            <span id="live-text">Live</span>
-          </div>
-          <div class="goal-wrap">
-            <h1 id="goal" class="goal-title idle">Waiting for a task…</h1>
-          </div>
+      <div class="topbar-meta">
+        <div class="brand-pill">
+          <span id="live-dot" class="live-dot"></span>
+          <span id="live-text">Live</span>
         </div>
         <div class="badges">
-          <span id="mode-badge" class="badge hidden"></span>
           <span id="channel-badge" class="badge badge-channel hidden"></span>
+          <span id="mode-badge" class="badge hidden"></span>
           <span id="status-badge" class="badge hidden"></span>
         </div>
       </div>
 
+      <h1 id="goal" class="goal-title idle">Waiting for a task…</h1>
+
       <form id="cmd-form" class="cmd-bar">
+        <label class="visually-hidden" for="cmd-input">Message the agent</label>
         <input
           id="cmd-input"
           class="cmd-input"
           type="text"
           autocomplete="off"
-          placeholder="Ask the agent to do something, or send a follow-up instruction..."
+          placeholder="Ask the agent to do something, or add to the current task"
         />
-        <span id="cmd-toast" class="toast hidden"></span>
+        <span id="cmd-toast" class="toast hidden" role="status"></span>
         <button id="btn-run" type="submit" class="btn btn-primary">Run</button>
-        <button id="btn-replay" type="button" class="btn">Replay Last</button>
+        <button id="btn-replay" type="button" class="btn">Replay last</button>
         <button id="btn-stop" type="button" class="btn btn-danger" disabled>Stop</button>
       </form>
     </header>
 
-    <!-- Actionable Contextual Banners -->
     <section class="banners">
       <div id="approval-banner" class="banner banner-approval hidden" role="alert">
         <div class="banner-left">
-          <span class="banner-pill">Approval Required</span>
+          <span class="banner-pill">Needs your approval</span>
           <span id="approval-text" class="banner-text"></span>
         </div>
         <div class="banner-actions">
           <button id="btn-approve-one" type="button" class="btn btn-ok btn-sm hidden">Approve</button>
           <button id="btn-deny-one" type="button" class="btn btn-danger btn-sm hidden">Deny</button>
-          <a id="approval-link" class="banner-link warn hidden" href="#" target="_blank" rel="noopener">Open Approval Page →</a>
+          <a id="approval-link" class="banner-link hidden" href="#" target="_blank" rel="noopener">Open approval page</a>
         </div>
       </div>
 
       <div id="question-banner" class="banner banner-question hidden" role="status">
         <div class="banner-left">
-          <span class="banner-pill">Agent Question</span>
+          <span class="banner-pill">The agent asks</span>
           <span id="question-text" class="banner-text"></span>
         </div>
         <form id="answer-form" class="banner-actions">
-          <input id="answer-input" class="search-input" style="width: 220px;" type="text" placeholder="Type your answer..." />
-          <button type="submit" class="btn btn-primary btn-sm">Send Answer</button>
+          <label class="visually-hidden" for="answer-input">Your answer</label>
+          <input id="answer-input" class="search-input answer-input" type="text" placeholder="Your answer" />
+          <button type="submit" class="btn btn-primary btn-sm">Send answer</button>
         </form>
       </div>
 
       <div id="handoff-banner" class="banner banner-handoff hidden" role="alert">
         <div class="banner-left">
-          <span class="banner-pill">Verification Portal</span>
+          <span class="banner-pill">Needs you in the browser</span>
           <span id="handoff-text" class="banner-text"></span>
         </div>
         <div class="banner-actions">
-          <a id="handoff-link" class="banner-link" href="#" target="_blank" rel="noopener">Open Verification Portal →</a>
+          <a id="handoff-link" class="banner-link" href="#" target="_blank" rel="noopener">Open the portal</a>
         </div>
       </div>
 
       <div id="queue-strip" class="queue-strip hidden" aria-label="Queued tasks">
-        <span id="queue-label" class="queue-label">Queued (0)</span>
+        <span id="queue-label" class="queue-label">Queued</span>
         <div id="queue-items" class="queue-items"></div>
       </div>
     </section>
 
-    <!-- Main Resizable Split Workspace -->
     <main id="workspace" class="workspace">
-      <!-- LEFT: Tracking & Analysis -->
-      <section class="left-pane" aria-label="Task Tracking and Analysis">
+      <section class="left-pane" aria-label="Task detail">
         <div class="kpi-grid">
           <div class="kpi-card">
             <div class="kpi-label">Elapsed</div>
             <div id="kpi-elapsed" class="kpi-val">0.0 s</div>
             <div id="kpi-elapsed-sub" class="kpi-sub">Idle</div>
-            <div class="mini-bar" title="AI time vs Browser step time">
+            <div class="mini-bar" title="Model time against browser time">
               <div id="bar-ai-lat" class="mini-seg-ai" style="width: 0%;"></div>
               <div id="bar-step-lat" class="mini-seg-step" style="width: 0%;"></div>
             </div>
           </div>
 
           <div class="kpi-card">
-            <div class="kpi-label">Turns &amp; AI</div>
+            <div class="kpi-label">Model calls</div>
             <div id="kpi-ai" class="kpi-val accent">0</div>
-            <div id="kpi-ai-sub" class="kpi-sub">Model decisions</div>
+            <div id="kpi-ai-sub" class="kpi-sub">No model calls yet</div>
           </div>
 
           <div class="kpi-card">
-            <div class="kpi-label">Tokens &amp; Cache</div>
+            <div class="kpi-label">Tokens</div>
             <div id="kpi-tokens" class="kpi-val">0</div>
-            <div id="kpi-tokens-sub" class="kpi-sub">0% cache hit</div>
+            <div id="kpi-tokens-sub" class="kpi-sub">Nothing sent yet</div>
           </div>
 
           <div class="kpi-card">
-            <div class="kpi-label">Step Health</div>
-            <div id="kpi-health" class="kpi-val ok">0 / 0</div>
+            <div class="kpi-label">Steps</div>
+            <div id="kpi-health" class="kpi-val">0 of 0</div>
             <div id="kpi-health-sub" class="kpi-sub">No steps yet</div>
-            <div class="mini-bar" title="Passed vs Failed vs Unknown">
+            <div class="mini-bar" title="Passed, failed and unknown steps">
               <div id="bar-step-ok" class="mini-seg-ok" style="width: 0%;"></div>
               <div id="bar-step-fail" class="mini-seg-fail" style="width: 0%;"></div>
               <div id="bar-step-unk" class="mini-seg-unk" style="width: 0%;"></div>
@@ -1330,12 +1283,11 @@
             <div class="tabs" role="tablist">
               <button class="tab-btn active" data-tab="steps" role="tab">Steps <span id="cnt-steps" class="tab-count">0</span></button>
               <button class="tab-btn" data-tab="timeline" role="tab">Timeline <span id="cnt-timeline" class="tab-count">0</span></button>
-              <button class="tab-btn" data-tab="memory" role="tab">Memory &amp; Notes <span id="cnt-memory" class="tab-count">0</span></button>
+              <button class="tab-btn" data-tab="memory" role="tab">Memory <span id="cnt-memory" class="tab-count">0</span></button>
               <button class="tab-btn" data-tab="runs" role="tab">Runs <span id="cnt-runs" class="tab-count">0</span></button>
             </div>
           </div>
 
-          <!-- Tab: Steps -->
           <div id="tab-steps" class="tab-body">
             <div class="toolbar">
               <div class="filter-chips" id="step-filters">
@@ -1343,76 +1295,74 @@
                 <button class="chip" data-filter="failed" type="button">Failed</button>
                 <button class="chip" data-filter="click" type="button">Click</button>
                 <button class="chip" data-filter="fill" type="button">Fill</button>
-                <button class="chip" data-filter="navigate" type="button">Nav</button>
+                <button class="chip" data-filter="navigate" type="button">Navigate</button>
                 <button class="chip" data-filter="other" type="button">Other</button>
               </div>
               <div class="toolbar-right">
-                <input id="step-search" class="search-input" type="search" placeholder="Filter steps..." />
+                <label class="visually-hidden" for="step-search">Filter steps</label>
+                <input id="step-search" class="search-input" type="search" placeholder="Filter steps" />
                 <label class="toggle-label">
-                  <input id="step-autoscroll" type="checkbox" checked /> Auto-scroll
+                  <input id="step-autoscroll" type="checkbox" checked /> Follow
                 </label>
               </div>
             </div>
             <div id="steps-scroll" class="scroll-area">
-              <div class="empty-state">Steps will appear here live as the browser executes actions.</div>
+              <div class="empty-state">Steps show up here as the agent works.</div>
             </div>
           </div>
 
-          <!-- Tab: Timeline -->
           <div id="tab-timeline" class="tab-body hidden">
             <div id="timeline-scroll" class="scroll-area">
-              <div class="empty-state">Chronological trace of retrieval, AI turns, steps, gates, and outcomes will appear here.</div>
+              <div class="empty-state">Every model call, step and approval shows up here in order.</div>
             </div>
           </div>
 
-          <!-- Tab: Memory & Notes -->
           <div id="tab-memory" class="tab-body hidden">
             <div id="memory-scroll" class="scroll-area">
               <div class="subcard">
                 <div class="subcard-title">
-                  <span>Active Page Signature &amp; Retrieval</span>
+                  <span>What the agent recognised on this page</span>
                   <span id="mem-cache-pill" class="badge">Idle</span>
                 </div>
                 <div class="kv-grid">
-                  <div class="kv-box"><div class="kv-k">Site</div><div id="mem-site" class="kv-v">—</div></div>
-                  <div class="kv-box"><div class="kv-k">Page Type / Phase</div><div id="mem-phase" class="kv-v">—</div></div>
-                  <div class="kv-box"><div class="kv-k">Packed / Tokens</div><div id="mem-packed" class="kv-v">—</div></div>
+                  <div><div class="kv-k">Site</div><div id="mem-site" class="kv-v">—</div></div>
+                  <div><div class="kv-k">Page type and phase</div><div id="mem-phase" class="kv-v">—</div></div>
+                  <div><div class="kv-k">Memory used</div><div id="mem-packed" class="kv-v">—</div></div>
                 </div>
                 <div id="mem-tags" class="tag-cloud"></div>
               </div>
 
               <div class="subcard">
                 <div class="subcard-title">
-                  <span>Criteria, Checked Facts &amp; Next Intention</span>
+                  <span>Goals, checked facts and next step</span>
                   <span id="mem-notes-count" class="tab-count">0</span>
                 </div>
-                <div id="mem-notes-list" style="display:flex;flex-direction:column;gap:6px;">
-                  <div class="kpi-sub">No notes recorded yet.</div>
+                <div id="mem-notes-list" class="note-list">
+                  <div class="kpi-sub">No notes yet.</div>
                 </div>
               </div>
 
               <div class="subcard">
                 <div class="subcard-title">
-                  <span>Turn-by-Turn Retrieval History</span>
+                  <span>Memory lookups by turn</span>
                 </div>
-                <div id="mem-history-list" style="display:flex;flex-direction:column;gap:5px;">
-                  <div class="kpi-sub">No retrieval passes yet.</div>
+                <div id="mem-history-list" class="note-list">
+                  <div class="kpi-sub">No lookups yet.</div>
                 </div>
               </div>
             </div>
           </div>
 
-          <!-- Tab: Runs -->
           <div id="tab-runs" class="tab-body hidden">
             <div class="scroll-area">
               <div class="subcard">
-                <div class="subcard-title"><span>AI vs Skill Replay Comparison</span></div>
-                <div id="runs-comparison" class="kpi-sub" style="font-size:0.86rem;color:var(--ink-soft);">
-                  Run comparison appears once AI and Replay tasks complete.
+                <div class="subcard-title"><span>AI run against skill replay</span></div>
+                <div id="runs-comparison" class="runs-note">
+                  Finish an AI run and a replay to compare them here.
                 </div>
               </div>
               <div class="subcard">
-                <div class="subcard-title"><span>Recent Completed Runs</span></div>
+                <div class="subcard-title"><span>Finished runs</span></div>
                 <div class="table-wrap">
                   <table class="runs-table">
                     <thead>
@@ -1420,15 +1370,15 @@
                         <th>Mode</th>
                         <th>Channel</th>
                         <th>Goal</th>
-                        <th>Status</th>
+                        <th>Result</th>
                         <th>Steps</th>
-                        <th>AI</th>
+                        <th>Model calls</th>
                         <th>Tokens</th>
                         <th>Time</th>
                       </tr>
                     </thead>
                     <tbody id="runs-tbody">
-                      <tr><td colspan="8" style="color:var(--muted);">No completed runs in this session yet.</td></tr>
+                      <tr><td colspan="8" style="color: var(--pencil);">No finished runs yet.</td></tr>
                     </tbody>
                   </table>
                 </div>
@@ -1440,24 +1390,22 @@
         <div id="summary-footer" class="summary-footer hidden"></div>
       </section>
 
-      <!-- Draggable Splitter -->
-      <div id="splitter" class="splitter" title="Drag to resize panes">
+      <div id="splitter" class="splitter" title="Drag to resize">
         <div class="splitter-bar"></div>
       </div>
 
-      <!-- RIGHT: Live Browser Screen -->
-      <aside class="browser-pane" aria-label="Live Browser Screen">
+      <aside class="browser-pane" aria-label="The agent's browser">
         <div class="browser-chrome">
-          <span id="stream-pill" class="stream-pill"><span class="live-dot" style="width:6px;height:6px;"></span> <span id="stream-label">IDLE</span></span>
+          <span id="stream-pill" class="stream-pill"><span class="live-dot"></span><span id="stream-label">Idle</span></span>
           <div class="url-bar">
-            <span id="browser-url" class="url-text" title="">No page loaded yet</span>
-            <button id="btn-copy-url" type="button" class="btn btn-sm" title="Copy current URL">Copy</button>
+            <span id="browser-url" class="url-text" title="">No page open yet</span>
+            <button id="btn-copy-url" type="button" class="btn btn-sm" title="Copy the page address">Copy</button>
           </div>
           <span id="browser-vp" class="vp-badge">1280×720</span>
-          <select id="stream-cadence" class="select-sm" title="Refresh interval">
-            <option value="500">0.5s</option>
-            <option value="1000" selected>1s</option>
-            <option value="2000">2s</option>
+          <select id="stream-cadence" class="select-sm" title="How often the picture refreshes" aria-label="Refresh interval">
+            <option value="500">0.5 s</option>
+            <option value="1000" selected>1 s</option>
+            <option value="2000">2 s</option>
           </select>
           <button id="btn-stream-toggle" type="button" class="btn btn-sm">Pause</button>
           <button id="btn-frame-refresh" type="button" class="btn btn-sm">Refresh</button>
@@ -1466,20 +1414,17 @@
 
         <div class="viewport-stage">
           <div id="browser-idle" class="browser-idle">
-            <div class="browser-idle-icon">🌐</div>
-            <div style="font-weight:700;color:var(--ink);">Browser Screen Ready</div>
-            <div style="font-size:0.84rem;line-height:1.45;">
-              Live screenshots of Chrome will stream here automatically as soon as the agent opens a page or executes a task.
-            </div>
+            <div class="browser-idle-title">No page open yet</div>
+            <div>The agent's browser shows up here as soon as it opens a page.</div>
           </div>
-          <img id="browser-img" class="browser-img hidden" alt="Live browser viewport" />
+          <img id="browser-img" class="browser-img hidden" alt="The agent's browser, live" />
         </div>
 
         <div class="browser-hud">
-          <span id="hud-step" class="hud-step">Waiting for browser action…</span>
+          <span id="hud-step" class="hud-step">No browser activity yet</span>
           <div class="hud-meta">
-            <span id="hud-age">No frame yet</span>
-            <a id="hud-open-url" class="hud-link hidden" href="#" target="_blank" rel="noopener">Open URL ↗</a>
+            <span id="hud-age">No picture yet</span>
+            <a id="hud-open-url" class="hud-link hidden" href="#" target="_blank" rel="noopener">Open page</a>
           </div>
         </div>
       </aside>
@@ -1498,9 +1443,29 @@
       const STATUS_LABELS = {
         done: "Done",
         unconfirmed: "Unconfirmed",
-        could_not: "Could Not",
+        could_not: "Could not finish",
         cancelled: "Cancelled",
         failed: "Failed",
+      };
+
+      // Colour meaning: done = sage, failed = brick, unconfirmed needs a look (saffron), the rest stay neutral.
+      function statusTone(st) {
+        if (st === "done") return "done";
+        if (st === "failed") return "fail";
+        if (st === "unconfirmed") return "warn";
+        return "neutral";
+      }
+
+      const KIND_LABELS = {
+        task: "task",
+        memory: "memory",
+        ai: "model",
+        step: "step",
+        note: "note",
+        gate: "approval",
+        portal: "portal",
+        ask: "question",
+        done: "finished",
       };
 
       const $ = (id) => document.getElementById(id);
@@ -1675,7 +1640,7 @@
         elGoal.title = cur.goal;
         elGoal.classList.remove("idle");
 
-        elModeBadge.textContent = cur.mode === "replay" ? "Replay" : "AI Run";
+        elModeBadge.textContent = cur.mode === "replay" ? "Replay" : "AI run";
         elModeBadge.className =
           "badge " + (cur.mode === "replay" ? "badge-replay" : "badge-ai");
 
@@ -1688,24 +1653,27 @@
         if (cur.finished) {
           const st = cur.finished.status;
           elStatusBadge.textContent = STATUS_LABELS[st] || st;
+          const tone = statusTone(st);
           elStatusBadge.classList.add(
-            st === "done"
+            tone === "done"
               ? "badge-done"
-              : st === "failed"
+              : tone === "fail"
                 ? "badge-fail"
-                : "badge-waiting"
+                : tone === "warn"
+                  ? "badge-waiting"
+                  : "badge-neutral"
           );
           elBtnStop.disabled = true;
         } else if (cur.waitingFor) {
-          elStatusBadge.textContent = "Waiting Approval";
+          elStatusBadge.textContent = "Needs your approval";
           elStatusBadge.classList.add("badge-waiting");
           elBtnStop.disabled = false;
         } else if (cur.waitingQuestion) {
-          elStatusBadge.textContent = "Waiting Answer";
+          elStatusBadge.textContent = "Needs your answer";
           elStatusBadge.classList.add("badge-waiting");
           elBtnStop.disabled = false;
         } else if (cur.handoff) {
-          elStatusBadge.textContent = "Human Handoff";
+          elStatusBadge.textContent = "Needs you in the browser";
           elStatusBadge.classList.add("badge-waiting");
           elBtnStop.disabled = false;
         } else {
@@ -1748,7 +1716,7 @@
 
         if (cur && cur.handoff && !cur.finished) {
           elHandoffText.textContent =
-            cur.handoff.reason || "Human verification needed in Chrome.";
+            cur.handoff.reason || "The agent needs you to finish a step in the browser.";
           elHandoffLink.href = cur.handoff.portalUrl || "#";
           elHandoffBanner.classList.remove("hidden");
         } else {
@@ -1756,7 +1724,7 @@
         }
 
         if (queued.length > 0) {
-          elQueueLabel.textContent = "Queued (" + queued.length + ")";
+          elQueueLabel.textContent = queued.length + " queued";
           clearChildren(elQueueItems);
           for (const q of queued.slice(0, 6)) {
             const label =
@@ -1783,7 +1751,7 @@
         if (cur.finished) {
           elKpiElapsedSub.textContent =
             (STATUS_LABELS[cur.finished.status] || cur.finished.status) +
-            " in " +
+            " after " +
             cur.finished.turns +
             (cur.finished.turns === 1 ? " turn" : " turns");
         } else {
@@ -1791,7 +1759,7 @@
           const aiMs = active ? active.aiLatencyMs : 0;
           const stepMs = active ? active.stepLatencyMs : 0;
           elKpiElapsedSub.textContent =
-            "AI " + fmtMs(aiMs) + " · Steps " + fmtMs(stepMs);
+            "Model " + fmtMs(aiMs) + ", browser " + fmtMs(stepMs);
         }
       }
 
@@ -1811,10 +1779,10 @@
         if (!cur) {
           elKpiAi.textContent = "0";
           elKpiAi.classList.remove("ok");
-          elKpiAiSub.textContent = "Model decisions";
+          elKpiAiSub.textContent = "No model calls yet";
           elKpiTokens.textContent = "0";
-          elKpiTokensSub.textContent = "0% cache hit";
-          elKpiHealth.textContent = "0 / 0";
+          elKpiTokensSub.textContent = "Nothing sent yet";
+          elKpiHealth.textContent = "0 of 0";
           elKpiHealthSub.textContent = "No steps yet";
           elBarStepOk.style.width = "0%";
           elBarStepFail.style.width = "0%";
@@ -1824,14 +1792,16 @@
 
         const aiCalls = cur.aiCalls || 0;
         const turns = cur.turns || 0;
-        elKpiAi.textContent = aiCalls + " / " + turns + "T";
+        elKpiAi.textContent = String(aiCalls);
+        elKpiAi.title = aiCalls + " model calls over " + turns + " turns";
         elKpiAi.classList.toggle(
           "ok",
           Boolean(cur.mode === "replay" && aiCalls === 0)
         );
-        const avgAi = aiCalls > 0 ? fmtMs(aiMs / aiCalls) : "—";
-        const modelLabel = active && active.model ? active.model : cur.mode === "replay" ? "replay" : "—";
-        elKpiAiSub.textContent = modelLabel + " · avg " + avgAi;
+        const modelLabel = active && active.model ? active.model : cur.mode === "replay" ? "Replay, no model" : "Waiting for the first call";
+        elKpiAiSub.textContent =
+          aiCalls > 0 ? fmtMs(aiMs / aiCalls) + " per call" : modelLabel;
+        elKpiAiSub.title = modelLabel;
 
         const tok = active ? active.tokens : { input: 0, output: 0, cacheRead: 0 };
         const totalTok = tok.input + tok.output;
@@ -1840,8 +1810,8 @@
           tok.input + tok.cacheRead > 0
             ? Math.round((tok.cacheRead / (tok.input + tok.cacheRead)) * 100)
             : 0;
-        elKpiTokensSub.textContent =
-          fmtNum(tok.input) + " in / " + fmtNum(tok.output) + " out · " + cachePct + "% cached";
+        elKpiTokensSub.textContent = cachePct + "% read from cache";
+        elKpiTokensSub.title = fmtNum(tok.input) + " in, " + fmtNum(tok.output) + " out";
 
         const sc = active
           ? active.stepCounts
@@ -1851,12 +1821,12 @@
               failed: cur.steps.filter((s) => !s.ok).length,
               unknown: 0,
             };
-        elKpiHealth.textContent = sc.ok + " / " + sc.total;
+        elKpiHealth.textContent = sc.ok + " of " + sc.total;
         elKpiHealthSub.textContent =
           sc.failed > 0
-            ? sc.failed + " failed" + (sc.unknown > 0 ? " · " + sc.unknown + " unknown" : "")
+            ? sc.failed + " failed" + (sc.unknown > 0 ? ", " + sc.unknown + " unknown" : "")
             : sc.total > 0
-              ? "100% healthy"
+              ? "All passed"
               : "No steps yet";
         elBarStepOk.style.width = sc.total > 0 ? Math.round((sc.ok / sc.total) * 100) + "%" : "0%";
         elBarStepFail.style.width = sc.total > 0 ? Math.round((sc.failed / sc.total) * 100) + "%" : "0%";
@@ -1906,8 +1876,8 @@
               "div",
               "empty-state",
               steps.length === 0
-                ? "Steps will appear here live as the browser executes actions."
-                : "No steps match the current filter."
+                ? "Steps show up here as the agent works."
+                : "No steps match this filter."
             )
           );
           return;
@@ -1920,8 +1890,11 @@
           const row = el("div", "step-row" + (s.ok ? "" : " failed"));
           const main = el("div", "step-main");
 
-          main.appendChild(el("span", "step-num", "#" + (s.index + 1)));
-          main.appendChild(el("span", "turn-pill", "T" + (s.turn || 1)));
+          // s.index counts within one act call, so every row read "#1"; number by position in the run instead.
+          main.appendChild(el("span", "step-num", String(steps.indexOf(s) + 1)));
+          const turnTag = el("span", "turn-pill", "T" + (s.turn || 1));
+          turnTag.title = "Turn " + (s.turn || 1);
+          main.appendChild(turnTag);
 
           const actClass =
             s.action === "click"
@@ -1975,16 +1948,16 @@
             el(
               "div",
               "empty-state",
-              "Chronological trace of retrieval, AI turns, steps, gates, and outcomes will appear here."
+              "Every model call, step and approval shows up here in order."
             )
           );
           return;
         }
 
         for (const item of items) {
-          const row = el("div", "tl-item");
+          const row = el("div", "tl-item tl-" + (item.status || "info"));
           row.appendChild(el("span", "tl-time", fmtTime(item.at)));
-          row.appendChild(el("span", "tl-kind " + item.kind, item.kind));
+          row.appendChild(el("span", "tl-kind " + item.kind, KIND_LABELS[item.kind] || item.kind));
 
           const body = el("div", "tl-main");
           body.appendChild(el("div", "tl-title", item.title));
@@ -2017,24 +1990,24 @@
         elCntMemory.textContent = String(totalItems);
 
         if (latestRet) {
-          elMemCachePill.textContent = latestRet.cacheHit ? "Cache Hit" : "Fresh Pass";
+          elMemCachePill.textContent = latestRet.cacheHit ? "Reused" : "Fresh lookup";
           elMemCachePill.className =
             "badge " + (latestRet.cacheHit ? "badge-done" : "badge-ai");
           elMemSite.textContent = latestRet.site;
           elMemSite.title = latestRet.url;
           elMemPhase.textContent = latestRet.pageType + " / " + latestRet.phase;
           elMemPacked.textContent =
-            latestRet.packedCount + " items · " + latestRet.totalTokens + " tok";
+            latestRet.packedCount + " items, " + latestRet.totalTokens + " tokens";
           clearChildren(elMemTags);
           for (const tag of latestRet.tags || []) {
             elMemTags.appendChild(el("span", "sig-tag", tag));
           }
         } else if (cur && cur.retrieval) {
           const r = cur.retrieval;
-          elMemCachePill.textContent = r.cacheHit ? "Cache Hit" : "Fresh Pass";
+          elMemCachePill.textContent = r.cacheHit ? "Reused" : "Fresh lookup";
           elMemSite.textContent = r.site;
           elMemPhase.textContent = r.pageType + " / " + r.phase;
-          elMemPacked.textContent = r.packedCount + " items · " + r.totalTokens + " tok";
+          elMemPacked.textContent = r.packedCount + " items, " + r.totalTokens + " tokens";
           clearChildren(elMemTags);
         } else {
           elMemCachePill.textContent = "Idle";
@@ -2051,7 +2024,7 @@
         clearChildren(elMemNotesList);
 
         if (notesTotal === 0) {
-          elMemNotesList.appendChild(el("div", "kpi-sub", "No notes recorded yet."));
+          elMemNotesList.appendChild(el("div", "kpi-sub", "No notes yet."));
         } else {
           for (const c of notes.criteria) {
             const r = el("div", "note-row");
@@ -2075,26 +2048,26 @@
 
         clearChildren(elMemHistoryList);
         if (retrievals.length === 0) {
-          elMemHistoryList.appendChild(el("div", "kpi-sub", "No retrieval passes yet."));
+          elMemHistoryList.appendChild(el("div", "kpi-sub", "No lookups yet."));
         } else {
           for (const ret of retrievals) {
             const row = el("div", "note-row");
-            row.appendChild(el("span", "turn-pill", "T" + ret.turn));
+            row.appendChild(el("span", "turn-pill", "Turn " + ret.turn));
             row.appendChild(
               el(
                 "span",
                 "",
                 ret.site +
-                  " [" +
+                  ", " +
                   ret.pageType +
-                  "/" +
+                  " / " +
                   ret.phase +
-                  "] · " +
+                  ", " +
                   ret.packedCount +
-                  " items · " +
+                  " items, " +
                   ret.totalTokens +
-                  " tok" +
-                  (ret.cacheHit ? " · cached" : "")
+                  " tokens" +
+                  (ret.cacheHit ? ", reused" : "")
               )
             );
             elMemHistoryList.appendChild(row);
@@ -2108,40 +2081,28 @@
 
         const ai = dashboard.state.lastAiRun;
         const rep = dashboard.state.lastReplay;
+        const aiRunText = ai
+          ? "The last AI run took " + fmtMs(ai.ms) + ", with " + ai.aiCalls + " model calls over " + ai.turns + " turns."
+          : "";
         if (ai && rep) {
           elRunsComparison.textContent =
-            "AI Run: " +
-            fmtMs(ai.ms) +
-            " (" +
-            ai.aiCalls +
-            " AI calls, " +
-            ai.turns +
-            " turns)   vs   Skill Replay: " +
-            fmtMs(rep.ms) +
-            " (0 AI calls)";
+            aiRunText + " The last replay took " + fmtMs(rep.ms) + " with no model calls.";
         } else if (ai) {
-          elRunsComparison.textContent =
-            "Last AI Run: " +
-            fmtMs(ai.ms) +
-            " (" +
-            ai.aiCalls +
-            " AI calls, " +
-            ai.turns +
-            " turns) — run Replay Last to compare.";
+          elRunsComparison.textContent = aiRunText + " Replay it to compare.";
         } else if (rep) {
           elRunsComparison.textContent =
-            "Last Skill Replay: " + fmtMs(rep.ms) + " (0 AI calls).";
+            "The last replay took " + fmtMs(rep.ms) + " with no model calls.";
         } else {
           elRunsComparison.textContent =
-            "Run comparison appears once AI and Replay tasks complete.";
+            "Finish an AI run and a replay to compare them here.";
         }
 
         clearChildren(elRunsTbody);
         if (runs.length === 0) {
           const tr = document.createElement("tr");
-          const td = el("td", "", "No completed runs in this session yet.");
+          const td = el("td", "", "No finished runs yet.");
           td.colSpan = 8;
-          td.style.color = "var(--muted)";
+          td.style.color = "var(--pencil)";
           tr.appendChild(td);
           elRunsTbody.appendChild(tr);
           return;
@@ -2149,7 +2110,7 @@
 
         for (const r of runs) {
           const tr = document.createElement("tr");
-          tr.appendChild(el("td", "", r.mode));
+          tr.appendChild(el("td", "", r.mode === "replay" ? "Replay" : "AI"));
           tr.appendChild(el("td", "", CHANNEL_LABELS[r.channel] || r.channel));
           const goalCell = el("td", "goal-cell", r.goal);
           goalCell.title = r.goal;
@@ -2160,7 +2121,7 @@
               "td",
               "",
               r.failedSteps > 0
-                ? r.stepCount + " (" + r.failedSteps + " fail)"
+                ? r.stepCount + " (" + r.failedSteps + " failed)"
                 : String(r.stepCount)
             )
           );
@@ -2178,17 +2139,14 @@
           return;
         }
         const st = cur.finished.status;
-        elSummaryFooter.className =
-          "summary-footer " +
-          (st === "done" ? "done" : st === "failed" ? "fail" : "warn");
+        elSummaryFooter.className = "summary-footer " + statusTone(st);
         elSummaryFooter.textContent =
           (STATUS_LABELS[st] || st) +
-          " (" +
+          " after " +
           fmtMs(cur.finished.ms) +
-          ", " +
+          " and " +
           cur.finished.turns +
-          (cur.finished.turns === 1 ? " turn" : " turns") +
-          ") — " +
+          (cur.finished.turns === 1 ? " turn. " : " turns. ") +
           cur.finished.summary;
       }
 
@@ -2199,18 +2157,18 @@
         if (steps && steps.length > 0) {
           const last = steps[steps.length - 1];
           elHudStep.textContent =
-            "Last step: " + last.text + " · " + fmtMs(last.ms);
+            "Last step: " + last.text + " (" + fmtMs(last.ms) + ")";
         } else {
           elHudStep.textContent = cur
-            ? "Task active — waiting for next browser step…"
-            : "Waiting for browser action…";
+            ? "Waiting for the next browser step"
+            : "No browser activity yet";
         }
 
         if (lastFrameCapturedAt > 0) {
           const ageSec = Math.max(0, (Date.now() - lastFrameCapturedAt) / 1000);
-          elHudAge.textContent = "Frame updated " + ageSec.toFixed(1) + "s ago";
+          elHudAge.textContent = "Updated " + ageSec.toFixed(1) + " s ago";
         } else {
-          elHudAge.textContent = "No frame yet";
+          elHudAge.textContent = "No picture yet";
         }
       }
 
@@ -2239,7 +2197,7 @@
           if (res.status === 204 || !res.ok) {
             if (!lastFrameCapturedAt) {
               elStreamPill.className = "stream-pill";
-              elStreamLabel.textContent = streamPaused ? "PAUSED" : "IDLE";
+              elStreamLabel.textContent = streamPaused ? "Paused" : "Idle";
             }
             return;
           }
@@ -2288,7 +2246,7 @@
 
           elStreamPill.className =
             "stream-pill " + (streamPaused ? "paused" : "live");
-          elStreamLabel.textContent = streamPaused ? "PAUSED" : "LIVE";
+          elStreamLabel.textContent = streamPaused ? "Paused" : "Live";
           updateBrowserHud();
         } catch {
           // Ignore transient frame fetch error cleanly.
@@ -2456,7 +2414,11 @@
             body: JSON.stringify({ approvalId: appr.approvalId, decision }),
           });
           const data = await res.json();
-          showToast(data.ok ? "Approval " + decision + "d" : "Could not update approval");
+          showToast(
+            data.ok
+              ? decision === "approve" ? "Approved" : "Denied"
+              : "Could not update the approval"
+          );
           void syncDashboard();
         } catch {
           showToast("Error submitting approval");
@@ -2496,10 +2458,10 @@
         elStreamPill.className =
           "stream-pill " + (streamPaused ? "paused" : lastFrameCapturedAt ? "live" : "");
         elStreamLabel.textContent = streamPaused
-          ? "PAUSED"
+          ? "Paused"
           : lastFrameCapturedAt
-            ? "LIVE"
-            : "IDLE";
+            ? "Live"
+            : "Idle";
         resetFrameTimer();
         if (!streamPaused) {
           void refreshBrowserFrame(true);
@@ -2528,7 +2490,7 @@
       elBtnExpand.addEventListener("click", () => {
         browserExpanded = !browserExpanded;
         elWorkspace.style.setProperty("--left-pane", browserExpanded ? "32%" : "50%");
-        elBtnExpand.textContent = browserExpanded ? "50 / 50" : "Expand";
+        elBtnExpand.textContent = browserExpanded ? "Split evenly" : "Expand";
       });
 
       // Draggable vertical splitter
