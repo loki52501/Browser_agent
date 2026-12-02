@@ -416,6 +416,17 @@ describe("§11 End-to-end kill-and-resume at every waiting point", () => {
       transitions: {
         "/checkout|button|Place order": "/order-placed",
       },
+      // The order total sits in the button's own section, so the summary may quote it.
+      targetFacts: {
+        "Place order": {
+          kind: "post_submit",
+          href: null,
+          formMethod: "post",
+          region: "main",
+          matchedName: true,
+          containerText: "Order Total: $89.00 Place order",
+        },
+      },
     });
 
     const llm1 = new FakeLlm();

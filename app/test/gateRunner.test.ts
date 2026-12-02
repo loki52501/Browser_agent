@@ -33,6 +33,7 @@ function setup(opts: {
   targetFacts?: Record<string, TargetFacts | Error>;
   pageFacts?: PageFacts | null | Error;
   elements?: Array<{ ref: string; role: string; name: string }>;
+  pageText?: string;
 }) {
   const store = new FakeStore();
   const engine = new FakeEngine({
@@ -45,7 +46,7 @@ function setup(opts: {
           { ref: "e2", role: "link", name: "Cricket Bats" },
           { ref: "e3", role: "button", name: "Pay now" },
         ],
-        pageText: "Grade-A Bat",
+        pageText: opts.pageText ?? "Grade-A Bat",
       },
       "/bats": { title: "Cricket Bats", elements: [], pageText: "Bats" },
     },
@@ -220,4 +221,46 @@ describe("runner gate facts and task scope", () => {
       expect((await store.tasks.get(taskId))?.scope).toBe("lookup");
     }
   });
+  it("a failed target probe never quotes another price from the page", async () => {
+    const { store, llm, runner } = setup({
+      targetFacts: { "Pay now": new Error("probe timeout") },
+      pageFacts: plainPage,
+      pageText: "Recommended: Gold Bat $499.00",
+    });
+    llm.queueJsonData({ scope: "action", confident: true });
+    llm.queueToolCall("act", { steps: [{ action: "click", role: "button", name: "Pay now" }] });
+
+    const taskId = await startTask(runner, "Pay for my order");
+    await waitForCondition(async () => (await runner.status()).status === "waiting_approval");
+
+    const approvals = store.snapshotState().approvals.filter((a) => a.taskId === taskId);
+    expect(approvals).toHaveLength(1);
+    expect(approvals[0].summary).not.toContain("$499.00");
+    expect(approvals[0].summary.endsWith("(amount not shown)")).toBe(true);
+
+    await runner.cancelActive();
+    await runner.waitForIdle();
+  });
+
+  it("answering a question returns promptly even when the scope model never answers", async () => {
+    const { store, llm, runner } = setup({ pageFacts: plainPage });
+    llm.queueJsonData({ scope: "lookup", confident: true });
+    llm.queueToolCall("ask_user", { question: "It is $129. Shall I book it?" });
+    llm.queueJson(() => new Promise<never>(() => undefined));
+    llm.queueToolCall("finish", { status: "could_not", summary: "Stopped.", evidence: [] });
+    llm.queueJsonData({ verdict: "met", reason: "ok" });
+
+    const taskId = await startTask(runner, "How much is the Grade-A bat?");
+    await waitForCondition(async () => (await runner.status()).status === "waiting_user");
+    await waitForCondition(async () => (await store.tasks.get(taskId))?.scope === "lookup");
+
+    const t0 = Date.now();
+    const res = await runner.submitMessage({ channel: "telegram", text: "yes, book it" });
+    expect(res.action).toBe("answered_question");
+    expect(Date.now() - t0).toBeLessThan(7_000);
+
+    // The lock is free again: other messages are handled.
+    await runner.waitForIdle();
+    expect((await store.tasks.get(taskId))?.scope).toBe("lookup");
+  }, 15_000);
 });

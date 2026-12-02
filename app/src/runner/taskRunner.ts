@@ -907,7 +907,10 @@ export class TaskRunner implements Runner {
       });
     }
 
-    await this.queueOwnerScopeUpgrade(task.id, trimmed);
+    // Bounded: the runner lock is held here. A slow upgrade keeps going in the
+    // background and currentScope() waits for it at the next gated step.
+    const upgrade = this.queueOwnerScopeUpgrade(task.id, trimmed);
+    await probeOrNull(() => upgrade.then(() => null), SCOPE_WAIT_MS);
 
     const waiter =
       this.activeControl?.taskId === taskId ? this.activeControl.userWaiter : null;
@@ -2430,12 +2433,9 @@ export class TaskRunner implements Runner {
         }
 
         const level: ApprovalLevel = classification.level ?? "full";
-        // Without target facts, keep today's summary (amount read from the page).
-        const summary = this.gate.buildApprovalSummary(
-          step,
-          snapForGate,
-          gateFacts?.target ? gateFacts : undefined
-        );
+        // Clicks always pass facts: the amount may only come from the target's own
+        // section, so an undescribed target gets "(amount not shown)".
+        const summary = this.gate.buildApprovalSummary(step, snapForGate, gateFacts);
         const site = safeHostname(currentUrl || this.shopUrl);
         const approvalResult = await this.createPendingApproval(
           task,
