@@ -356,6 +356,7 @@ export class AgentBrowserEngine implements Engine {
   }
 
   async open(url: string): Promise<void> {
+    this.probeCache = null;
     this.assertUrlAllowed(url);
     const res = await this.run(["open", url]);
     if (res.code !== 0) {
@@ -372,6 +373,7 @@ export class AgentBrowserEngine implements Engine {
   }
 
   async snapshot(opts: SnapshotOptions = {}): Promise<Snapshot> {
+    this.probeCache = null;
     const rawElements = await this.snapshotElements();
     const url = await this.url();
     const titleRes = await this.run(["get", "title"]);
@@ -672,6 +674,7 @@ export class AgentBrowserEngine implements Engine {
   }
 
   async mouseClick(x: number, y: number): Promise<void> {
+    this.probeCache = null;
     const rx = Math.max(0, Math.round(x));
     const ry = Math.max(0, Math.round(y));
     const res = await this.run([
@@ -688,6 +691,7 @@ export class AgentBrowserEngine implements Engine {
   }
 
   async mouseWheel(deltaY: number): Promise<void> {
+    this.probeCache = null;
     const dy = Math.round(deltaY);
     const res = await this.run(["mouse", "wheel", String(dy)]);
     if (res.code !== 0) {
@@ -696,6 +700,7 @@ export class AgentBrowserEngine implements Engine {
   }
 
   async insertText(text: string): Promise<void> {
+    this.probeCache = null;
     // Passed directly via argv array; never logged.
     const res = await this.run(["keyboard", "inserttext", "--", text]);
     if (res.code !== 0) {
@@ -704,6 +709,7 @@ export class AgentBrowserEngine implements Engine {
   }
 
   async pressKey(key: string): Promise<void> {
+    this.probeCache = null;
     const res = await this.run(["press", "--", key]);
     if (res.code !== 0) {
       throw new Error(`pressKey failed (${res.code}): ${res.stderr.trim() || res.stdout.trim()}`);
@@ -711,10 +717,12 @@ export class AgentBrowserEngine implements Engine {
   }
 
   async reload(): Promise<void> {
+    this.probeCache = null;
     await this.run(["reload"]);
   }
 
   async goBack(): Promise<void> {
+    this.probeCache = null;
     await this.run(["back"]);
   }
 }

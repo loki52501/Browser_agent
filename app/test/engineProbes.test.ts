@@ -35,6 +35,7 @@ function make(opts: { snapshot?: string; box?: string; evalOut?: string; evalCod
   return { engine, calls };
 }
 
+const BOX = "x: 8\ny: 26\nwidth: 100\nheight: 18";
 const encoded = (v: unknown) => JSON.stringify(JSON.stringify(v));
 
 describe("describeTarget", () => {
@@ -61,6 +62,43 @@ describe("describeTarget", () => {
     await engine.describeTarget(STEP);
     await engine.act([STEP]);
     expect(calls.filter((c) => c.includes("snapshot")).length).toBe(1);
+    await engine.act([STEP]);
+    expect(calls.filter((c) => c.includes("snapshot")).length).toBe(2);
+  });
+
+  it("snapshot() between describeTarget and act forces a fresh snapshot", async () => {
+    const { engine, calls } = make({ evalOut: encoded(FACTS) });
+    await engine.describeTarget(STEP);
+    await engine.snapshot();
+    const before = calls.filter((c) => c.includes("snapshot")).length;
+    await engine.act([STEP]);
+    expect(calls.filter((c) => c.includes("snapshot")).length).toBe(before + 1);
+  });
+
+  it("reload() between describeTarget and act forces a fresh snapshot", async () => {
+    const { engine, calls } = make({ evalOut: encoded(FACTS) });
+    await engine.describeTarget(STEP);
+    await engine.reload();
+    await engine.act([STEP]);
+    expect(calls.filter((c) => c.includes("snapshot")).length).toBe(2);
+  });
+
+  it("a changed URL forces a fresh snapshot", async () => {
+    let n = 0;
+    const calls: string[][] = [];
+    const engine = new AgentBrowserEngine({
+      allowedOrigin: "*", chromePath: "", profileDir: "C:\\p", session: "t",
+      exec: async (args) => {
+        calls.push(args);
+        if (args.includes("snapshot")) return { code: 0, stdout: '- link "BUY TICKETS" [ref=e2]', stderr: "" };
+        if (args.includes("box")) return { code: 0, stdout: BOX, stderr: "" };
+        if (args.includes("eval")) return { code: 0, stdout: encoded(FACTS), stderr: "" };
+        if (args.includes("url")) return { code: 0, stdout: `https://x.test/p${n++ === 0 ? 1 : 2}`, stderr: "" };
+        if (args.includes("batch")) return { code: 0, stdout: "[]", stderr: "" };
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+    await engine.describeTarget(STEP);
     await engine.act([STEP]);
     expect(calls.filter((c) => c.includes("snapshot")).length).toBe(2);
   });

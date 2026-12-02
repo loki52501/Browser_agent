@@ -54,10 +54,16 @@ describe.skipIf(!process.env.RUN_LIVE_BROWSER_TESTS)("engine probes (live)", () 
     expect(await kindOf("Continue")).toMatchObject({ kind: "script" });
     expect(await kindOf("Buy now", "link")).toMatchObject({ region: "ad" });
     expect(await kindOf("Home", "link")).toMatchObject({ region: "header" });
+    expect(await kindOf("Hash link", "link")).toMatchObject({ kind: "script" });
+    expect(await kindOf("JS link", "link")).toMatchObject({ kind: "script" });
+    expect(await kindOf("Method link", "link")).toMatchObject({ kind: "script" });
+    expect(await kindOf("Expand submit")).toMatchObject({ kind: "post_submit" });
   }, 120_000);
 
   it("flags an overlay-covered target", async () => {
     expect(await overlayTarget("Place order")).toMatchObject({ matchedName: false });
+    await openFixture("overlay-ok.html");
+    expect(await engine.describeTarget({ action: "click", role: "button", name: "Book now" })).toMatchObject({ matchedName: false });
   }, 60_000);
 
   it("reads page money facts", async () => {
@@ -65,5 +71,6 @@ describe.skipIf(!process.env.RUN_LIVE_BROWSER_TESTS)("engine probes (live)", () 
     expect((await pageFactsOf("promo-card.html")).moneyInPlay).toBe(false);
     expect((await pageFactsOf("saved-card.html")).moneyInPlay).toBe(true);
     expect((await pageFactsOf("stripe-frame.html")).moneyInPlay).toBe(true);
+    expect((await pageFactsOf("modal-card.html")).moneyInPlay).toBe(true);
   }, 120_000);
 });

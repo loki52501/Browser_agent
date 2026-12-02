@@ -44,7 +44,14 @@ export function buildTargetProbe(x: number, y: number, name: string): string {
   if (el.tagName === "IFRAME") {
     out.kind = "frame";
   }
-  var control = el.closest("a[href],button,input,select,textarea,summary,[role=button],[role=link],[role=tab],[role=checkbox],[role=radio],[role=switch],[role=option],[role=spinbutton],[role=menuitem]") || el.closest("[role]") || el;
+  var control = el.closest("a[href],button,input,select,textarea,summary,[role=button],[role=link],[role=tab],[role=checkbox],[role=radio],[role=switch],[role=option],[role=spinbutton],[role=menuitem]") || (function () {
+    var SKIP = /^(main|region|dialog|alertdialog|document|presentation|none|navigation|banner|contentinfo|complementary|article|form|group|list|listitem|row|table|grid|application|generic)$/;
+    for (var n = el; n && n.nodeType === 1; n = n.parentElement) {
+      var rr = (n.getAttribute("role") || "").toLowerCase();
+      if (rr && !SKIP.test(rr)) return n;
+    }
+    return null;
+  })() || el;
   var tag = control.tagName;
   var type = (control.getAttribute("type") || "").toLowerCase();
   var role = (control.getAttribute("role") || "").toLowerCase();
@@ -94,7 +101,7 @@ export function buildTargetProbe(x: number, y: number, name: string): string {
   var text = norm(control.getAttribute("aria-label") || control.innerText || control.value || control.getAttribute("title") || control.getAttribute("alt") || "");
   if (!text) { var img = control.querySelector("img[alt]"); if (img) text = norm(img.getAttribute("alt")); }
   var want = norm(STEP_NAME);
-  out.matchedName = text.length > 0 && want.length > 0 && (text.indexOf(want) !== -1 || want.indexOf(text) !== -1);
+  out.matchedName = text.length > 0 && want.length > 0 && (text === want || text.indexOf(want) !== -1 || (text.length >= 4 && (" " + want + " ").indexOf(" " + text + " ") !== -1));
   var container = control.closest("form") || control.closest("section,article,[role=dialog],[role=region],main") || document.body;
   out.containerText = String(container.innerText || "").slice(0, 2000);
   return JSON.stringify(out);
@@ -106,8 +113,17 @@ export const PAGE_FACTS_PROBE = `(function () {
   ${AD_HELPER}
   var HOSTS = ${JSON.stringify(PAYMENT_FRAME_HOSTS)};
   var SAVED = new RegExp(${JSON.stringify(SAVED_CARD_PATTERN.source)}, ${JSON.stringify(SAVED_CARD_PATTERN.flags)});
-  var root = document.querySelector("main,[role=main]") || document.body;
-  var clone = root.cloneNode(true);
+  var roots = [];
+  var main = document.querySelector("main,[role=main]") || document.body;
+  roots.push(main);
+  var dialogs = document.querySelectorAll("dialog[open],[role=dialog],[role=alertdialog],[aria-modal=true]");
+  for (var q = 0; q < dialogs.length; q++) {
+    var dd = dialogs[q], inside = false;
+    for (var r2 = 0; r2 < roots.length; r2++) if (roots[r2].contains(dd)) inside = true;
+    if (!inside) roots.push(dd);
+  }
+  var clone = document.createElement("div");
+  for (var r3 = 0; r3 < roots.length; r3++) clone.appendChild(roots[r3].cloneNode(true));
   var drop = clone.querySelectorAll("header,footer,nav,aside,[role=banner],[role=contentinfo],[role=navigation],[role=complementary],script,style,noscript,[aria-label]");
   for (var i = 0; i < drop.length; i++) {
     var d = drop[i];
