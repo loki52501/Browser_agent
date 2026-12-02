@@ -149,12 +149,15 @@ describe("describeTarget cache safety", () => {
     expect(calls.filter((c) => c.includes("snapshot")).length).toBe(2);
   });
 
-  it("does not reuse a snapshot older than 5 s", async () => {
+  it("reuses a snapshot across a slow model turn but not one older than 60 s", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
       const { engine, calls } = make({ evalOut: encoded(FACTS) });
       await engine.describeTarget(STEP);
-      vi.setSystemTime(Date.now() + 6_000);
+      vi.setSystemTime(Date.now() + 30_000);
+      await engine.describeTarget(STEP);
+      expect(calls.filter((c) => c.includes("snapshot")).length).toBe(1);
+      vi.setSystemTime(Date.now() + 61_000);
       await engine.act([STEP]);
       expect(calls.filter((c) => c.includes("snapshot")).length).toBe(2);
     } finally {
@@ -303,7 +306,7 @@ describe("describeTarget reuses a fresh snapshot", () => {
     expect(cmds()).toContain("get box @e12");
   });
 
-  it("takes a new snapshot when the page changed, the cache is older than 5 s, or something acted since", async () => {
+  it("takes a new snapshot when the page changed, the cache is older than 60 s, or something acted since", async () => {
     let url = "https://x.test/p";
     const base = okReply();
     const { engine, cmds } = scripted((args) => (args.includes("url") ? { code: 0, stdout: url, stderr: "" } : base(args)));
@@ -321,7 +324,7 @@ describe("describeTarget reuses a fresh snapshot", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
       await engine.snapshot({ includeScreenshot: false });
-      vi.setSystemTime(Date.now() + 6_000);
+      vi.setSystemTime(Date.now() + 61_000);
       await engine.describeTarget(SEATS_STEP);
       expect(snaps()).toBe(5);
     } finally {

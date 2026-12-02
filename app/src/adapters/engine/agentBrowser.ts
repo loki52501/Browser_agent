@@ -231,8 +231,14 @@ function parseBatchResults(stdout: string): BatchEntry[] | null {
   return null;
 }
 
-/** How long the latest `snapshot -i` may be reused by describeTarget() and act(). */
-const PROBE_CACHE_MAX_AGE_MS = 5_000;
+/**
+ * How long the latest `snapshot -i` may be reused by describeTarget() and act().
+ * Reuse also needs the same URL and no action since (every action clears the
+ * cache), so this only caps how long a quiet page may change on its own. It
+ * spans a model turn: the probe and the click then resolve against the snapshot
+ * the model chose from. Facts are still read live at the element's box.
+ */
+const PROBE_CACHE_MAX_AGE_MS = 60_000;
 const MAX_PROBE_DETAIL_CHARS = 200;
 
 /**
@@ -328,7 +334,7 @@ export class AgentBrowserEngine implements Engine {
   private readonly exec: Exec;
   /**
    * Elements from the latest `snapshot -i` (taken by snapshot() or describeTarget()),
-   * reused by describeTarget() and the next act() on the same page within 5 s.
+   * reused by describeTarget() and the next act() on the same page within 60 s.
    */
   private probeCache: { url: string; elements: ParsedPageElement[]; at: number } | null = null;
   /** Bumped on every clear so a snapshot or probe still running after the page was acted on cannot refill the cache. */
@@ -443,7 +449,7 @@ export class AgentBrowserEngine implements Engine {
     const generation = this.probeGeneration;
     const rawElements = await this.snapshotElements();
     const url = await this.url();
-    // The newest refs: describeTarget() and act() may reuse them for 5 s on this page.
+    // The newest refs: describeTarget() and act() may reuse them on this page until something acts.
     if (generation === this.probeGeneration) {
       this.probeCache = { url, elements: rawElements, at: Date.now() };
     }
@@ -669,7 +675,7 @@ export class AgentBrowserEngine implements Engine {
 
   /**
    * Facts about the element a click would hit, or the reason there are none.
-   * Reuses the latest snapshot of this page if it is under 5 s old; stops
+   * Reuses the latest snapshot of this page if nothing acted since (cap 60 s); stops
    * ("aborted"/"stale") once the caller gives up or the page is acted on.
    */
   async probeTarget(step: Step, opts: ProbeOptions = {}): Promise<ProbeResult<TargetFacts>> {
