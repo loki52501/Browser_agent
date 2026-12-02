@@ -1,5 +1,8 @@
 import type {
   ApprovalLevel,
+  GateDecisionRecord,
+  GateFacts,
+  GateRule,
   PageSignature,
   Snapshot,
   Step,
@@ -21,6 +24,11 @@ const ONE_TAP_LABEL_PATTERN =
 const AMBIGUOUS_COMMIT_PATTERN =
   /\b(submit|continue|confirm|proceed|complete|finish|place|send|save|update|apply)\b/i;
 
+const HELPER_SEND_PATTERN =
+  /\b(send(\s+(message|email|reply|inquiry|feedback|request))?|submit(\s+(review|form|comment|feedback|application|inquiry|request|ticket))?|post\s+(comment|review|reply|message)|publish|sign\s*up|subscribe|register|create\s+account)\b/i;
+
+const HELPER_DESTRUCTIVE_PATTERN = /\b(delete|remove|cancel)\b/i;
+
 const STANDALONE_CONFIRM_PATTERN = /^\s*confirm\s*$/i;
 
 const RISKY_URL_PATTERN =
@@ -31,6 +39,33 @@ const TOTAL_LINE_LABEL_PATTERN =
 
 const CURRENCY_AMOUNT_PATTERN =
   /(?:[$₹€£¥]\s?\d[\d,]*(?:\.\d{1,2})?|\b(?:USD|INR|EUR|GBP|CAD|AUD)\s+\d[\d,]*(?:\.\d{1,2})?)/i;
+
+function realHref(href: string | null): boolean {
+  if (!href) return false;
+  const h = href.trim();
+  return h !== "" && !h.startsWith("#") && !/^javascript:/i.test(h);
+}
+
+/** True when the step's label or page is one where page facts could change the decision. */
+export function labelNeedsFacts(
+  step: Step,
+  signature: PageSignature,
+  url: string
+): boolean {
+  if (step.action !== "click") return false;
+  const label = step.name.trim();
+  return (
+    FULL_LABEL_PATTERN.test(label) ||
+    ONE_TAP_LABEL_PATTERN.test(label) ||
+    AMBIGUOUS_COMMIT_PATTERN.test(label) ||
+    STANDALONE_CONFIRM_PATTERN.test(label) ||
+    HELPER_SEND_PATTERN.test(label) ||
+    HELPER_DESTRUCTIVE_PATTERN.test(label) ||
+    RISKY_URL_PATTERN.test(url) ||
+    RISKY_URL_PATTERN.test(signature.url) ||
+    signature.pageType === "checkout"
+  );
+}
 
 function safeOrigin(urlStr: string | undefined): string | null {
   if (!urlStr) return null;
@@ -127,7 +162,8 @@ export class DeterministicGate implements Gate {
   classifyStep(
     step: Step,
     signature: PageSignature,
-    url: string
+    url: string,
+    facts?: GateFacts
   ): StepClassification {
     if (step.action !== "click") {
       return {
@@ -136,8 +172,136 @@ export class DeterministicGate implements Gate {
         reason: "Non-gated step",
       };
     }
+    if (!facts) {
+      return {
+        ...this.classifyByWordList(step.name, signature, url),
+        record: {
+          session: "lead",
+          elementKind: "unknown",
+          href: null,
+          formMethod: null,
+          region: null,
+          moneyInPlay: null,
+          moneySignals: [],
+          rule: "legacy",
+        },
+      };
+    }
 
     const label = step.name.trim();
+    const target = facts.target;
+    const money = facts.page?.moneyInPlay ?? null;
+    const decide = (
+      rule: GateRule,
+      base: StepClassification
+    ): StepClassification => ({
+      ...base,
+      record: {
+        session: facts.session,
+        elementKind: target?.kind ?? "unknown",
+        href: target?.href ?? null,
+        formMethod: target?.formMethod ?? null,
+        region: target?.region ?? null,
+        moneyInPlay: money,
+        moneySignals: facts.page?.moneySignals ?? [],
+        rule,
+      } satisfies GateDecisionRecord,
+    });
+    const none = (reason: string): StepClassification => ({
+      needsApproval: false,
+      level: null,
+      reason,
+    });
+    const gated = (level: ApprovalLevel, reason: string): StepClassification => ({
+      needsApproval: true,
+      level,
+      reason,
+    });
+
+    if (target?.region === "ad") {
+      return decide("ad-refused", {
+        ...none("Clicking inside an ad is not allowed"),
+        refused: true,
+      });
+    }
+
+    const known =
+      target !== null &&
+      target.matchedName &&
+      target.kind !== "unknown" &&
+      target.kind !== "frame";
+    const isLink = known && target.kind === "link" && realHref(target.href);
+    const isGetForm = known && target.kind === "get_submit";
+    const opensPage = isLink || isGetForm;
+
+    if (facts.page?.moneyInPlay) {
+      if (known && (target.kind === "toggle" || target.kind === "option")) {
+        return decide(
+          "non-committing-control",
+          none(`"${label}" only changes the view, not the order`)
+        );
+      }
+      if (isLink && !FULL_LABEL_PATTERN.test(label)) {
+        return decide(
+          "link-opens-page",
+          none(`"${label}" opens another page`)
+        );
+      }
+      return decide(
+        "money-in-play",
+        gated("full", `Money is in play on this page; "${label}" needs full approval`)
+      );
+    }
+
+    if (opensPage) {
+      return decide(
+        isLink ? "link-opens-page" : "get-form-opens-page",
+        none(`"${label}" opens another page`)
+      );
+    }
+
+    if (!known) {
+      return decide("lead-word-list", this.classifyByWordList(label, signature, url));
+    }
+
+    if (facts.session === "helper") {
+      if (HELPER_SEND_PATTERN.test(label)) {
+        return decide(
+          "helper-send",
+          gated("one_tap", `Helper send action "${label}" needs one-tap approval`)
+        );
+      }
+      if (HELPER_DESTRUCTIVE_PATTERN.test(label)) {
+        return decide(
+          "helper-destructive",
+          gated("full", `Helper destructive action "${label}" needs full approval`)
+        );
+      }
+      return decide(
+        "helper-moves-through-site",
+        none(`"${label}" moves through the site`)
+      );
+    }
+
+    const leadSignature =
+      facts.page !== null
+        ? {
+            ...signature,
+            tags: signature.tags.filter((t) => t !== "payment_fields"),
+          }
+        : signature;
+    return decide(
+      "lead-word-list",
+      this.classifyByWordList(label, leadSignature, url)
+    );
+  }
+
+  private classifyByWordList(
+    rawLabel: string,
+    signature: PageSignature,
+    url: string
+  ): StepClassification {
+    const label = rawLabel.trim();
     let baseLevel: ApprovalLevel | null = null;
     let reason = "Non-gated step";
 

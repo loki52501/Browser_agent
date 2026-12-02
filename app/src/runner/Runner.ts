@@ -2,6 +2,8 @@ import type {
   ApprovalDecision,
   ApprovalLevel,
   Channel,
+  GateDecisionRecord,
+  GateFacts,
   HandoffOutcome,
   PageSignature,
   Snapshot,
@@ -84,6 +86,8 @@ export interface StepClassification {
   needsApproval: boolean;
   level: ApprovalLevel | null;
   reason: string;
+  refused?: boolean;
+  record?: GateDecisionRecord;
 }
 
 /** Result of validating whether navigation to a URL is permitted. */
@@ -98,7 +102,8 @@ export interface Gate {
   classifyStep(
     step: Step,
     signature: PageSignature,
-    url: string
+    url: string,
+    facts?: GateFacts
   ): StepClassification;
   checkOrigin(
     url: string,

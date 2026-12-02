@@ -691,3 +691,46 @@ export type TaskEvent =
       channel: Channel;
       at: number;
     };
+
+export type SessionKind = "lead" | "helper";
+export type TaskScope = "lookup" | "action";
+export type TargetKind = "link" | "get_submit" | "post_submit" | "script" | "toggle" | "option" | "frame" | "unknown";
+export type TargetRegion = "main" | "header" | "footer" | "nav" | "aside" | "ad";
+export interface TargetFacts {
+  kind: TargetKind;
+  href: string | null;
+  formMethod: "get" | "post" | null;
+  region: TargetRegion;
+  matchedName: boolean;
+  containerText: string;
+}
+export interface PageFacts {
+  moneyInPlay: boolean;
+  moneySignals: string[];
+}
+export interface GateFacts {
+  session: SessionKind;
+  target: TargetFacts | null;
+  page: PageFacts | null;
+}
+export type GateRule =
+  | "legacy"
+  | "ad-refused"
+  | "non-committing-control"
+  | "link-opens-page"
+  | "get-form-opens-page"
+  | "money-in-play"
+  | "helper-send"
+  | "helper-destructive"
+  | "helper-moves-through-site"
+  | "lead-word-list";
+export interface GateDecisionRecord {
+  session: SessionKind;
+  elementKind: TargetKind;
+  href: string | null;
+  formMethod: "get" | "post" | null;
+  region: TargetRegion | null;
+  moneyInPlay: boolean | null;
+  moneySignals: string[];
+  rule: GateRule;
+}
