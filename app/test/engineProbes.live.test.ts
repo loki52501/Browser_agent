@@ -1,18 +1,35 @@
 import fs from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { AgentBrowserEngine } from "../src/adapters/engine/agentBrowser";
+import { buildTargetProbe } from "../src/adapters/engine/probes";
 
 const FIX = path.resolve(__dirname, "fixtures/gate");
-const fileUrl = (name: string) => pathToFileURL(path.join(FIX, name)).href;
 
 describe.skipIf(!process.env.RUN_LIVE_BROWSER_TESTS)("engine probes (live)", () => {
   let engine: AgentBrowserEngine;
   let profileDir: string;
+  let server: http.Server;
+  let base = "";
 
   beforeAll(async () => {
+    // Served over http so links resolve to real http(s) addresses, as on a live site.
+    server = http.createServer((req, res) => {
+      const name = path.basename(new URL(req.url ?? "/", "http://x").pathname);
+      const file = path.join(FIX, name);
+      if (name.endsWith(".html") && fs.existsSync(file)) {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(fs.readFileSync(file));
+      } else {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "probes-live-"));
     engine = new AgentBrowserEngine({
       allowedOrigin: "*",
@@ -26,11 +43,14 @@ describe.skipIf(!process.env.RUN_LIVE_BROWSER_TESTS)("engine probes (live)", () 
   afterAll(async () => {
     await engine.stop();
     fs.rmSync(profileDir, { recursive: true, force: true });
+    await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
+  const run = (args: string[]) =>
+    (engine as unknown as { run(a: string[]): Promise<{ code: number; stdout: string }> }).run(args);
+
   async function openFixture(name: string) {
-    // The engine's open() only allows http(s); file:// fixtures go straight to the CLI.
-    await (engine as unknown as { run(a: string[]): Promise<unknown> }).run(["open", fileUrl(name)]);
+    await engine.open(`${base}/${name}`);
   }
   async function kindOf(name: string, role = "button") {
     await openFixture("kinds.html");
@@ -46,6 +66,11 @@ describe.skipIf(!process.env.RUN_LIVE_BROWSER_TESTS)("engine probes (live)", () 
     expect(facts).not.toBeNull();
     return facts!;
   }
+  function parse(stdout: string): unknown {
+    let v: unknown = JSON.parse(stdout.trim());
+    while (typeof v === "string") v = JSON.parse(v);
+    return v;
+  }
 
   it("classifies targets", async () => {
     expect(await kindOf("BUY TICKETS", "link")).toMatchObject({ kind: "link", href: "/showtimes", region: "main", matchedName: true });
@@ -60,6 +85,43 @@ describe.skipIf(!process.env.RUN_LIVE_BROWSER_TESTS)("engine probes (live)", () 
     expect(await kindOf("Expand submit")).toMatchObject({ kind: "post_submit" });
   }, 120_000);
 
+  it("treats forms without an explicit GET as script", async () => {
+    expect(await kindOf("Place order")).toMatchObject({ kind: "script", formMethod: null, matchedName: true });
+    expect(await kindOf("Send message")).toMatchObject({ kind: "script", formMethod: null });
+    expect(await kindOf("Close panel")).toMatchObject({ kind: "script" });
+    expect(await kindOf("Dialog submit")).toMatchObject({ kind: "script", formMethod: null });
+  }, 120_000);
+
+  it("counts only real http(s) links to another page as links", async () => {
+    expect(await kindOf("Tab JS link", "link")).toMatchObject({ kind: "script", href: "java\tscript:void(0)" });
+    expect(await kindOf("Data link", "link")).toMatchObject({ kind: "script", href: "data:text/html,hi" });
+    expect(await kindOf("VB link", "link")).toMatchObject({ kind: "script" });
+    expect(await kindOf("Role link")).toMatchObject({ kind: "script", href: "/checkout" });
+    expect(await kindOf("Onclick link", "link")).toMatchObject({ kind: "script" });
+    expect(await kindOf("Same page link", "link")).toMatchObject({ kind: "script" });
+  }, 120_000);
+
+  it("matches the step name on word boundaries", async () => {
+    await openFixture("kinds.html");
+    const rect = parse((await run(["eval", "JSON.stringify(document.getElementById('google').getBoundingClientRect())"])).stdout) as { x: number; y: number; width: number; height: number };
+    const at = async (name: string) => {
+      const probe = buildTargetProbe(Math.round(rect.x + rect.width / 2), Math.round(rect.y + rect.height / 2), name);
+      const res = await run(["eval", "-b", Buffer.from(probe, "utf8").toString("base64")]);
+      return parse(res.stdout) as { matchedName: boolean };
+    };
+    expect((await at("Go")).matchedName).toBe(false);
+    expect((await at("Google")).matchedName).toBe(true);
+  }, 60_000);
+
+  it("takes the amount only from the control's own section, keeping the tail", async () => {
+    expect(await kindOf("Loose button")).toMatchObject({ containerText: "" });
+    await openFixture("amount.html");
+    const t = await engine.describeTarget({ action: "click", role: "button", name: "Place order" });
+    expect(t).not.toBeNull();
+    expect(t!.containerText.length).toBeLessThanOrEqual(2000);
+    expect(t!.containerText).toContain("Order total: $1,912.40");
+  }, 60_000);
+
   it("flags an overlay-covered target", async () => {
     expect(await overlayTarget("Place order")).toMatchObject({ matchedName: false });
     await openFixture("overlay-ok.html");
@@ -73,4 +135,15 @@ describe.skipIf(!process.env.RUN_LIVE_BROWSER_TESTS)("engine probes (live)", () 
     expect((await pageFactsOf("stripe-frame.html")).moneyInPlay).toBe(true);
     expect((await pageFactsOf("modal-card.html")).moneyInPlay).toBe(true);
   }, 120_000);
+
+  it("finds saved cards split across elements, shown as logos, or with other masks", async () => {
+    expect(await pageFactsOf("saved-card-spans.html")).toMatchObject({ moneyInPlay: true, moneySignals: ["saved card"] });
+    expect(await pageFactsOf("saved-card-logo.html")).toMatchObject({ moneyInPlay: true, moneySignals: ["saved card"] });
+    expect(await pageFactsOf("saved-card-mask.html")).toMatchObject({ moneyInPlay: true, moneySignals: ["saved card"] });
+  }, 120_000);
+
+  it("drops only top-level page chrome", async () => {
+    expect((await pageFactsOf("saved-card-nested-header.html")).moneyInPlay).toBe(true);
+    expect((await pageFactsOf("chrome-card.html")).moneyInPlay).toBe(false);
+  }, 60_000);
 });

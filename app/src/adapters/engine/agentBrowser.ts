@@ -231,6 +231,9 @@ function parseBatchResults(stdout: string): BatchEntry[] | null {
   return null;
 }
 
+/** How long the describeTarget snapshot may be reused by act(). */
+const PROBE_CACHE_MAX_AGE_MS = 5_000;
+
 const TargetFactsSchema = z.object({
   kind: z.enum(["link", "get_submit", "post_submit", "script", "toggle", "option", "frame", "unknown"]),
   href: z.string().nullable(),
@@ -283,7 +286,15 @@ export class AgentBrowserEngine implements Engine {
   private readonly profileDir: string;
   private readonly session: string;
   private readonly exec: Exec;
-  private probeCache: { url: string; elements: ParsedPageElement[] } | null = null;
+  /** Elements resolved by the last describeTarget, reused by the next act() on the same page. */
+  private probeCache: { url: string; elements: ParsedPageElement[]; at: number } | null = null;
+  /** Bumped on every clear so a describeTarget still running after its caller gave up cannot refill the cache. */
+  private probeGeneration = 0;
+
+  private clearProbeCache(): void {
+    this.probeGeneration++;
+    this.probeCache = null;
+  }
 
   constructor(opts: AgentBrowserEngineOptions) {
     this.allowedOrigin = opts.allowedOrigin === "*" ? null : new URL(opts.allowedOrigin).origin;
@@ -356,7 +367,7 @@ export class AgentBrowserEngine implements Engine {
   }
 
   async open(url: string): Promise<void> {
-    this.probeCache = null;
+    this.clearProbeCache();
     this.assertUrlAllowed(url);
     const res = await this.run(["open", url]);
     if (res.code !== 0) {
@@ -373,7 +384,7 @@ export class AgentBrowserEngine implements Engine {
   }
 
   async snapshot(opts: SnapshotOptions = {}): Promise<Snapshot> {
-    this.probeCache = null;
+    this.clearProbeCache();
     const rawElements = await this.snapshotElements();
     const url = await this.url();
     const titleRes = await this.run(["get", "title"]);
@@ -453,11 +464,11 @@ export class AgentBrowserEngine implements Engine {
     const startResolve = Date.now();
     const needsSnapshot = steps.some(isDomStep);
     const cached = this.probeCache;
-    this.probeCache = null;
+    this.clearProbeCache();
     let elements: ParsedPageElement[] = [];
     if (needsSnapshot) {
       let reuse = false;
-      if (cached) {
+      if (cached && Date.now() - cached.at <= PROBE_CACHE_MAX_AGE_MS) {
         try {
           reuse = (await this.url()) === cached.url;
         } catch {
@@ -589,14 +600,17 @@ export class AgentBrowserEngine implements Engine {
   }
 
   async describeTarget(step: Step): Promise<TargetFacts | null> {
-    this.probeCache = null;
+    this.clearProbeCache();
+    const generation = this.probeGeneration;
     try {
       if (!isDomStep(step)) return null;
       const elements = await this.snapshotElements();
       const pageUrl = await this.url();
       const resolved = resolveStep(elements, step);
       if ("error" in resolved) return null;
-      this.probeCache = { url: pageUrl, elements };
+      if (generation === this.probeGeneration) {
+        this.probeCache = { url: pageUrl, elements, at: Date.now() };
+      }
       await this.run(["scrollintoview", resolved.ref]);
       const boxRes = await this.run(["get", "box", resolved.ref]);
       if (boxRes.code !== 0) return null;
@@ -674,7 +688,7 @@ export class AgentBrowserEngine implements Engine {
   }
 
   async mouseClick(x: number, y: number): Promise<void> {
-    this.probeCache = null;
+    this.clearProbeCache();
     const rx = Math.max(0, Math.round(x));
     const ry = Math.max(0, Math.round(y));
     const res = await this.run([
@@ -691,7 +705,7 @@ export class AgentBrowserEngine implements Engine {
   }
 
   async mouseWheel(deltaY: number): Promise<void> {
-    this.probeCache = null;
+    this.clearProbeCache();
     const dy = Math.round(deltaY);
     const res = await this.run(["mouse", "wheel", String(dy)]);
     if (res.code !== 0) {
@@ -700,7 +714,7 @@ export class AgentBrowserEngine implements Engine {
   }
 
   async insertText(text: string): Promise<void> {
-    this.probeCache = null;
+    this.clearProbeCache();
     // Passed directly via argv array; never logged.
     const res = await this.run(["keyboard", "inserttext", "--", text]);
     if (res.code !== 0) {
@@ -709,7 +723,7 @@ export class AgentBrowserEngine implements Engine {
   }
 
   async pressKey(key: string): Promise<void> {
-    this.probeCache = null;
+    this.clearProbeCache();
     const res = await this.run(["press", "--", key]);
     if (res.code !== 0) {
       throw new Error(`pressKey failed (${res.code}): ${res.stderr.trim() || res.stdout.trim()}`);
@@ -717,12 +731,12 @@ export class AgentBrowserEngine implements Engine {
   }
 
   async reload(): Promise<void> {
-    this.probeCache = null;
+    this.clearProbeCache();
     await this.run(["reload"]);
   }
 
   async goBack(): Promise<void> {
-    this.probeCache = null;
+    this.clearProbeCache();
     await this.run(["back"]);
   }
 }
