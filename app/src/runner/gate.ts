@@ -46,7 +46,7 @@ function realHref(href: string | null): boolean {
   return h !== "" && !h.startsWith("#") && !/^javascript:/i.test(h);
 }
 
-/** True when the step's label or page is one where page facts could change the decision. */
+/** True when the label or page is one where the label itself is worth a facts probe. Not exhaustive: the ad rule can change any click, so the runner probes every click. */
 export function labelNeedsFacts(
   step: Step,
   signature: PageSignature,
@@ -253,15 +253,19 @@ export class DeterministicGate implements Gate {
       );
     }
 
+    // Unknown target or failed page probe: relax nothing, use today's rules.
+    if (!known || facts.page === null) {
+      return decide(
+        "lead-word-list",
+        this.classifyByWordList(label, signature, url)
+      );
+    }
+
     if (opensPage) {
       return decide(
         isLink ? "link-opens-page" : "get-form-opens-page",
         none(`"${label}" opens another page`)
       );
-    }
-
-    if (!known) {
-      return decide("lead-word-list", this.classifyByWordList(label, signature, url));
     }
 
     if (facts.session === "helper") {
@@ -283,13 +287,10 @@ export class DeterministicGate implements Gate {
       );
     }
 
-    const leadSignature =
-      facts.page !== null
-        ? {
-            ...signature,
-            tags: signature.tags.filter((t) => t !== "payment_fields"),
-          }
-        : signature;
+    const leadSignature = {
+      ...signature,
+      tags: signature.tags.filter((t) => t !== "payment_fields"),
+    };
     return decide(
       "lead-word-list",
       this.classifyByWordList(label, leadSignature, url)
