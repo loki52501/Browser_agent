@@ -186,6 +186,7 @@ describe("SAVED_CARD_PATTERN", () => {
     "Discover xx-1234",
     // what the page probe scans after collapsing whitespace and adding img alt text
     " Visa •••• 4242 ",
+    "Visa ••••4242",
   ])("matches %s", (s) => {
     expect(SAVED_CARD_PATTERN.test(s)).toBe(true);
   });
@@ -196,5 +197,12 @@ describe("SAVED_CARD_PATTERN", () => {
     "Visa x 1234",
   ])("does not match %s", (s) => {
     expect(SAVED_CARD_PATTERN.test(s)).toBe(false);
+  });
+  it.each(["•", "*", "x"])("does not backtrack on a long unbroken run of %s", (c) => {
+    const s = "Visa " + c.repeat(50) + " end";
+    const t0 = performance.now();
+    const matched = SAVED_CARD_PATTERN.test(s);
+    expect(performance.now() - t0).toBeLessThan(100);
+    expect(matched).toBe(false);
   });
 });

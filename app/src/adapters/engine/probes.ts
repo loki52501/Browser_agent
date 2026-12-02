@@ -20,7 +20,7 @@ export const PAYMENT_FRAME_HOSTS = [
  * collapses whitespace before testing, so the brand and digits may sit in separate elements.
  */
 export const SAVED_CARD_PATTERN =
-  /\b(visa|master ?card|amex|american express|discover)\b[^\n]{0,40}?(?:\bending(?: in)?\s*|(?:[•*·●∙]{2,}|\bx{2,})(?:[\s-]*(?:[•*·●∙]{2,}|x{2,}))*[\s-]*)\d{4}\b/i;
+  /\b(visa|master ?card|amex|american express|discover)\b[^\n]{0,40}?(?:\bending(?: in)?\s*|(?:[•*·●∙]{2,}|\bx{2,})(?:[\s-]+(?:[•*·●∙]{2,}|x{2,}))*[\s-]*)\d{4}\b/i;
 
 /** Shared helper source: is this element labelled as an advertisement? */
 const AD_HELPER = `
