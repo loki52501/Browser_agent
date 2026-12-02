@@ -110,5 +110,5 @@ export interface Gate {
     allowRealWeb: boolean,
     allowedOrigin?: string
   ): OriginCheckResult;
-  buildApprovalSummary(step: Step, snapshot: Snapshot): string;
+  buildApprovalSummary(step: Step, snapshot: Snapshot, facts?: GateFacts): string;
 }

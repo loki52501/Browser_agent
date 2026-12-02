@@ -1,0 +1,613 @@
+{
+  "_source": "task 425c31ac look turn 5, 2026-12-02",
+  "snapshot": {
+    "url": "https://www.fandango.com/search?q=avengers%20doomsday",
+    "title": "Movie Tickets & Movie Times | Fandango",
+    "elements": [
+      {
+        "ref": "@e10",
+        "name": "Advertisement",
+        "role": "Iframe"
+      },
+      {
+        "ref": "@e119",
+        "name": "advertisement",
+        "role": "Iframe"
+      },
+      {
+        "ref": "@e53",
+        "name": "Screen Reader Users: To optimize your experience with your screen reading software, please use our Flixster.com website, which has the same tickets as our Fandango.com and MovieTickets.com websites.",
+        "role": "link"
+      },
+      {
+        "ref": "@e54",
+        "name": "Skip to Main Content",
+        "role": "link"
+      },
+      {
+        "ref": "@e114",
+        "name": "Search by city, state, zip or movie",
+        "role": "textbox"
+      },
+      {
+        "ref": "@e112",
+        "name": "Go",
+        "role": "button"
+      },
+      {
+        "ref": "@e55",
+        "name": "Movies",
+        "role": "link"
+      },
+      {
+        "ref": "@e56",
+        "name": "Theaters",
+        "role": "link"
+      },
+      {
+        "ref": "@e57",
+        "name": "FanStore",
+        "role": "link"
+      },
+      {
+        "ref": "@e58",
+        "name": "Streaming",
+        "role": "link"
+      },
+      {
+        "ref": "@e59",
+        "name": "Movie News",
+        "role": "link"
+      },
+      {
+        "ref": "@e60",
+        "name": "Sign In/Join",
+        "role": "link"
+      },
+      {
+        "ref": "@e1",
+        "name": "Gift Cards",
+        "role": "link"
+      },
+      {
+        "ref": "@e2",
+        "name": "Offers",
+        "role": "link"
+      },
+      {
+        "ref": "@e3",
+        "name": "FanClub",
+        "role": "link"
+      },
+      {
+        "ref": "@e4",
+        "name": "Offers",
+        "role": "heading"
+      },
+      {
+        "ref": "@e11",
+        "name": "Go to previous offer",
+        "role": "button"
+      },
+      {
+        "ref": "@e27",
+        "name": "Dune: Part Three Collector's Bucket Bundle Includes 1 Ticket + Sandworm Popcorn Bucket",
+        "role": "button"
+      },
+      {
+        "ref": "@e12",
+        "name": "Go to next offer",
+        "role": "button"
+      },
+      {
+        "ref": "@e13",
+        "name": "Go to slide 1",
+        "role": "tab"
+      },
+      {
+        "ref": "@e14",
+        "name": "Go to slide 2",
+        "role": "tab"
+      },
+      {
+        "ref": "@e15",
+        "name": "Go to slide 3",
+        "role": "tab"
+      },
+      {
+        "ref": "@e16",
+        "name": "Go to slide 4",
+        "role": "tab"
+      },
+      {
+        "ref": "@e17",
+        "name": "Go to slide 5",
+        "role": "tab"
+      },
+      {
+        "ref": "@e18",
+        "name": "Go to slide 6",
+        "role": "tab"
+      },
+      {
+        "ref": "@e19",
+        "name": "Go to slide 7",
+        "role": "tab"
+      },
+      {
+        "ref": "@e20",
+        "name": "Go to slide 8",
+        "role": "tab"
+      },
+      {
+        "ref": "@e21",
+        "name": "Go to slide 9",
+        "role": "tab"
+      },
+      {
+        "ref": "@e5",
+        "name": "SEARCH RESULTS FOR “AVENGERS DOOMSDAY”",
+        "role": "heading"
+      },
+      {
+        "ref": "@e28",
+        "name": "All",
+        "role": "link"
+      },
+      {
+        "ref": "@e29",
+        "name": "Movies (2)",
+        "role": "button"
+      },
+      {
+        "ref": "@e30",
+        "name": "Videos + Trailers (13)",
+        "role": "button"
+      },
+      {
+        "ref": "@e7",
+        "name": "MOVIES (2) Matching “avengers doomsday” 1-2 of 2",
+        "role": "heading"
+      },
+      {
+        "ref": "@e61",
+        "name": "Avengers: Doomsday (2026)",
+        "role": "link"
+      },
+      {
+        "ref": "@e62",
+        "name": "Go Back to Top",
+        "role": "link"
+      },
+      {
+        "ref": "@e31",
+        "name": "AVENGERS: DOOMSDAY (2026)",
+        "role": "link"
+      },
+      {
+        "ref": "@e32",
+        "name": "BUY TICKETS",
+        "role": "link"
+      },
+      {
+        "ref": "@e63",
+        "name": "Avengers: Doomsday RealD 3D Fan Event (2026)",
+        "role": "link"
+      },
+      {
+        "ref": "@e33",
+        "name": "AVENGERS: DOOMSDAY REALD 3D FAN EVENT (2026)",
+        "role": "link"
+      },
+      {
+        "ref": "@e34",
+        "name": "BUY TICKETS",
+        "role": "link"
+      },
+      {
+        "ref": "@e8",
+        "name": "TRAILERS + VIDEOS (13) Matching “avengers doomsday” 1-4 of 13 SEE ALL TRAILERS + VIDEOS",
+        "role": "heading"
+      },
+      {
+        "ref": "@e22",
+        "name": "SEE ALL TRAILERS + VIDEOS",
+        "role": "link"
+      },
+      {
+        "ref": "@e64",
+        "name": "Avengers: Doomsday",
+        "role": "link"
+      },
+      {
+        "ref": "@e65",
+        "name": "Go Back to Top",
+        "role": "link"
+      },
+      {
+        "ref": "@e35",
+        "name": "AVENGERS: DOOMSDAY",
+        "role": "link"
+      },
+      {
+        "ref": "@e66",
+        "name": "Avengers: Doomsday",
+        "role": "link"
+      },
+      {
+        "ref": "@e36",
+        "name": "AVENGERS: DOOMSDAY",
+        "role": "link"
+      },
+      {
+        "ref": "@e67",
+        "name": "Avengers: Doomsday",
+        "role": "link"
+      },
+      {
+        "ref": "@e37",
+        "name": "AVENGERS: DOOMSDAY",
+        "role": "link"
+      },
+      {
+        "ref": "@e68",
+        "name": "Avengers: Doomsday",
+        "role": "link"
+      },
+      {
+        "ref": "@e38",
+        "name": "AVENGERS: DOOMSDAY",
+        "role": "link"
+      },
+      {
+        "ref": "@e9",
+        "name": "NEW & COMING SOON",
+        "role": "heading"
+      },
+      {
+        "ref": "@e39",
+        "name": "The Hunger Games: Sunrise on the Reaping (2026)",
+        "role": "link"
+      },
+      {
+        "ref": "@e40",
+        "name": "Focker In-Law (2026)",
+        "role": "link"
+      },
+      {
+        "ref": "@e41",
+        "name": "Disney's Hexed (2026)",
+        "role": "link"
+      },
+      {
+        "ref": "@e42",
+        "name": "I Play Rocky (2026)",
+        "role": "link"
+      },
+      {
+        "ref": "@e43",
+        "name": "Behemoth! (2026)",
+        "role": "link"
+      },
+      {
+        "ref": "@e44",
+        "name": "Violent Night 2 (2026)",
+        "role": "link"
+      },
+      {
+        "ref": "@e45",
+        "name": "The Further Mis-Adventures of Cliff Booth (2026)",
+        "role": "link"
+      },
+      {
+        "ref": "@e46",
+        "name": "EXPERIENCE + EXPLORE",
+        "role": "heading"
+      },
+      {
+        "ref": "@e73",
+        "name": "Movies In Theaters",
+        "role": "link"
+      },
+      {
+        "ref": "@e74",
+        "name": "Movie Actors and Actresses",
+        "role": "link"
+      },
+      {
+        "ref": "@e75",
+        "name": "Mobile",
+        "role": "link"
+      },
+      {
+        "ref": "@e76",
+        "name": "New For Streaming",
+        "role": "link"
+      },
+      {
+        "ref": "@e77",
+        "name": "Special Offers",
+        "role": "link"
+      },
+      {
+        "ref": "@e78",
+        "name": "Gift Cards",
+        "role": "link"
+      },
+      {
+        "ref": "@e47",
+        "name": "EDITORIAL FEATURES",
+        "role": "heading"
+      },
+      {
+        "ref": "@e79",
+        "name": "Movie News & Features",
+        "role": "link"
+      },
+      {
+        "ref": "@e80",
+        "name": "Fantastic Fest 2026",
+        "role": "link"
+      },
+      {
+        "ref": "@e81",
+        "name": "Horror & Thriller Fall Preview",
+        "role": "link"
+      },
+      {
+        "ref": "@e82",
+        "name": "Seen on the Screen: 'Sense & Sensibility'",
+        "role": "link"
+      },
+      {
+        "ref": "@e83",
+        "name": "Seen on the Screen: 'Forgotten Island'",
+        "role": "link"
+      },
+      {
+        "ref": "@e48",
+        "name": "VIDEOS",
+        "role": "heading"
+      },
+      {
+        "ref": "@e84",
+        "name": "Movie Trailers",
+        "role": "link"
+      },
+      {
+        "ref": "@e85",
+        "name": "Big Ticket",
+        "role": "link"
+      },
+      {
+        "ref": "@e86",
+        "name": "Movieclips",
+        "role": "link"
+      },
+      {
+        "ref": "@e49",
+        "name": "EXCLUSIVES",
+        "role": "heading"
+      },
+      {
+        "ref": "@e87",
+        "name": "Big Ticket: 'The Social Reckoning'",
+        "role": "link"
+      },
+      {
+        "ref": "@e88",
+        "name": "Big Ticket: 'Street Fighter'",
+        "role": "link"
+      },
+      {
+        "ref": "@e89",
+        "name": "Interview: 'Wicker'",
+        "role": "link"
+      },
+      {
+        "ref": "@e90",
+        "name": "Scene Breakdown: 'Clayface'",
+        "role": "link"
+      },
+      {
+        "ref": "@e23",
+        "name": "FOLLOW US",
+        "role": "heading"
+      },
+      {
+        "ref": "@e69",
+        "name": "Fandango on Facebook",
+        "role": "link"
+      },
+      {
+        "ref": "@e70",
+        "name": "Fandango on X",
+        "role": "link"
+      },
+      {
+        "ref": "@e71",
+        "name": "Fandango on Instagram",
+        "role": "link"
+      },
+      {
+        "ref": "@e72",
+        "name": "Fandango on Youtube",
+        "role": "link"
+      },
+      {
+        "ref": "@e24",
+        "name": "GET FANDANGO APPS",
+        "role": "heading"
+      },
+      {
+        "ref": "@e50",
+        "name": "Fandango iOS App",
+        "role": "link"
+      },
+      {
+        "ref": "@e51",
+        "name": "Fandango Android App",
+        "role": "link"
+      },
+      {
+        "ref": "@e91",
+        "name": "CHECK GIFT CARD BALANCE",
+        "role": "link"
+      },
+      {
+        "ref": "@e92",
+        "name": "REFUNDS & EXCHANGES",
+        "role": "link"
+      },
+      {
+        "ref": "@e93",
+        "name": "HELP",
+        "role": "link"
+      },
+      {
+        "ref": "@e94",
+        "name": "MY ACCOUNT",
+        "role": "link"
+      },
+      {
+        "ref": "@e95",
+        "name": "FEEDBACK",
+        "role": "link"
+      },
+      {
+        "ref": "@e113",
+        "name": "FEEDBACK",
+        "role": "link"
+      },
+      {
+        "ref": "@e96",
+        "name": "About Fandango",
+        "role": "link"
+      },
+      {
+        "ref": "@e97",
+        "name": "Careers",
+        "role": "link"
+      },
+      {
+        "ref": "@e98",
+        "name": "Site Index",
+        "role": "link"
+      },
+      {
+        "ref": "@e99",
+        "name": "Ad Choices",
+        "role": "link"
+      },
+      {
+        "ref": "@e100",
+        "name": "Privacy Policy",
+        "role": "link"
+      },
+      {
+        "ref": "@e101",
+        "name": "Your Privacy Choices",
+        "role": "button"
+      },
+      {
+        "ref": "@e102",
+        "name": "California Notice",
+        "role": "link"
+      },
+      {
+        "ref": "@e103",
+        "name": "Terms and Policies",
+        "role": "link"
+      },
+      {
+        "ref": "@e104",
+        "name": "Accessibility",
+        "role": "link"
+      },
+      {
+        "ref": "@e105",
+        "name": "Fandango Stream",
+        "role": "link"
+      },
+      {
+        "ref": "@e106",
+        "name": "Movieclips",
+        "role": "link"
+      },
+      {
+        "ref": "@e107",
+        "name": "Rotten Tomatoes",
+        "role": "link"
+      },
+      {
+        "ref": "@e108",
+        "name": "Flixster.com",
+        "role": "link"
+      },
+      {
+        "ref": "@e109",
+        "name": "MovieTickets.com",
+        "role": "link"
+      },
+      {
+        "ref": "@e25",
+        "name": "Advertise With Us",
+        "role": "button"
+      },
+      {
+        "ref": "@e52",
+        "name": "Advertise With Us",
+        "role": "link"
+      },
+      {
+        "ref": "@e26",
+        "name": "A Versant Media Company",
+        "role": "link"
+      },
+      {
+        "ref": "@e6",
+        "name": "Cookie banner",
+        "role": "region"
+      },
+      {
+        "ref": "@e115",
+        "name": "Versant",
+        "role": "link"
+      },
+      {
+        "ref": "@e116",
+        "name": "Terms",
+        "role": "link"
+      },
+      {
+        "ref": "@e117",
+        "name": "Privacy Policy",
+        "role": "link"
+      },
+      {
+        "ref": "@e118",
+        "name": "Your Rights",
+        "role": "link"
+      },
+      {
+        "ref": "@e110",
+        "name": "Your Privacy Choices, Opens the preference center dialog",
+        "role": "button"
+      },
+      {
+        "ref": "@e111",
+        "name": "Continue",
+        "role": "button"
+      }
+    ],
+    "pageText": "Screen Reader Users: To optimize your experience with your screen reading software, please use our Flixster.com website, which has the same tickets as our Fandango.com and MovieTickets.com websites.\nSkip to Main Content\nGo\nMovies\nTheaters\nFanStore\nStreaming\nMovie News\nSign In/Join\nGift Cards\nOffers\nFanClub\nOffers\nGo to previous offer\nBuy a ticket to Violent Night 2\nGet Violent Night for $5!\nFanClub Holiday Movie Pass\nEnjoy 4 months of perks + free tickets!\nDune: Part Three Collector's Bucket Bundle\nIncludes 1 Ticket + Sandworm Popcorn Bucket\nDune: Part Three\nJoin FanClub to get 1 Free Ticket\nCHOOSE YOUR FATE\nUse code HUNTER or CURSED at checkout\nGet 2 Months of Audible Standard plan for free\nWith Dune: Part Three Ticket Purchase!\nGet 20% off the BEHEMOTH! vinyl\nWhen you buy a ticket to see BEHEMOTH!\nSpecial Offer\nJumanji: Open World Popcorn Bucket Bundle\nBuy a ticket to Dune: Part Three\nGet the Dune 2-Film Bundle for $7.99!\nBuy a ticket to Violent Night 2\nGet Violent Night for $5!\nFanClub Holiday Movie Pass\nEnjoy 4 months of perks + free tickets!\nDune: Part Three Collector's Bucket Bundle\nIncludes 1 Ticket + Sandworm Popcorn Bucket\nDune: Part Three\nJoin FanClub to get 1 Free Ticket\nGo to next offer\nSEARCH RESULTS FOR “AVENGERS DOOMSDAY”\nAll\nMovies (2)\nVideos + Trailers (13)\nMOVIES (2)\nMatching “avengers doomsday” 1-2 of 2\nGo Back to Top\nAVENGERS: DOOMSDAY (2026)\n\nFriday, Dec 18, 2026\n\nPG-13\n\nAction/Adventure, Sci-Fi/Fantasy\n\nBUY TICKETS\nAVENGERS: DOOMSDAY REALD 3D FAN EVENT (2026)\n\nSunday, Dec 20, 2026\n\nNot Rated\n\nAction/Adventure, Concert/Special Events, Sci-Fi/Fantasy\n\nBUY TICKETS\nTRAILERS + VIDEOS (13)\nMatching “avengers doomsday” 1-4 of 13\nSEE ALL TRAILERS + VIDEOS\nGo Back to Top\nAVENGERS: DOOMSDAY\n\nTrailer (0:30)\n\nAVENGERS: DOOMSDAY\n\nTrailer (1:09)\n\nAVENGERS: DOOMS"
+  },
+  "buyTicketsTarget": {
+    "kind": "link",
+    "href": "/avengers-doomsday-2026-237176/movie-overview",
+    "formMethod": null,
+    "region": "main",
+    "matchedName": true,
+    "containerText": "AVENGERS: DOOMSDAY (2026)\nFriday, Dec 18, 2026\nPG-13\nAction/Adventure, Sci-Fi/Fantasy\nBUY TICKETS"
+  }
+}

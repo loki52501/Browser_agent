@@ -117,7 +117,15 @@ export function extractReadableAmount(snapshot: Snapshot): string | null {
     sources.push(snapshot.elements.map((el) => el.name).join("\n"));
   }
 
-  const lines = sources.flatMap((text) => text.split(/\r?\n/));
+  return extractAmountFromText(sources.join("\n"));
+}
+
+/**
+ * Extracts a monetary amount from plain text, preferring a line labeled as an
+ * order/grand total over any other amount.
+ */
+export function extractAmountFromText(text: string): string | null {
+  const lines = text.split(/\r?\n/);
 
   for (const line of lines) {
     if (!TOTAL_LINE_LABEL_PATTERN.test(line)) continue;
@@ -419,7 +427,11 @@ export class DeterministicGate implements Gate {
     };
   }
 
-  buildApprovalSummary(step: Step, snapshot: Snapshot): string {
+  buildApprovalSummary(
+    step: Step,
+    snapshot: Snapshot,
+    facts?: GateFacts
+  ): string {
     const host = safeHostname(snapshot.url);
     const label =
       "name" in step
@@ -427,6 +439,14 @@ export class DeterministicGate implements Gate {
         : step.action === "navigate"
           ? step.url
           : step.action;
+    if (facts) {
+      const formAmount = facts.target?.containerText
+        ? extractAmountFromText(facts.target.containerText)
+        : null;
+      return formAmount
+        ? `About to "${label}" on ${host} for ${formAmount}`
+        : `About to "${label}" on ${host} (amount not shown)`;
+    }
     const amount = extractReadableAmount(snapshot);
 
     if (amount) {
