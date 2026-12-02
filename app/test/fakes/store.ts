@@ -45,6 +45,8 @@ import type {
   RetrievalLogRecord,
   SkillRecord,
   TaskRecord,
+  TaskScope,
+  GateDecisionRecord,
   TaskStatus,
   TerminalTaskStatus,
   ToolCallRecord,
@@ -373,6 +375,7 @@ export class FakeStore implements Store {
         turnCount: 0,
         consecutiveFailedTurns: 0,
         skillId: input.skillId ?? null,
+        scope: input.scope ?? "action",
         createdAt: now,
         startedAt: input.status === "running" ? now : null,
         updatedAt: now,
@@ -453,6 +456,19 @@ export class FakeStore implements Store {
         return null;
       }
       task.checkpoint = structuredClone(checkpoint);
+      task.updatedAt = new Date().toISOString();
+      return structuredClone(task);
+    },
+
+    updateScope: async (
+      taskId: string,
+      scope: TaskScope
+    ): Promise<TaskRecord | null> => {
+      const task = this.state.tasks.find((t) => t.id === taskId);
+      if (!task) {
+        return null;
+      }
+      task.scope = scope;
       task.updatedAt = new Date().toISOString();
       return structuredClone(task);
     },
@@ -591,6 +607,7 @@ export class FakeStore implements Store {
         expiresAt: toIso(input.expiresAt),
         resolvedAt: null,
         usedAt: null,
+        facts: input.facts ? structuredClone(input.facts) : null,
         createdAt: new Date().toISOString(),
       };
       this.state.approvals.push(record);

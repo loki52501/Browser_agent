@@ -3,7 +3,11 @@ import { Pool, type PoolClient, type QueryResult } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { runMigrations } from "../src/model/store/migrator";
 import { PgStore } from "../src/model/store/pgStore";
-import type { Checkpoint, PageSignature } from "../src/model/types";
+import type {
+  Checkpoint,
+  GateDecisionRecord,
+  PageSignature,
+} from "../src/model/types";
 
 interface RecordedQuery {
   sql: string;
@@ -797,6 +801,7 @@ describe.skipIf(!pgAvailable)("PgStore live Postgres integration", () => {
       "001_core.sql",
       "002_memory.sql",
       "003_auth_channels.sql",
+      "004_scope_gate_facts.sql",
     ]);
 
     const second = await runMigrations(pool);
@@ -1007,6 +1012,55 @@ describe.skipIf(!pgAvailable)("PgStore live Postgres integration", () => {
 
     const third = await store.approvals.consumeApproved(approval.id);
     expect(third).toBeNull();
+  });
+
+  it("tasks default to action scope and can be set to lookup", async () => {
+    const conv = await store.conversations.getOrCreateActive("panel", 6);
+    const task = await store.tasks.create({
+      conversationId: conv.id,
+      channel: "panel",
+      mode: "ai",
+      goal: "g",
+      status: "running",
+      checkpoint: makeCheckpoint("g"),
+    });
+    expect(task.scope).toBe("action");
+    expect((await store.tasks.updateScope(task.id, "lookup"))?.scope).toBe(
+      "lookup",
+    );
+  });
+
+  it("approvals keep their gate decision facts", async () => {
+    const conv = await store.conversations.getOrCreateActive("panel", 6);
+    const task = await store.tasks.create({
+      conversationId: conv.id,
+      channel: "panel",
+      mode: "ai",
+      goal: "facts",
+      status: "waiting_approval",
+      checkpoint: makeCheckpoint("facts"),
+    });
+    const record: GateDecisionRecord = {
+      session: "lead",
+      elementKind: "post_submit",
+      href: null,
+      formMethod: "post",
+      region: "main",
+      moneyInPlay: true,
+      moneySignals: ["card field cc-number"],
+      rule: "money-in-play",
+    };
+    const a = await store.approvals.create({
+      taskId: task.id,
+      level: "full",
+      step: { action: "click", role: "button", name: "Pay now" },
+      site: "demo.shop",
+      summary: "Pay",
+      tokenHash: `tok-${randomUUID()}`,
+      expiresAt: new Date(Date.now() + 60_000),
+      facts: record,
+    });
+    expect((await store.approvals.get(a.id))?.facts).toEqual(record);
   });
 
   it("claims outbox rows with SKIP LOCKED and supports retries", async () => {

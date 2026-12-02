@@ -140,6 +140,7 @@ export interface TaskRecord {
   turnCount: number;
   consecutiveFailedTurns: number;
   skillId: string | null;
+  scope: TaskScope;
   createdAt: string;
   startedAt: string | null;
   updatedAt: string;
@@ -217,6 +218,7 @@ export interface ApprovalRecord {
   expiresAt: string;
   resolvedAt: string | null;
   usedAt: string | null;
+  facts: GateDecisionRecord | null;
   createdAt: string;
 }
 

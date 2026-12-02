@@ -122,6 +122,7 @@ describe("SQL migrations", () => {
       "001_core.sql",
       "002_memory.sql",
       "003_auth_channels.sql",
+      "004_scope_gate_facts.sql",
     ]);
     expect(DEFAULT_MIGRATIONS_DIR).toBe(MIGRATIONS_DIR);
   });
@@ -243,7 +244,11 @@ describe("migrator", () => {
 
     const applied = await runMigrations(mock.pool, MIGRATIONS_DIR);
 
-    expect(applied).toEqual(["002_memory.sql", "003_auth_channels.sql"]);
+    expect(applied).toEqual([
+      "002_memory.sql",
+      "003_auth_channels.sql",
+      "004_scope_gate_facts.sql",
+    ]);
     expect(mock.released).toBe(true);
 
     const sqlTexts = mock.queries.map((q) => q.sql);
@@ -252,13 +257,17 @@ describe("migrator", () => {
 
     const beginCount = sqlTexts.filter((s) => s === "BEGIN").length;
     const commitCount = sqlTexts.filter((s) => s === "COMMIT").length;
-    expect(beginCount).toBe(2);
-    expect(commitCount).toBe(2);
+    expect(beginCount).toBe(3);
+    expect(commitCount).toBe(3);
 
     const insertParams = mock.queries
       .filter((q) => q.sql.startsWith("INSERT INTO schema_migrations"))
       .map((q) => q.params?.[0]);
-    expect(insertParams).toEqual(["002_memory.sql", "003_auth_channels.sql"]);
+    expect(insertParams).toEqual([
+      "002_memory.sql",
+      "003_auth_channels.sql",
+      "004_scope_gate_facts.sql",
+    ]);
   });
 
   it("rolls back the transaction and releases client when a migration fails", async () => {

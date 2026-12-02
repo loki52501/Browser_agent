@@ -2,6 +2,7 @@ import type {
   ApprovalLevel,
   ApprovalRecord,
   ApprovalStatus,
+  GateDecisionRecord,
   Step,
 } from "../model/types";
 
@@ -27,6 +28,7 @@ export interface CreateApprovalRequestInput {
   site: string;
   summary: string;
   ttlSeconds?: number;
+  facts?: GateDecisionRecord | null;
 }
 
 /** Result of creating an approval request, including the raw one-time page token. */

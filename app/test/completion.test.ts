@@ -34,6 +34,7 @@ function makeTask(overrides: Partial<TaskRecord> = {}): TaskRecord {
     turnCount: 3,
     consecutiveFailedTurns: 0,
     skillId: null,
+    scope: "action",
     createdAt: now,
     startedAt: now,
     updatedAt: now,
@@ -75,6 +76,7 @@ function makeApproval(overrides: Partial<ApprovalRecord> = {}): ApprovalRecord {
     expiresAt: "2026-12-01T10:10:00.000Z",
     resolvedAt: "2026-12-01T10:01:20.000Z",
     usedAt: "2026-12-01T10:01:25.000Z",
+    facts: null,
     createdAt: "2026-12-01T10:01:00.000Z",
     ...overrides,
   };

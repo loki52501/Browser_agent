@@ -227,6 +227,7 @@ export class AuthServiceImpl implements AuthService {
       summary: input.summary,
       tokenHash,
       expiresAt,
+      facts: input.facts ?? null,
     });
 
     return { approval, rawToken };

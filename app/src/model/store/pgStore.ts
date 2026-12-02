@@ -36,6 +36,8 @@ import type {
   TaskMode,
   TaskPhase,
   TaskRecord,
+  TaskScope,
+  GateDecisionRecord,
   TaskStatus,
   TerminalTaskStatus,
   ToolCallRecord,
@@ -245,6 +247,7 @@ function mapTask(row: DbRow): TaskRecord {
     turnCount: Number(row.turn_count),
     consecutiveFailedTurns: Number(row.consecutive_failed_turns),
     skillId: meta.skillId,
+    scope: row.scope === "lookup" ? "lookup" : "action",
     createdAt,
     startedAt: meta.startedAt,
     updatedAt: toIso(row.updated_at),
@@ -338,6 +341,10 @@ function mapApproval(row: DbRow): ApprovalRecord {
     expiresAt: toIso(row.expires_at),
     resolvedAt: toNullableIso(row.resolved_at),
     usedAt: toNullableIso(row.used_at),
+    facts:
+      row.facts_json !== null && row.facts_json !== undefined
+        ? parseJsonValue<GateDecisionRecord | null>(row.facts_json, null)
+        : null,
     createdAt: toIso(row.created_at),
   };
 }
@@ -945,11 +952,11 @@ export class PgStore implements Store {
 
       const res = await this.query<DbRow>(
         `INSERT INTO tasks (
-           id, conversation_id, goal, mode, channel, status, checkpoint_json, created_at, updated_at
+           id, conversation_id, goal, mode, channel, status, checkpoint_json, scope, created_at, updated_at
          )
          VALUES (
            COALESCE($1::uuid, gen_random_uuid()),
-           $2, $3, $4, $5, $6, $7::jsonb, $8::timestamptz, $8::timestamptz
+           $2, $3, $4, $5, $6, $7::jsonb, $9, $8::timestamptz, $8::timestamptz
          )
          RETURNING *`,
         [
@@ -961,6 +968,7 @@ export class PgStore implements Store {
           input.status,
           checkpointJson,
           nowIso,
+          input.scope ?? "action",
         ],
       );
       return mapTask(res.rows[0]);
@@ -1068,6 +1076,17 @@ export class PgStore implements Store {
           hasStartedAt,
           startedAtVal,
         ],
+      );
+      return res.rows[0] ? mapTask(res.rows[0]) : null;
+    },
+
+    updateScope: async (
+      taskId: string,
+      scope: TaskScope,
+    ): Promise<TaskRecord | null> => {
+      const res = await this.query<DbRow>(
+        `UPDATE tasks SET scope = $2, updated_at = now() WHERE id = $1 RETURNING *`,
+        [taskId, scope],
       );
       return res.rows[0] ? mapTask(res.rows[0]) : null;
     },
@@ -1265,11 +1284,11 @@ export class PgStore implements Store {
 
       const res = await this.query<DbRow>(
         `INSERT INTO approvals (
-           id, task_id, level, status, site, action_label, summary, step_json, token_hash, expires_at
+           id, task_id, level, status, site, action_label, summary, step_json, token_hash, expires_at, facts_json
          )
          VALUES (
            COALESCE($1::uuid, gen_random_uuid()),
-           $2, $3, 'pending', $4, $5, $6, $7::jsonb, $8, $9::timestamptz
+           $2, $3, 'pending', $4, $5, $6, $7::jsonb, $8, $9::timestamptz, $10::jsonb
          )
          RETURNING *`,
         [
@@ -1282,6 +1301,7 @@ export class PgStore implements Store {
           JSON.stringify(stepPayload),
           input.tokenHash,
           toIso(input.expiresAt),
+          input.facts ? JSON.stringify(input.facts) : null,
         ],
       );
       return mapApproval(res.rows[0]);

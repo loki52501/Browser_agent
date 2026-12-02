@@ -35,6 +35,8 @@ import type {
   TaskMode,
   TaskPhase,
   TaskRecord,
+  TaskScope,
+  GateDecisionRecord,
   TaskStatus,
   TerminalTaskStatus,
   ToolCallRecord,
@@ -62,6 +64,7 @@ export interface CreateTaskInput {
   status: TaskStatus;
   checkpoint: Checkpoint;
   skillId?: string | null;
+  scope?: TaskScope;
 }
 
 /** Optional side-field updates when transitioning task status. */
@@ -114,6 +117,7 @@ export interface CreateApprovalInput {
   summary: string;
   tokenHash: string;
   expiresAt: string | Date;
+  facts?: GateDecisionRecord | null;
 }
 
 /** Input for creating a pending handoff session. */
@@ -322,6 +326,7 @@ export interface Store {
       id: string,
       checkpoint: Checkpoint
     ): Promise<TaskRecord | null>;
+    updateScope(taskId: string, scope: TaskScope): Promise<TaskRecord | null>;
     setPendingQuestion(
       id: string,
       question: string | null
