@@ -3,9 +3,11 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { Snapshot, Step, StepOutcome } from "../../model/types";
+import { z } from "zod";
+import type { PageFacts, Snapshot, Step, StepOutcome, TargetFacts } from "../../model/types";
 import type { Engine, SnapshotOptions } from "./Engine";
 import { filterElementsByQuery, redactSnapshot } from "./redaction";
+import { PAGE_FACTS_PROBE, buildTargetProbe } from "./probes";
 import { parseSnapshot, resolveStep, type ParsedPageElement } from "./snapshotParser";
 
 export type Exec = (args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>;
@@ -229,6 +231,44 @@ function parseBatchResults(stdout: string): BatchEntry[] | null {
   return null;
 }
 
+const TargetFactsSchema = z.object({
+  kind: z.enum(["link", "get_submit", "post_submit", "script", "toggle", "option", "frame", "unknown"]),
+  href: z.string().nullable(),
+  formMethod: z.enum(["get", "post"]).nullable(),
+  region: z.enum(["main", "header", "footer", "nav", "aside", "ad"]),
+  matchedName: z.boolean(),
+  containerText: z.string(),
+});
+
+const PageFactsSchema = z.object({
+  moneyInPlay: z.boolean(),
+  moneySignals: z.array(z.string()),
+});
+
+/** Parse the value `agent-browser eval` printed for a probe that returns JSON.stringify(...). */
+function parseEvalJson(raw: string): unknown {
+  let value: unknown = JSON.parse(raw.trim());
+  if (typeof value === "string") value = JSON.parse(value);
+  if (value && typeof value === "object" && "success" in value && "data" in value) {
+    value = (value as { data: unknown }).data;
+    if (typeof value === "string") value = JSON.parse(value);
+  }
+  return value;
+}
+
+function parseBox(raw: string): { x: number; y: number; width: number; height: number } | null {
+  const num = (key: string): number | null => {
+    const m = new RegExp("(?:^|[\\s{,\"'])" + key + "[\"']?\\s*[:=]\\s*(-?\\d+(?:\\.\\d+)?)").exec(raw);
+    return m ? Number(m[1]) : null;
+  };
+  const x = num("x");
+  const y = num("y");
+  const width = num("width");
+  const height = num("height");
+  if (x === null || y === null || width === null || height === null) return null;
+  return { x, y, width, height };
+}
+
 function isDomStep(step: Step): step is Extract<Step, { action: "click" | "fill" | "select" }> {
   return step.action === "click" || step.action === "fill" || step.action === "select";
 }
@@ -243,6 +283,7 @@ export class AgentBrowserEngine implements Engine {
   private readonly profileDir: string;
   private readonly session: string;
   private readonly exec: Exec;
+  private probeCache: { url: string; elements: ParsedPageElement[] } | null = null;
 
   constructor(opts: AgentBrowserEngineOptions) {
     this.allowedOrigin = opts.allowedOrigin === "*" ? null : new URL(opts.allowedOrigin).origin;
@@ -409,7 +450,20 @@ export class AgentBrowserEngine implements Engine {
 
     const startResolve = Date.now();
     const needsSnapshot = steps.some(isDomStep);
-    const elements = needsSnapshot ? await this.snapshotElements() : [];
+    const cached = this.probeCache;
+    this.probeCache = null;
+    let elements: ParsedPageElement[] = [];
+    if (needsSnapshot) {
+      let reuse = false;
+      if (cached) {
+        try {
+          reuse = (await this.url()) === cached.url;
+        } catch {
+          reuse = false;
+        }
+      }
+      elements = reuse && cached ? cached.elements : await this.snapshotElements();
+    }
     const commands: string[] = [];
     const resolvedRefs: (string | null)[] = [];
 
@@ -530,6 +584,43 @@ export class AgentBrowserEngine implements Engine {
     }
 
     return outcomes;
+  }
+
+  async describeTarget(step: Step): Promise<TargetFacts | null> {
+    this.probeCache = null;
+    try {
+      if (!isDomStep(step)) return null;
+      const elements = await this.snapshotElements();
+      const pageUrl = await this.url();
+      const resolved = resolveStep(elements, step);
+      if ("error" in resolved) return null;
+      this.probeCache = { url: pageUrl, elements };
+      await this.run(["scrollintoview", resolved.ref]);
+      const boxRes = await this.run(["get", "box", resolved.ref]);
+      if (boxRes.code !== 0) return null;
+      const box = parseBox(boxRes.stdout);
+      if (!box) return null;
+      const cx = Math.round(box.x + box.width / 2);
+      const cy = Math.round(box.y + box.height / 2);
+      const probe = buildTargetProbe(cx, cy, step.name);
+      const res = await this.run(["eval", "-b", Buffer.from(probe, "utf8").toString("base64")]);
+      if (res.code !== 0) return null;
+      const parsed = TargetFactsSchema.safeParse(parseEvalJson(res.stdout));
+      return parsed.success ? parsed.data : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async pageFacts(): Promise<PageFacts | null> {
+    try {
+      const res = await this.run(["eval", "-b", Buffer.from(PAGE_FACTS_PROBE, "utf8").toString("base64")]);
+      if (res.code !== 0) return null;
+      const parsed = PageFactsSchema.safeParse(parseEvalJson(res.stdout));
+      return parsed.success ? parsed.data : null;
+    } catch {
+      return null;
+    }
   }
 
   async screenshot(filePath: string): Promise<void> {

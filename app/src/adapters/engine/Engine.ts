@@ -1,4 +1,4 @@
-import type { Snapshot, Step, StepOutcome } from "../../model/types";
+import type { PageFacts, Snapshot, Step, StepOutcome, TargetFacts } from "../../model/types";
 
 /** Options for capturing a browser page snapshot. */
 export type SnapshotOptions = {
@@ -24,4 +24,8 @@ export interface Engine {
   pressKey?(key: string): Promise<void>;
   reload?(): Promise<void>;
   goBack?(): Promise<void>;
+  /** Read facts about the element a step would act on; null when unknown. */
+  describeTarget?(step: Step): Promise<TargetFacts | null>;
+  /** Read page-level payment facts; null when the probe failed. */
+  pageFacts?(): Promise<PageFacts | null>;
 }

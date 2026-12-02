@@ -1,6 +1,8 @@
 import type { Engine, SnapshotOptions } from "../../src/adapters/engine/Engine";
 import type {
   PageElement,
+  PageFacts,
+  TargetFacts,
   Snapshot,
   Step,
   StepOutcome,
@@ -29,6 +31,8 @@ export interface FakeEngineOptions {
   stepHandler?: FakeStepHandler;
   viewport?: { width: number; height: number };
   screenshotBytes?: Buffer;
+  targetFacts?: Record<string, TargetFacts | Error>;
+  pageFacts?: PageFacts | null | Error;
 }
 
 const DEFAULT_PNG_BYTES = Buffer.from(
@@ -69,6 +73,8 @@ export class FakeEngine implements Engine {
   public readonly mouseWheels: number[] = [];
   public readonly insertedTexts: string[] = [];
   public readonly pressedKeys: string[] = [];
+  public readonly describeTargetCalls: Step[] = [];
+  public pageFactsCalls = 0;
 
   private currentUrl: string;
   private readonly history: string[] = [];
@@ -77,6 +83,8 @@ export class FakeEngine implements Engine {
   private stepHandler?: FakeStepHandler;
   private viewportSize: { width: number; height: number };
   private screenshotBytes: Buffer;
+  private targetFactsByName: Record<string, TargetFacts | Error>;
+  private pageFactsValue: PageFacts | null | Error;
 
   constructor(options: FakeEngineOptions = {}) {
     this.currentUrl = options.initialUrl ?? "about:blank";
@@ -87,6 +95,8 @@ export class FakeEngine implements Engine {
       ? { ...options.viewport }
       : { width: 1280, height: 800 };
     this.screenshotBytes = options.screenshotBytes ?? DEFAULT_PNG_BYTES;
+    this.targetFactsByName = options.targetFacts ?? {};
+    this.pageFactsValue = options.pageFacts === undefined ? null : options.pageFacts;
   }
 
   /** Adds or replaces a scripted page at `urlOrPath`. */
@@ -187,6 +197,20 @@ export class FakeEngine implements Engine {
     }
 
     return outcomes;
+  }
+
+  async describeTarget(step: Step): Promise<TargetFacts | null> {
+    this.describeTargetCalls.push(structuredClone(step));
+    const name = "name" in step ? step.name : "";
+    const facts = this.targetFactsByName[name];
+    if (facts instanceof Error) throw facts;
+    return facts ? structuredClone(facts) : null;
+  }
+
+  async pageFacts(): Promise<PageFacts | null> {
+    this.pageFactsCalls += 1;
+    if (this.pageFactsValue instanceof Error) throw this.pageFactsValue;
+    return this.pageFactsValue === null ? null : structuredClone(this.pageFactsValue);
   }
 
   async screenshot(filePath: string): Promise<void> {
