@@ -87,6 +87,23 @@ export interface PageViewMemory {
   keys: string[];
 }
 
+/** What one in-page settle saw: how long it waited, and whether the last step started anything. */
+export interface SettleResult {
+  /** Quiet time (no DOM change, no fresh request) at the end of the wait; below the asked quiet when it hit its limit. */
+  quietMs: number;
+  tookMs: number;
+  started: {
+    /** A new document, or a new address since the last settle on this page. */
+    urlChanged: boolean;
+    /** Requests started since the last settle, or still open and younger than 1.5 s. */
+    requests: number;
+    /** The document is still loading. */
+    loading: boolean;
+  };
+  /** DOM changes during the wait, no-op attribute writes left out. */
+  mutations: number;
+}
+
 /** How the wait after a step ended. */
 export interface SettleRecord {
   ms: number;

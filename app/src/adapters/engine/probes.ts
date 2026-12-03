@@ -879,3 +879,211 @@ export const PAGE_STATE_PROBE = `(function () {
     truncated: truncated,
   });
 })()`;
+
+/** Requests older than this are not waited for (long polls, slow trackers). */
+export const SETTLE_FRESH_REQUEST_MS = 1500;
+
+/**
+ * The settle script (spec §6 idea 3), as one `eval` that returns a promise of JSON
+ * SettleResult. On first run in a document it installs, under `window.__agentSettle`, a
+ * MutationObserver that leaves out attribute and text writes that change nothing, and fetch
+ * and XHR counters (fetch counts until its headers arrive, so event streams and long bodies
+ * are not waited for; WebSockets, EventSource and media are not counted). Then it waits for
+ * `quietMs` with no DOM change and no open request younger than 1.5 s, at most `maxMs`, or
+ * `loadingMaxMs` while the document has not finished loading. `started` says whether the last
+ * step began something: a new document or address since the last settle, requests started in
+ * the last 1.5 s or during the wait, or a document still being parsed.
+ */
+export function buildSettleScript(opts: { quietMs: number; maxMs: number; loadingMaxMs: number }): string {
+  return `(function () {
+  var OPTS = ${JSON.stringify(opts)};
+  var FRESH = ${SETTLE_FRESH_REQUEST_MS};
+  var G = ${JSON.stringify(SETTLE_GLOBAL)};
+  var c = window[G];
+  var isNew = !c || c.v !== 1;
+  if (isNew) {
+    c = window[G] = { v: 1, href: String(location.href), openRequests: 0, inflight: {}, nextId: 1, starts: [], lastChange: performance.now(), mutations: 0 };
+    var noted = function () { c.lastChange = performance.now(); };
+    try {
+      new MutationObserver(function (list) {
+        var n = 0;
+        for (var i = 0; i < list.length; i++) {
+          var m = list[i];
+          if (m.type === "attributes" && m.target.getAttribute(m.attributeName) === m.oldValue) continue;
+          if (m.type === "characterData" && m.target.nodeValue === m.oldValue) continue;
+          n++;
+        }
+        if (n) { c.mutations += n; noted(); }
+      }).observe(document.documentElement || document, { subtree: true, childList: true, attributes: true, attributeOldValue: true, characterData: true, characterDataOldValue: true });
+    } catch (e0) { /* no observer: quiet is measured from requests alone */ }
+    var begin = function () {
+      var id = c.nextId++, t = performance.now();
+      c.inflight[id] = t;
+      c.openRequests++;
+      c.starts.push(t);
+      if (c.starts.length > 100) c.starts.splice(0, c.starts.length - 100);
+      noted();
+      return id;
+    };
+    var end = function (id) {
+      if (c.inflight[id] === undefined) return;
+      delete c.inflight[id];
+      c.openRequests--;
+      noted();
+    };
+    var origFetch = window.fetch;
+    if (typeof origFetch === "function") {
+      window.fetch = function () {
+        var id = begin();
+        try {
+          return origFetch.apply(this, arguments).then(function (r) { end(id); return r; }, function (err) { end(id); throw err; });
+        } catch (err) { end(id); throw err; }
+      };
+    }
+    var X = window.XMLHttpRequest && window.XMLHttpRequest.prototype;
+    if (X && typeof X.send === "function") {
+      var origSend = X.send;
+      X.send = function () {
+        var id = begin();
+        try { this.addEventListener("loadend", function () { end(id); }); } catch (e1) { end(id); }
+        try { return origSend.apply(this, arguments); } catch (err) { end(id); throw err; }
+      };
+    }
+  }
+  var t0 = performance.now();
+  var href = String(location.href);
+  var urlChanged = isNew || c.href !== href;
+  c.href = href;
+  var mutBase = c.mutations;
+  function freshOpen(now) {
+    var n = 0;
+    for (var k in c.inflight) if (now - c.inflight[k] < FRESH) n++;
+    return n;
+  }
+  return new Promise(function (resolve) {
+    function tick() {
+      var now = performance.now();
+      var limit = document.readyState === "complete" ? OPTS.maxMs : OPTS.loadingMaxMs;
+      var quiet = freshOpen(now) > 0 ? 0 : now - Math.max(c.lastChange, t0);
+      if (quiet >= OPTS.quietMs || now - t0 >= limit) {
+        var requests = 0;
+        for (var i = 0; i < c.starts.length; i++) if (c.starts[i] >= t0 - FRESH) requests++;
+        resolve(JSON.stringify({
+          quietMs: Math.round(Math.max(0, quiet)),
+          tookMs: Math.round(now - t0),
+          started: { urlChanged: urlChanged || String(location.href) !== href, requests: requests, loading: document.readyState === "loading" },
+          mutations: c.mutations - mutBase,
+        }));
+        c.href = String(location.href);
+        return;
+      }
+      setTimeout(tick, 20);
+    }
+    tick();
+  });
+})()`;
+}
+
+/** Limits of the loading-signs probe. */
+export const LOADING_SIGN_RULES = {
+  maxSigns: 5,
+  maxCandidates: 400,
+  maxTextNodes: 20000,
+  /** A "Loading…" text is at most this long. */
+  maxText: 40,
+  detailCap: 80,
+} as const;
+
+/**
+ * The loading-signs probe (spec §5.4): spinners, skeleton blocks, progress bars, busy
+ * elements and short "Loading…" texts that are shown, inside main content or an open pop-up
+ * (plan 1's openPopups). Signs in header and footer (page-level), nav, aside and ads are left
+ * out, as are lazy-loading images and frames. Returns JSON LoadingSign[], outermost sign first.
+ * Disabled buttons are not a sign here: many pages keep a button disabled until a choice is
+ * made, so only a pattern's move can name them.
+ */
+export const LOADING_SIGNS_PROBE = `(function () {
+  ${AD_HELPER}
+  ${POPUP_HELPER}
+  var RULES = ${JSON.stringify(LOADING_SIGN_RULES)};
+  var SPIN = { spinner: 1, spin: 1, spinning: 1, loader: 1, loading: 1, preloader: 1 };
+  var SKEL = { skeleton: 1, shimmer: 1 };
+  var TEXT_RE = /^(loading|please wait|one moment)\\b/i;
+  var DONE_RE = /\\b(complete|completed|done|finished|failed|error)\\b/i;
+  var popups = openPopups();
+  var signs = [], found = [];
+  function clean(s) { return String(s == null ? "" : s).replace(/\\s+/g, " ").trim(); }
+  function cap(s) { return s.length > RULES.detailCap ? s.slice(0, RULES.detailCap - 1) + "\\u2026" : s; }
+  function words(s) {
+    return String(s || "").replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z]+/).filter(Boolean);
+  }
+  function inContent(e) {
+    for (var p = 0; p < popups.length; p++) if (popups[p] === e || popups[p].contains(e)) return true;
+    var chrome = null;
+    for (var n = e; n && n.nodeType === 1 && n !== document.body; n = n.parentElement) {
+      if (isAd(n)) return false;
+      var t = n.tagName, r = String(n.getAttribute("role") || "").toLowerCase();
+      if (t === "NAV" || r === "navigation" || t === "ASIDE" || r === "complementary") return false;
+      if (r === "banner" || r === "contentinfo") return false;
+      if (t === "HEADER" || t === "FOOTER") chrome = chrome || n;
+      else if (chrome && (/^(ARTICLE|MAIN|SECTION)$/.test(t) || r === "main" || r === "region")) chrome = null;
+    }
+    return chrome === null;
+  }
+  function hasBox(e) {
+    var r = e.getBoundingClientRect();
+    return r.width > 2 && r.height > 2;
+  }
+  function inFound(e) {
+    for (var i = 0; i < found.length; i++) if (found[i] === e || found[i].contains(e)) return true;
+    return false;
+  }
+  function detailOf(e) {
+    var label = clean(e.getAttribute("aria-label"));
+    var cls = clean(e.getAttribute("class")).split(" ")[0];
+    return cap(label || (e.tagName.toLowerCase() + (cls ? "." + cls : "")));
+  }
+  function add(e, kind, detail) {
+    if (signs.length >= RULES.maxSigns) return;
+    found.push(e);
+    signs.push({ kind: kind, detail: detail });
+  }
+  var cands = document.querySelectorAll(
+    "[class*=spin i],[class*=load i],[class*=skeleton i],[class*=shimmer i],[id*=spin i],[id*=load i],[aria-label*=loading i],[role=progressbar],progress,[aria-busy=true]"
+  );
+  for (var i = 0; i < cands.length && i < RULES.maxCandidates && signs.length < RULES.maxSigns; i++) {
+    var e = cands[i];
+    if (e === document.body || e === document.documentElement || inFound(e)) continue;
+    if (/^(IMG|IFRAME|VIDEO|AUDIO|SOURCE|PICTURE|SCRIPT|LINK)$/.test(e.tagName)) continue;
+    var kind = null;
+    var role = String(e.getAttribute("role") || "").toLowerCase();
+    if (role === "progressbar" || e.tagName === "PROGRESS") kind = "progressbar";
+    else if (e.getAttribute("aria-busy") === "true") kind = "busy";
+    else {
+      var w = words(e.getAttribute("class")).concat(words(e.id));
+      var aria = clean(e.getAttribute("aria-label"));
+      if (w.indexOf("lazy") >= 0) continue;
+      for (var j = 0; j < w.length && !kind; j++) {
+        if (SKEL[w[j]]) kind = "skeleton";
+        else if (SPIN[w[j]]) kind = "spinner";
+      }
+      if (!kind && TEXT_RE.test(aria) && !DONE_RE.test(aria)) kind = "spinner";
+    }
+    if (!kind || !isShown(e) || !hasBox(e) || !inContent(e)) continue;
+    add(e, kind, detailOf(e));
+  }
+  if (signs.length < RULES.maxSigns && document.body) {
+    var tw = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    var seen = 0;
+    for (var tn = tw.nextNode(); tn && seen < RULES.maxTextNodes && signs.length < RULES.maxSigns; tn = tw.nextNode()) {
+      seen++;
+      var t = clean(tn.nodeValue);
+      if (!t || t.length > RULES.maxText || !TEXT_RE.test(t) || DONE_RE.test(t)) continue;
+      var host = tn.parentElement;
+      if (!host || /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|OPTION)$/.test(host.tagName) || inFound(host)) continue;
+      if (!isShown(host) || !hasBox(host) || !inContent(host)) continue;
+      add(host, "text", cap(t));
+    }
+  }
+  return JSON.stringify(signs);
+})()`;

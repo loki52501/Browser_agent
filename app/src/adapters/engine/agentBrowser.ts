@@ -4,12 +4,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
-import type { PageFacts, PageStateRaw, ScreenshotReason, Snapshot, Step, StepOutcome, TargetFacts } from "../../model/types";
+import type { LoadingSign, PageFacts, PageStateRaw, ScreenshotReason, SettleResult, Snapshot, Step, StepOutcome, TargetFacts } from "../../model/types";
 import type { Engine, ProbeOptions, ProbeResult, SnapshotOptions } from "./Engine";
 import { filterElementsByQuery, redactPageBlocks, redactSnapshot } from "./redaction";
 import {
+  LOADING_SIGNS_PROBE,
   PAGE_FACTS_PROBE,
   PAGE_STATE_PROBE,
+  buildSettleScript,
   PAGE_SCROLL_AMOUNT,
   buildScrollTargetProbe,
   buildTargetProbe,
@@ -338,6 +340,20 @@ const PageFactsSchema = z.object({
   moneyInPlay: z.boolean(),
   moneySignals: z.array(z.string()),
 });
+
+const SettleResultSchema = z.object({
+  quietMs: z.number(),
+  tookMs: z.number(),
+  started: z.object({ urlChanged: z.boolean(), requests: z.number().int().nonnegative(), loading: z.boolean() }),
+  mutations: z.number().int().nonnegative(),
+});
+
+const LoadingSignsSchema = z.array(
+  z.object({
+    kind: z.enum(["spinner", "skeleton", "progressbar", "busy", "text", "disabled_buttons"]),
+    detail: z.string(),
+  }),
+);
 
 /** Parse the value `agent-browser eval` printed for a probe that returns JSON.stringify(...). */
 function parseEvalJson(raw: string): unknown {
@@ -993,6 +1009,25 @@ export class AgentBrowserEngine implements Engine {
     } catch (err) {
       return probeFail("exception", err instanceof Error ? err.message : String(err));
     }
+  }
+
+  /**
+   * One in-page settle (installs the DOM and request counters on first use in a document).
+   * Throws when the script cannot run or answer, e.g. the page was replaced mid-wait.
+   */
+  async settle(opts: { quietMs: number; maxMs: number; loadingMaxMs: number }): Promise<SettleResult> {
+    const res = await this.run(["eval", "-b", Buffer.from(buildSettleScript(opts), "utf8").toString("base64")]);
+    const parsed = parseProbeOutput(res, SettleResultSchema);
+    if (!parsed.value) throw new Error(`settle failed: ${parsed.reason}${parsed.detail ? ` (${parsed.detail})` : ""}`);
+    return parsed.value;
+  }
+
+  /** Loading signs in main content and open pop-ups. Throws when the probe cannot run or answer. */
+  async loadingSigns(): Promise<LoadingSign[]> {
+    const res = await this.run(["eval", "-b", Buffer.from(LOADING_SIGNS_PROBE, "utf8").toString("base64")]);
+    const parsed = parseProbeOutput(res, LoadingSignsSchema);
+    if (!parsed.value) throw new Error(`loading signs failed: ${parsed.reason}${parsed.detail ? ` (${parsed.detail})` : ""}`);
+    return parsed.value;
   }
 
   /** Page-level payment facts, or the reason there are none. */

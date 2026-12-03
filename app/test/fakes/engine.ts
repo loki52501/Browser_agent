@@ -5,6 +5,8 @@ import type {
   SnapshotOptions,
 } from "../../src/adapters/engine/Engine";
 import type {
+  LoadingSign,
+  SettleResult,
   PageElement,
   PageFacts,
   PageStateRaw,
@@ -28,6 +30,8 @@ export interface ScriptedPage {
   popups?: PopupSummary[];
   /** What `pageState()` returns on this page; absent: built from the elements and page text. */
   pageState?: PageStateRaw;
+  /** What `loadingSigns()` finds on this page (absent: none). */
+  loadingSigns?: LoadingSign[];
 }
 
 /** Optional dynamic handler invoked for each step in `FakeEngine.act`. */
@@ -50,6 +54,8 @@ export interface FakeEngineOptions {
   pointFacts?: TargetFacts | Error | null;
   /** PNG pixels of the screenshots this engine takes (default 1280 x 800). */
   screenshotSize?: { width: number; height: number };
+  /** What successive `settle()` calls return; once used up, a quiet settle with nothing started. */
+  settleResults?: SettleResult[];
 }
 
 const DEFAULT_PNG_BYTES = Buffer.from(
@@ -95,6 +101,9 @@ export class FakeEngine implements Engine {
   public readonly snapshotCalls: SnapshotOptions[] = [];
   public pageStateCalls = 0;
   public readonly probePointCalls: Array<{ point: { x: number; y: number }; describe: string }> = [];
+  public readonly settleCalls: Array<{ quietMs: number; maxMs: number; loadingMaxMs: number }> = [];
+  public loadingSignsCalls = 0;
+  private readonly settleResults: SettleResult[];
 
   private currentUrl: string;
   private readonly history: string[] = [];
@@ -120,6 +129,7 @@ export class FakeEngine implements Engine {
     this.targetFactsByName = options.targetFacts ?? {};
     this.pageFactsValue = options.pageFacts === undefined ? null : options.pageFacts;
     this.pointFactsValue = options.pointFacts ?? null;
+    this.settleResults = options.settleResults ? structuredClone(options.settleResults) : [];
     this.screenshotSize = options.screenshotSize
       ? { ...options.screenshotSize }
       : { width: 1280, height: 800 };
@@ -296,6 +306,23 @@ export class FakeEngine implements Engine {
         ...(page.hasSensitiveValue ? { hasSensitiveValue: true } : {}),
       },
     };
+  }
+
+  async settle(opts: { quietMs: number; maxMs: number; loadingMaxMs: number }): Promise<SettleResult> {
+    this.settleCalls.push({ ...opts });
+    return (
+      this.settleResults.shift() ?? {
+        quietMs: opts.quietMs,
+        tookMs: opts.quietMs,
+        started: { urlChanged: false, requests: 0, loading: false },
+        mutations: 0,
+      }
+    );
+  }
+
+  async loadingSigns(): Promise<LoadingSign[]> {
+    this.loadingSignsCalls += 1;
+    return structuredClone(this.resolvePage(this.currentUrl).loadingSigns ?? []);
   }
 
   async pageFacts(): Promise<PageFacts | null> {

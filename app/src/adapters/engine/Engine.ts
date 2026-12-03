@@ -1,4 +1,4 @@
-import type { PageFacts, PageStateRaw, Snapshot, Step, StepOutcome, TargetFacts } from "../../model/types";
+import type { LoadingSign, PageFacts, PageStateRaw, SettleResult, Snapshot, Step, StepOutcome, TargetFacts } from "../../model/types";
 import type { ViewFacts } from "./pageView";
 
 /** Options for capturing a browser page snapshot. */
@@ -67,4 +67,12 @@ export interface Engine {
    * ref, with sensitive values redacted. Its refs are the newest, as after `snapshot()`.
    */
   pageState?(opts?: ProbeOptions): Promise<ProbeResult<PageStateRaw>>;
+  /**
+   * One in-page settle: returns after `quietMs` with no DOM change and no fresh request, at
+   * most `maxMs`, or `loadingMaxMs` while the document loads; says whether the last step
+   * started anything (new address, new requests, page loading).
+   */
+  settle?(opts: { quietMs: number; maxMs: number; loadingMaxMs: number }): Promise<SettleResult>;
+  /** Signs that main content or an open pop-up is still loading; header, footer, nav, aside and ads left out. */
+  loadingSigns?(): Promise<LoadingSign[]>;
 }
