@@ -90,7 +90,7 @@ const TELEGRAM_MISSING_REASON =
   "Approval/verification links require Telegram, which is not configured";
 
 const OUTCOME_UNKNOWN_TEXT =
-  "Process restarted mid-step; outcome unknown. Do not assume this step succeeded or re-run blindlyâ€”inspect the page first.";
+  "Process restarted mid-step; outcome unknown. Do not assume this step succeeded or re-run blindly—inspect the page first.";
 
 const WAITER_POLL_MS = 50;
 
@@ -479,7 +479,7 @@ export function createDefaultGate(shopUrl: string): Gate {
 }
 
 /**
- * Core task orchestrator implementing the Â§6 tool loop, transactional checkpointing,
+ * Core task orchestrator implementing the §6 tool loop, transactional checkpointing,
  * waiting-state management, and crash recovery.
  */
 export class TaskRunner implements Runner {
@@ -778,7 +778,7 @@ export class TaskRunner implements Runner {
           channel,
           kind: "text",
           payload: {
-            text: `Busy with another task â€” queued yours next: "${trimmed}".`,
+            text: `Busy with another task — queued yours next: "${trimmed}".`,
           },
           nextAttemptAt: this.now(),
         });
@@ -1828,7 +1828,7 @@ export class TaskRunner implements Runner {
           return;
         }
 
-        // Fall back to the AI loop from the current page on step failure (Â§8.2).
+        // Fall back to the AI loop from the current page on step failure (§8.2).
         const updated =
           (await this.store.tasks.incrementTurns(task.id, 1)) ?? task;
         await this.runTaskLoop(updated, control);
