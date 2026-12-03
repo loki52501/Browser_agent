@@ -200,11 +200,11 @@ describe("runner: click_at against the newest screenshot only", () => {
   });
 
   it("click_at scales model-image pixels to page pixels", async () => {
-    // A 2560 x 1600 screenshot is shown to the model as 2449 x 1531.
+    // A 2560 x 1600 screenshot is shown to the model as 2420 x 1512 (28-px patches, 4,784 visual tokens).
     const { store, engine, llm, runner } = setup({ screenshotSize: { width: 2560, height: 1600 } });
     llm.queueJsonData({ scope: "lookup", confident: true });
     llm.queueToolCall("look", { includeScreenshot: true });
-    llm.queueToolCall("act", clickAt(1225, 765, "free seat C4"));
+    llm.queueToolCall("act", clickAt(1210, 756, "free seat C4"));
     queueFinish(llm);
 
     const taskId = await startTask(runner, "Which seats are free at 4:45p?");
@@ -222,7 +222,7 @@ describe("runner: click_at against the newest screenshot only", () => {
     const { engine, llm, runner } = setup({ screenshotSize: { width: 2560, height: 1600 } });
     llm.queueJsonData({ scope: "lookup", confident: true });
     llm.queueToolCall("look", { includeScreenshot: true });
-    llm.queueToolCall("act", { steps: [{ action: "scroll", direction: "down", target: { x: 1225, y: 765 } }] });
+    llm.queueToolCall("act", { steps: [{ action: "scroll", direction: "down", target: { x: 1210, y: 756 } }] });
     queueFinish(llm);
 
     await startTask(runner, "Which seats are free at 4:45p?");
@@ -371,7 +371,7 @@ describe("runner: click_at against the newest screenshot only", () => {
     const { store, engine, llm, runner } = setup({ pageFacts: moneyPage, screenshotSize: { width: 2560, height: 1600 } });
     llm.queueJsonData({ scope: "action", confident: true });
     llm.queueToolCall("look", { includeScreenshot: true });
-    llm.queueToolCall("act", clickAt(1225, 765, "free seat C4"));
+    llm.queueToolCall("act", clickAt(1210, 756, "free seat C4"));
 
     const taskId = await startTask(runner, "Book seat C4 at 4:45p");
     await waitForCondition(async () => (await runner.status()).status === "waiting_approval");

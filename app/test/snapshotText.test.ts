@@ -56,7 +56,7 @@ describe("formatSnapshotText", () => {
       viewport: { width: 1280, height: 800 },
     });
     expect(text).toContain(
-      "Screenshot attached (pop-up open, drawn content): 2449 x 1531 px. click_at and scroll points use these pixels.",
+      "Screenshot attached (pop-up open, drawn content): 2420 x 1512 px. click_at and scroll points use these pixels.",
     );
   });
 
@@ -67,13 +67,22 @@ describe("formatSnapshotText", () => {
 });
 
 describe("modelImageSize", () => {
-  it("uses the documented limits for the agent model", () => {
-    expect(MODEL_IMAGE_LIMITS).toEqual({ maxEdge: 2576, maxPixels: 3_750_656 });
+  it("uses the documented high-resolution tier limits for the agent model", () => {
+    expect(MODEL_IMAGE_LIMITS).toEqual({ maxEdge: 2576, maxVisualTokens: 4784, patch: 28 });
   });
 
-  it("keeps small images and scales large ones by one factor", () => {
-    expect(modelImageSize({ width: 1300, height: 885 })).toEqual({ width: 1300, height: 885 });
-    expect(modelImageSize({ width: 2560, height: 1600 })).toEqual({ width: 2449, height: 1531 });
-    expect(modelImageSize({ width: 3000, height: 1000 })).toEqual({ width: 2576, height: 858 });
+  // Expected sizes are from the reference implementation in the Anthropic docs
+  // ("How Claude resizes and pads images", vision-coordinates), high-resolution tier.
+  it.each([
+    [{ width: 1300, height: 885 }, { width: 1300, height: 885 }],
+    [{ width: 1295, height: 879 }, { width: 1295, height: 879 }],
+    [{ width: 1920, height: 1080 }, { width: 1920, height: 1080 }],
+    [{ width: 2560, height: 1600 }, { width: 2420, height: 1512 }],
+    [{ width: 2576, height: 1500 }, { width: 2520, height: 1467 }],
+    [{ width: 3000, height: 1000 }, { width: 2576, height: 859 }],
+    [{ width: 3840, height: 2160 }, { width: 2576, height: 1449 }],
+    [{ width: 1000, height: 3000 }, { width: 859, height: 2576 }],
+  ])("%o is shown as %o", (image, shown) => {
+    expect(modelImageSize(image)).toEqual(shown);
   });
 });

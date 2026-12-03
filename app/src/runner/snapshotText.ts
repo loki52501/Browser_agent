@@ -1,23 +1,50 @@
 import type { PageElement, PopupSummary, ScreenshotReason, Snapshot } from "../model/types";
 
 /**
- * Long edge and pixel count the model is shown; larger images are scaled down by the API.
- * Values are the documented high-resolution vision limits for the agent model
- * (claude-opus-5-5, as Opus 4.7 and later): 2576 px long edge, about 3.75 MP (2576 x 1456).
+ * The documented high-resolution vision tier of the agent model (claude-opus-5-5; Claude 4.7
+ * and later): each side, rounded up to whole 28-px patches, at most 2,576 px, and at most
+ * 4,784 visual tokens (one per 28 x 28 patch). Larger images are scaled down by the API.
  */
-export const MODEL_IMAGE_LIMITS = { maxEdge: 2576, maxPixels: 3_750_656 } as const;
+export const MODEL_IMAGE_LIMITS = { maxEdge: 2576, maxVisualTokens: 4784, patch: 28 } as const;
 
-/** Size of the image the model actually sees, after the API's one-factor downscale. */
+function fitsModel(w: number, h: number): boolean {
+  const { maxEdge, maxVisualTokens, patch } = MODEL_IMAGE_LIMITS;
+  return (
+    Math.ceil(w / patch) * patch <= maxEdge &&
+    Math.ceil(h / patch) * patch <= maxEdge &&
+    Math.ceil(w / patch) * Math.ceil(h / patch) <= maxVisualTokens
+  );
+}
+
+/** Round half to even, as the API does for the short edge. */
+function roundHalfEven(v: number): number {
+  const f = Math.floor(v);
+  if (v - f !== 0.5) return Math.round(v);
+  return f % 2 === 0 ? f : f + 1;
+}
+
+/**
+ * Size of the image the model actually sees (before its content-free bottom/right padding):
+ * the largest aspect-preserving size within MODEL_IMAGE_LIMITS. This follows the reference
+ * implementation in the Anthropic docs ("How Claude resizes and pads images").
+ */
 export function modelImageSize(image: { width: number; height: number }): { width: number; height: number } {
   const { width, height } = image;
-  if (width <= 0 || height <= 0) return { width, height };
-  const factor = Math.min(
-    1,
-    MODEL_IMAGE_LIMITS.maxEdge / Math.max(width, height),
-    Math.sqrt(MODEL_IMAGE_LIMITS.maxPixels / (width * height)),
-  );
-  if (factor >= 1) return { width, height };
-  return { width: Math.floor(width * factor), height: Math.floor(height * factor) };
+  if (width <= 0 || height <= 0 || fitsModel(width, height)) return { width, height };
+  if (height > width) {
+    const turned = modelImageSize({ width: height, height: width });
+    return { width: turned.height, height: turned.width };
+  }
+  const aspect = width / height;
+  const short = (long: number) => Math.max(roundHalfEven(long / aspect), 1);
+  let lo = 1;
+  let hi = width;
+  while (lo + 1 < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (fitsModel(mid, short(mid))) lo = mid;
+    else hi = mid;
+  }
+  return { width: lo, height: short(lo) };
 }
 
 const REASON_WORDS: Record<ScreenshotReason, string> = {

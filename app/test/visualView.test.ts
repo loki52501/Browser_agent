@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { GateDecisionRecord, StepOutcome } from "../src/model/types";
 import { clickWasCovered, resolveClickPoint, type ScreenshotStamp } from "../src/runner/visualView";
 
-// The model is shown a 2560 x 1600 screenshot as 2449 x 1531 (MODEL_IMAGE_LIMITS, Task 4).
+// The model is shown a 2560 x 1600 screenshot as 2420 x 1512 (MODEL_IMAGE_LIMITS).
 const stamp: ScreenshotStamp = {
   url: "https://x.test/p",
   actSeq: 3,
@@ -16,13 +16,13 @@ const STALE = "The page has changed since that screenshot. Call look again befor
 
 describe("resolveClickPoint", () => {
   it.each([
-    ["scales model-image pixels to page pixels", { x: 1225, y: 765 }, stamp, now, { ok: true, css: { x: 640, y: 400 } }],
+    ["scales model-image pixels to page pixels", { x: 1210, y: 756 }, stamp, now, { ok: true, css: { x: 640, y: 400 } }],
     ["keeps a point on a small screenshot", { x: 10, y: 10 }, { ...stamp, image: { width: 1280, height: 800 } }, now, { ok: true, css: { x: 10, y: 10 } }],
     ["no screenshot", { x: 1, y: 1 }, undefined, now, { ok: false, error: NO_SHOT }],
     ["acted since", { x: 1, y: 1 }, stamp, { url: "https://x.test/p", actSeq: 4 }, { ok: false, error: STALE }],
     ["address changed", { x: 1, y: 1 }, stamp, { url: "https://x.test/q", actSeq: 3 }, { ok: false, error: STALE }],
-    ["outside", { x: 2449, y: 10 }, stamp, now, { ok: false, error: "Point (2449, 10) is outside the screenshot (2449 x 1531)." }],
-    ["negative", { x: -1, y: 10 }, stamp, now, { ok: false, error: "Point (-1, 10) is outside the screenshot (2449 x 1531)." }],
+    ["outside", { x: 2420, y: 10 }, stamp, now, { ok: false, error: "Point (2420, 10) is outside the screenshot (2420 x 1512)." }],
+    ["negative", { x: -1, y: 10 }, stamp, now, { ok: false, error: "Point (-1, 10) is outside the screenshot (2420 x 1512)." }],
   ])("%s", (_l, p, s, n, want) => {
     expect(resolveClickPoint(p, s as ScreenshotStamp | undefined, n)).toEqual(want);
   });
