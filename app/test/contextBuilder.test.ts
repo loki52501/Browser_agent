@@ -204,6 +204,30 @@ describe("runner tool definitions", () => {
     expect(DEFAULT_SYSTEM_PROMPT).toContain("toolCallId");
     expect(DEFAULT_SYSTEM_PROMPT).toContain("finish");
   });
+
+  it("act offers click_at and a scroll target", () => {
+    const act = RUNNER_TOOLS.find((t) => t.name === "act")!;
+    const steps = (act.inputSchema as any).properties.steps.items.anyOf as any[];
+    const clickAt = steps.find((s) => s.properties.action.const === "click_at");
+    expect(clickAt.required).toEqual(["action", "x", "y", "describe"]);
+    expect(clickAt.additionalProperties).toBe(false);
+    expect(clickAt.properties.x).toMatchObject({ type: "number", minimum: 0 });
+    expect(clickAt.properties.y).toMatchObject({ type: "number", minimum: 0 });
+    expect(clickAt.properties.describe).toMatchObject({ type: "string", minLength: 3 });
+    const scroll = steps.find((s) => s.properties.action.const === "scroll");
+    expect(scroll.required).toEqual(["action", "direction"]);
+    expect(scroll.properties.target.anyOf).toHaveLength(2);
+    for (const t of scroll.properties.target.anyOf) expect(t.additionalProperties).toBe(false);
+    expect(DEFAULT_SYSTEM_PROMPT).toContain("click_at works only against the newest screenshot");
+    expect(DEFAULT_SYSTEM_PROMPT).toContain(
+      "9. When a look shows a pop-up, read it first; close it with its close button to get back to the page. When the screenshot shows something the text does not (seat maps, canvases, embedded frames), trust the screenshot: use `scroll` with a `target` to scroll the area you see, and `click_at` with the screenshot's pixel coordinates and a short `describe` only when there is no named element to click. click_at works only against the newest screenshot; after any action, look again first."
+    );
+    const look = RUNNER_TOOLS.find((t) => t.name === "look")!;
+    expect(look.description).toContain(
+      "Open pop-ups are listed first. A screenshot is added automatically when the page shows something its text cannot (a pop-up, a canvas, an embedded frame, or a covered click)."
+    );
+    expect(act.description).toContain("click_at");
+  });
 });
 
 describe("contextBuilder", () => {
@@ -442,7 +466,9 @@ describe("contextBuilder", () => {
     expect(unconstrained.estimatedTokens).toBeGreaterThan(3_500);
 
     // Tighter budget forces collapsing full turns progressively
-    const tightBudget = 2_400;
+    // Measured above the fixed front (system prompt + tools), so prompt growth keeps the same room for turns.
+    const front = estimateTokens({ systemBlocks: unconstrained.systemBlocks, tools: unconstrained.tools });
+    const tightBudget = front + 400;
     const constrained = buildLlmContext({
       goal: cp.goal,
       checkpoint: cp,

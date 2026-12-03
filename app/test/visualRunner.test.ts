@@ -247,6 +247,39 @@ describe("runner: click_at against the newest screenshot only", () => {
     expect(actCall.resultText).toContain("Call look first");
   });
 
+  it("a point scroll after any step since the screenshot is refused", async () => {
+    const { store, engine, llm, runner } = setup();
+    llm.queueJsonData({ scope: "lookup", confident: true });
+    llm.queueToolCall("look", { includeScreenshot: true });
+    llm.queueToolCall("act", { steps: [{ action: "scroll", direction: "down" }] });
+    llm.queueToolCall("act", { steps: [{ action: "scroll", direction: "down", target: { x: 10, y: 10 } }] });
+    queueFinish(llm);
+
+    const taskId = await startTask(runner, "Which seats are free at 4:45p?");
+    await runner.waitForIdle();
+
+    expect(engine.ran).toEqual([{ action: "scroll", direction: "down" }]);
+    const lastAct = (await toolCalls(store, taskId, "act")).at(-1)!;
+    expect(lastAct.isError).toBe(true);
+    expect(lastAct.resultText).toContain("Call look again before a point scroll");
+  });
+
+  it("a named scroll target reaches the engine unchanged without a screenshot", async () => {
+    const { engine, llm, runner } = setup();
+    llm.queueJsonData({ scope: "lookup", confident: true });
+    llm.queueToolCall("act", {
+      steps: [{ action: "scroll", direction: "down", target: { role: "dialog", name: "Seat map" } }],
+    });
+    queueFinish(llm);
+
+    await startTask(runner, "Which seats are free at 4:45p?");
+    await runner.waitForIdle();
+
+    expect(engine.ran).toEqual([
+      { action: "scroll", direction: "down", target: { role: "dialog", name: "Seat map" } },
+    ]);
+  });
+
   it("click_at on an unreadable spot runs in a look-up task", async () => {
     const { store, engine, llm, runner } = setup();
     llm.queueJsonData({ scope: "lookup", confident: true });
