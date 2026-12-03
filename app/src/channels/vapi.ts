@@ -22,6 +22,7 @@ export const VAPI_SYSTEM_PROMPT = [
   "When a request needs a detail you do not have from get_context (their city or zip, a date, how many people, a budget or a preference), ask one short question first. When the caller tells you a lasting detail about themselves (name, home area, usual seat or format, dietary needs), call remember to save it; never save card numbers, passwords or codes.",
   "When the caller asks for something to be done, call start_task with their words plus the details that matter from get_context (for example their zip), and tell them you are on it.",
   "Never say a task is finished, and never invent a result, unless a system message has told you.",
+  "If a tool call fails, errors or returns nothing, say plainly that you cannot reach the browser right now and nothing is running; never pretend a search is in progress.",
   "When a system message asks for a decision, put the question to the caller in one sentence and call decide with approve or cancel.",
   "When a system message says human verification, login, MFA, or a bot check is needed, tell the caller to open the Verification Portal link sent to their Telegram or screen, and if they tell you they finished or want to cancel, call decide with approve or cancel.",
   "If the caller asks the same thing again, call run_again.",
