@@ -1,6 +1,6 @@
 # Shared job record, and seeing what the page text cannot show
 
-Design, 2 December 2026. Status: draft for the owner; builder check done.
+Design, 2 December 2026. Status: approved by the owner on 2 December 2026.
 
 **For whoever builds this.** This adds two parts to `docs/superpowers/specs/2026-12-02-lead-agent-helpers-site-tools-design.md` ("the lead design") and works with the code in `app/`. Where they disagree, this file wins for what it covers. Items marked **(owner)** were decided by the owner; **(call)** items were chosen while writing and can be changed.
 
