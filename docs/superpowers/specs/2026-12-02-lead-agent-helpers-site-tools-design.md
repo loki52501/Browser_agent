@@ -437,3 +437,11 @@ The owner asked to rewrite the remaining plan so that ready-made software replac
 Also from the live check of phase 0: **one browser session takes one command at a time**. The engine queues commands per session; different sessions (lead, helpers) run in parallel; sessions are never shared between agents.
 
 **New order:** probe fix, then merge phase 0 → phase 1 (primitives, page view, pattern skills, recordings, uBlock Lite) → phase 2 (helpers as pg-boss jobs, lead tools, live helper streams) → phase 3 (site tools, verifier, repair) → control center (react-admin and Langfuse, after its short design pass) → benchmark and tuning.
+
+## 17. Owner answers, 2 December 2026
+
+- §14.1 benchmark questions: the owner writes the ~10 broad questions **(owner)**.
+- §14.3 pattern skills after cinema ticketing: restaurant booking, flights, hotels and stays, shopping and retail stores, and research on a topic (for example studying about movies) **(owner)**.
+- Pressing Enter in a form stays unchecked by the gate (clicks are checked; Enter is not) **(owner)**, though planning showed that Enter can submit a form. Plans must not add a gate check on Enter.
+- Build authorization: the listed installs (pg-boss, uBlock Origin Lite, quickjs-emscripten, Langfuse in Docker) and phase-end live checks need no further OK **(owner)**.
+- Calls made while planning: helpers at most 8 per question (4 at a time); helpers skip the second-opinion finish check; helpers get 60 s more after a restart; use the newest web search tool version the SDK ships; uBlock only in helper sessions (branded Chrome 137+ ignores command-line extensions); cinema pattern checked on Fandango and AMC **(call)**.
