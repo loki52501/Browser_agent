@@ -16,6 +16,19 @@ export interface PageElement {
   ref: string;
   role: string;
   name: string;
+  /** Set only while a pop-up is open: inside the pop-up, or on the page behind it. */
+  scope?: "popup" | "behind";
+}
+
+/** Why a screenshot was added to a look. */
+export type ScreenshotReason = "asked" | "popup-open" | "drawn-content" | "sparse-text" | "click-covered";
+
+/** An open pop-up as shown to the agent. */
+export interface PopupSummary {
+  label: string;
+  coverage: number;
+  scrollable: boolean;
+  closeName: string | null;
 }
 
 /** Observed page state returned by the browser engine after redaction. */
@@ -28,6 +41,12 @@ export interface Snapshot {
   screenshotBase64?: string;
   hasSensitiveValue?: boolean;
   redactedFields?: string[];
+  popups?: PopupSummary[];
+  screenshotReasons?: ScreenshotReason[];
+  /** CSS px at snapshot time. */
+  viewport?: { width: number; height: number };
+  /** PNG px of the screenshot taken. */
+  screenshotSize?: { width: number; height: number };
 }
 
 /** Execution result for a single browser step. */
