@@ -249,6 +249,78 @@ describe("verifyTaskCompletion (§6 two-stage completion verifier)", () => {
     expect(llm.jsonRequests).toHaveLength(1);
   });
 
+  it("does not demand an approval when the goal only forbids buying (\"Do not buy anything\")", async () => {
+    const llm = new FakeLlm().queueJsonData<CompletionVerdict>({ verdict: "met", reason: "ok" });
+    const goal = "Check seat availability at two theaters and tell me the best option. Do not buy anything.";
+    const task = makeTask({
+      goal,
+      checkpoint: {
+        goal,
+        criteria: ["Check seats at 2-3 theaters; recommend the best; do not buy"],
+        checked: [],
+        next: "",
+        inflightStep: null,
+        finishRejections: 0,
+      },
+    });
+    const result = await verifyTaskCompletion({
+      task,
+      claim: {
+        status: "done",
+        summary: "Bay Street is nearly sold out.",
+        evidence: [{ criterion: "Check seats at 2-3 theaters; recommend the best; do not buy", toolCallId: "tc-look-1", quote: "Price: $129.00" }],
+      },
+      toolCalls: [makeToolCall()],
+      approvals: [],
+      llm,
+    });
+    expect(result).toMatchObject({ accepted: true });
+  });
+
+  it("does not demand an approval for a look-up task even when its goal mentions an order", async () => {
+    const llm = new FakeLlm().queueJsonData<CompletionVerdict>({ verdict: "met", reason: "ok" });
+    const task = makeTask({ goal: "Find out how to order tickets for the 8pm show", scope: "lookup" });
+    const result = await verifyTaskCompletion({
+      task,
+      claim: {
+        status: "done",
+        summary: "Tickets are ordered on Fandango.",
+        evidence: [{ criterion: "Price for Grade-A cricket bat is confirmed on the product page", toolCallId: "tc-look-1", quote: "Price: $129.00" }],
+      },
+      toolCalls: [makeToolCall()],
+      approvals: [],
+      llm,
+    });
+    expect(result).toMatchObject({ accepted: true });
+  });
+
+  it("accepts screenshot evidence citing an observe that had a screenshot, and rejects one without", async () => {
+    const criterion = "Price for Grade-A cricket bat is confirmed on the product page";
+    const claim: FinishClaim = {
+      status: "done",
+      summary: "Front row free at 4:45p.",
+      evidence: [{ criterion, toolCallId: "[toolCallId: tc-look-1]", quote: "blue free seats in the front row of the 4:45p map", source: "screenshot" }],
+    };
+    const withShot = await verifyTaskCompletion({
+      task: makeTask(),
+      claim,
+      toolCalls: [makeToolCall({ toolName: "observe", screenshotPath: "shots/t1.png" })],
+      approvals: [],
+      llm: new FakeLlm().queueJsonData<CompletionVerdict>({ verdict: "met", reason: "ok" }),
+    });
+    expect(withShot).toMatchObject({ accepted: true });
+
+    const withoutShot = await verifyTaskCompletion({
+      task: makeTask(),
+      claim,
+      toolCalls: [makeToolCall({ toolName: "observe", screenshotPath: null })],
+      approvals: [],
+      llm: new FakeLlm(),
+    });
+    expect(withoutShot).toMatchObject({ accepted: false });
+    expect((withoutShot as { rejectionReason?: string }).rejectionReason).toContain("had a screenshot");
+  });
+
   it("rejects payment/order goal without a used approval and a subsequent look", async () => {
     const llm = new FakeLlm();
     const orderTask = makeTask({

@@ -12,6 +12,15 @@ import { isObserveTool } from "./primitives/toolNames";
 const GATED_INTENT_PATTERN =
   /\b(pay|order|purchase|buy|checkout|send|submit)\b/i;
 
+/** "do not buy anything", "without buying", "never pay": intents the owner ruled out. */
+const NEGATED_INTENT_PATTERN =
+  /\b(do\s+not|don'?t|dont|never|without|not\s+to|no\s+need\s+to)\s+(\w+\s+){0,2}?(pay(ing)?|order(ing)?|purchas(e|ing)|buy(ing)?|checkout|check\s+out|send(ing)?|submit(ting)?|book(ing)?)\b/gi;
+
+/** True when the text asks for a gated action, ignoring the ones it rules out. */
+function asksForGatedAction(text: string): boolean {
+  return GATED_INTENT_PATTERN.test(text.replace(NEGATED_INTENT_PATTERN, " "));
+}
+
 const COMPLETION_VERDICT_SCHEMA: Record<string, unknown> = {
   type: "object",
   additionalProperties: false,
@@ -251,9 +260,10 @@ function runCodeChecks(
       return evidenceError;
     }
 
+    // A look-up task never commits anything, so it needs no used approval to be done.
     const involvesGatedAction =
-      GATED_INTENT_PATTERN.test(task.goal) ||
-      criteria.some((c) => GATED_INTENT_PATTERN.test(c));
+      task.scope !== "lookup" &&
+      (asksForGatedAction(task.goal) || criteria.some((c) => asksForGatedAction(c)));
 
     if (
       involvesGatedAction &&
