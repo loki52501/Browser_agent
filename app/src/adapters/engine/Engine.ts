@@ -1,4 +1,5 @@
 import type { PageFacts, Snapshot, Step, StepOutcome, TargetFacts } from "../../model/types";
+import type { ViewFacts } from "./pageView";
 
 /** Options for capturing a browser page snapshot. */
 export type SnapshotOptions = {
@@ -46,4 +47,6 @@ export interface Engine {
   probeTarget?(step: Step, opts?: ProbeOptions): Promise<ProbeResult<TargetFacts>>;
   /** pageFacts with the reason when it has no answer. */
   probePage?(opts?: ProbeOptions): Promise<ProbeResult<PageFacts>>;
+  /** Open pop-ups and visual signals of the page as shown, with the reason when it has no answer. */
+  probeView?(opts?: ProbeOptions): Promise<ProbeResult<ViewFacts>>;
 }

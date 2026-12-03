@@ -38,6 +38,242 @@ const AD_HELPER = `
   }
 `;
 
+/** Elements a person can operate: the target probe's control list, also counted by the view probe. */
+const CONTROL_SELECTOR =
+  "a[href],button,input,select,textarea,summary,[role=button],[role=link],[role=tab],[role=checkbox],[role=radio],[role=switch],[role=option],[role=spinbutton],[role=menuitem]";
+
+/** What counts as an open pop-up, and how much of it the view probe reports. */
+export const POPUP_RULES = {
+  /** A dialog-like element must cover at least this share of the viewport. */
+  dialogMinShare: 0.05,
+  /** A fixed or sticky panel must cover at least this share of the viewport. */
+  panelMinShare: 1 / 3,
+  maxPopups: 2,
+  textCap: 1500,
+} as const;
+
+/** How many elements of body the panel scan looks at. */
+const PANEL_SCAN_LIMIT = 4000;
+
+/**
+ * JS source: helpers plus `function openPopups() -> Element[]` (topmost first),
+ * shared by the view and scroll probes. Also defines `visRect(e)` (the part of e's box
+ * inside the viewport, or null) and `isShown(e)`.
+ */
+export const POPUP_HELPER = `
+  var POPUP_RULES = ${JSON.stringify(POPUP_RULES)};
+  function visRect(e) {
+    var r = e.getBoundingClientRect();
+    var vw = window.innerWidth || document.documentElement.clientWidth;
+    var vh = window.innerHeight || document.documentElement.clientHeight;
+    var x1 = Math.max(0, r.left), y1 = Math.max(0, r.top);
+    var x2 = Math.min(vw, r.right), y2 = Math.min(vh, r.bottom);
+    if (x2 <= x1 || y2 <= y1) return null;
+    return { x: x1, y: y1, width: x2 - x1, height: y2 - y1 };
+  }
+  function isShown(e) {
+    if (e.hidden) return false;
+    for (var n = e; n && n.nodeType === 1; n = n.parentElement) {
+      var cs = getComputedStyle(n);
+      if (cs.display === "none") return false;
+      if (n === e && (cs.visibility === "hidden" || cs.visibility === "collapse")) return false;
+      if (Number(cs.opacity) === 0) return false;
+    }
+    return true;
+  }
+  function openPopups() {
+    var vw = window.innerWidth || document.documentElement.clientWidth;
+    var vh = window.innerHeight || document.documentElement.clientHeight;
+    var vArea = Math.max(1, vw * vh);
+    var cands = [];
+    function share(e) { var b = visRect(e); return b ? (b.width * b.height) / vArea : 0; }
+    var dialogs = document.querySelectorAll("dialog[open],[role=dialog],[role=alertdialog],[aria-modal=true]");
+    for (var i = 0; i < dialogs.length; i++) {
+      var d = dialogs[i];
+      if (cands.indexOf(d) < 0 && share(d) >= POPUP_RULES.dialogMinShare && isShown(d)) cands.push(d);
+    }
+    var all = document.body ? document.body.getElementsByTagName("*") : [];
+    var limit = Math.min(all.length, ${PANEL_SCAN_LIMIT});
+    for (var j = 0; j < limit; j++) {
+      var e = all[j];
+      if (cands.indexOf(e) >= 0) continue;
+      var pos = getComputedStyle(e).position;
+      if (pos !== "fixed" && pos !== "sticky") continue;
+      if (share(e) < POPUP_RULES.panelMinShare || !isShown(e)) continue;
+      // An empty backdrop is not a pop-up: it needs text or a control.
+      if (!String(e.innerText || "").trim() && !e.querySelector(${JSON.stringify(CONTROL_SELECTOR)})) continue;
+      cands.push(e);
+    }
+    var outer = cands.filter(function (c) {
+      for (var k = 0; k < cands.length; k++) if (cands[k] !== c && cands[k].contains(c)) return false;
+      return true;
+    });
+    var scored = outer.map(function (c) {
+      var b = visRect(c);
+      var hit = b ? document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2) : null;
+      return { el: c, top: hit && (hit === c || c.contains(hit)) ? 1 : 0 };
+    });
+    scored.sort(function (a, b) {
+      if (a.top !== b.top) return b.top - a.top;
+      // Ties: later in the document is drawn on top.
+      return a.el.compareDocumentPosition(b.el) & Node.DOCUMENT_POSITION_FOLLOWING ? 1 : -1;
+    });
+    return scored.slice(0, POPUP_RULES.maxPopups).map(function (s) { return s.el; });
+  }
+`;
+
+/**
+ * The view probe: marks each open pop-up with data-agent-popup="<token>-<i>" and returns
+ * JSON ViewFacts (viewport, pop-ups topmost first, visual signals in the focus box).
+ */
+export function buildViewProbe(token: string): string {
+  return `(function () {
+  var TOKEN = ${JSON.stringify(token)};
+  var CONTROLS = ${JSON.stringify(CONTROL_SELECTOR)};
+  ${AD_HELPER}
+  ${POPUP_HELPER}
+  var vw = window.innerWidth || document.documentElement.clientWidth;
+  var vh = window.innerHeight || document.documentElement.clientHeight;
+  var vArea = vw * vh;
+  var old = document.querySelectorAll("[data-agent-popup]");
+  for (var o = 0; o < old.length; o++) old[o].removeAttribute("data-agent-popup");
+  function rnd(n) { return Math.round(n); }
+  function overlap(a, b) {
+    var x1 = Math.max(a.x, b.x), y1 = Math.max(a.y, b.y);
+    var x2 = Math.min(a.x + a.width, b.x + b.width), y2 = Math.min(a.y + a.height, b.y + b.height);
+    return x2 > x1 && y2 > y1 ? (x2 - x1) * (y2 - y1) : 0;
+  }
+  function textOf(e) {
+    return String(e.innerText || e.textContent || "").replace(/[ \\t\\u00a0]+/g, " ").replace(/ *\\n[\\s]*/g, "\\n").trim();
+  }
+  function nameOf(e) {
+    return String(e.getAttribute("aria-label") || e.innerText || e.textContent || "").replace(/\\s+/g, " ").trim();
+  }
+  function labelOf(e) {
+    var a = (e.getAttribute("aria-label") || "").trim();
+    if (a) return a;
+    var ids = (e.getAttribute("aria-labelledby") || "").trim();
+    if (ids) {
+      var parts = ids.split(/\\s+/).map(function (id) { var n = document.getElementById(id); return n ? nameOf(n) : ""; }).filter(Boolean);
+      if (parts.length) return parts.join(" ");
+    }
+    var h = e.querySelector("h1,h2,h3,h4,h5,h6,[role=heading]");
+    if (h && nameOf(h)) return nameOf(h);
+    return e.tagName.toLowerCase() + (e.id ? "#" + e.id : "");
+  }
+  function scrolls(e) {
+    if (e.scrollHeight <= e.clientHeight + 4) return false;
+    return /^(auto|scroll|overlay)$/.test(getComputedStyle(e).overflowY);
+  }
+  function isScrollable(e) {
+    if (scrolls(e)) return true;
+    var all = e.getElementsByTagName("*");
+    for (var i = 0; i < all.length && i < 4000; i++) if (scrolls(all[i])) return true;
+    return false;
+  }
+  var CLOSE_RE = /^(close|dismiss|x)\\b|^[\\u00d7\\u2715]|\\bclose\\b/i;
+  function closeNameOf(e) {
+    var btns = e.querySelectorAll("button,[role=button],a");
+    for (var i = 0; i < btns.length; i++) {
+      var n = nameOf(btns[i]);
+      if (n && CLOSE_RE.test(n)) return n;
+    }
+    return null;
+  }
+  var els = openPopups();
+  var popups = [], popupEls = [];
+  for (var p = 0; p < els.length; p++) {
+    var el = els[p], b = visRect(el);
+    if (!b) continue;
+    var mark = TOKEN + "-" + p;
+    el.setAttribute("data-agent-popup", mark);
+    popupEls.push(el);
+    popups.push({
+      label: labelOf(el).slice(0, 200),
+      coverage: Math.round((b.width * b.height / vArea) * 1000) / 1000,
+      scrollable: isScrollable(el),
+      closeName: closeNameOf(el),
+      marker: '[data-agent-popup="' + mark + '"]',
+      box: { x: rnd(b.x), y: rnd(b.y), width: rnd(b.width), height: rnd(b.height) },
+      text: textOf(el).slice(0, POPUP_RULES.textCap),
+    });
+  }
+  var focus = popups.length ? popups[0].box : { x: 0, y: 0, width: vw, height: vh };
+  var focusArea = focus.width * focus.height;
+  // With a pop-up open, the page behind it lies under the focus box but is not seen.
+  var focusEl = popupEls.length ? popupEls[0] : null;
+  function inFocus(e) {
+    if (focusEl && !focusEl.contains(e)) return 0;
+    var r = e.getBoundingClientRect();
+    return overlap({ x: r.left, y: r.top, width: r.width, height: r.height }, focus);
+  }
+  var canvasArea = 0;
+  var canvases = document.getElementsByTagName("canvas");
+  for (var c = 0; c < canvases.length; c++) {
+    var cr = canvases[c].getBoundingClientRect();
+    if (cr.width < 100 || cr.height < 100) continue;
+    var vis = visRect(canvases[c]);
+    if (!vis || !(inFocus(canvases[c]) > 0) || !isShown(canvases[c])) continue;
+    canvasArea += overlap(vis, focus);
+  }
+  var largeSvgs = 0;
+  var svgs = document.getElementsByTagName("svg");
+  for (var s = 0; s < svgs.length; s++) {
+    var sr = svgs[s].getBoundingClientRect();
+    if (sr.width < 200 || sr.height < 200) continue;
+    if (inFocus(svgs[s]) > 0 && visRect(svgs[s]) && isShown(svgs[s])) largeSvgs++;
+  }
+  var AD_LABEL = /advertisement/i;
+  function frameIsAd(f) {
+    if (AD_LABEL.test(f.getAttribute("title") || "") || AD_LABEL.test(f.getAttribute("aria-label") || "")) return true;
+    for (var n = f; n && n.nodeType === 1; n = n.parentElement) if (isAd(n)) return true;
+    return false;
+  }
+  var opaqueFrames = 0;
+  var frames = document.getElementsByTagName("iframe");
+  for (var f = 0; f < frames.length; f++) {
+    var fr = frames[f], frr = fr.getBoundingClientRect();
+    if (frr.width < 200 || frr.height < 150) continue;
+    if (!(inFocus(fr) > 0) || !visRect(fr) || !isShown(fr) || frameIsAd(fr)) continue;
+    var doc = null;
+    try { doc = fr.contentDocument; } catch (e) { doc = null; }
+    var ftext = doc && doc.body ? String(doc.body.innerText || doc.body.textContent || "").trim() : "";
+    if (!doc || ftext.length < 20) opaqueFrames++;
+  }
+  var textChars = 0;
+  if (document.body) {
+    var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    var node, seen = 0;
+    while ((node = walker.nextNode()) && seen < 5000) {
+      seen++;
+      var t = String(node.nodeValue || "").trim();
+      if (!t) continue;
+      var par = node.parentElement;
+      if (!par || /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/.test(par.tagName)) continue;
+      if (inFocus(par) > 0 && getComputedStyle(par).visibility === "visible") textChars += t.length;
+    }
+  }
+  var controls = 0;
+  var ctl = document.querySelectorAll(CONTROLS);
+  for (var k = 0; k < ctl.length; k++) {
+    if (inFocus(ctl[k]) > 0 && visRect(ctl[k]) && getComputedStyle(ctl[k]).visibility === "visible") controls++;
+  }
+  return JSON.stringify({
+    viewport: { width: vw, height: vh },
+    popups: popups,
+    visual: {
+      viewportArea: rnd(vArea),
+      focusArea: rnd(focusArea),
+      textChars: textChars,
+      controls: controls,
+      canvasArea: rnd(canvasArea),
+      largeSvgs: largeSvgs,
+      opaqueFrames: opaqueFrames,
+    },
+  });
+})()`;
+}
+
 /** Build the target probe for the element under viewport point (x, y). */
 export function buildTargetProbe(x: number, y: number, name: string): string {
   return `(function () {
@@ -63,7 +299,7 @@ export function buildTargetProbe(x: number, y: number, name: string): string {
   if (el.tagName === "IFRAME") {
     out.kind = "frame";
   }
-  var control = el.closest("a[href],button,input,select,textarea,summary,[role=button],[role=link],[role=tab],[role=checkbox],[role=radio],[role=switch],[role=option],[role=spinbutton],[role=menuitem]") || (function () {
+  var control = el.closest(${JSON.stringify(CONTROL_SELECTOR)}) || (function () {
     var SKIP = /^(main|region|dialog|alertdialog|document|presentation|none|navigation|banner|contentinfo|complementary|article|form|group|list|listitem|row|table|grid|application|generic)$/;
     for (var n = el; n && n.nodeType === 1; n = n.parentElement) {
       var rr = (n.getAttribute("role") || "").toLowerCase();

@@ -1,0 +1,142 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Seat preview - fixture</title>
+<style>
+  body { margin: 0; font-family: sans-serif; min-height: 3000px; }
+  main { padding: 16px 40px; }
+  .row { margin: 8px 0; }
+  .filler { max-width: 900px; color: #444; }
+  #seat-map-preview-modal { position: fixed; top: 20px; left: 160px; right: 160px; bottom: 20px; background: #fff; border: 1px solid #888; box-shadow: 0 4px 30px rgba(0,0,0,.4); }
+  #seat-map-preview-modal:not([hidden]) { display: flex; flex-direction: column; }
+  #seat-map-preview-modal header { display: flex; justify-content: space-between; align-items: center; padding: 0 16px; border-bottom: 1px solid #ddd; flex: 0 0 auto; }
+  .preview-body { position: relative; flex: 1 1 auto; overflow-y: auto; }
+  .card { height: 520px; box-sizing: border-box; padding: 12px 16px; border-bottom: 1px solid #eee; }
+  .card canvas { display: block; margin-top: 8px; border: 1px solid #ccc; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Avengers: Doomsday showtimes</h1>
+  <section aria-label="AMC Example 16">
+    <h2>AMC Example 16</h2>
+    <div class="row"><span>12:15a</span> <button type="button" class="check" data-time="12:15a">Check Seats</button></div>
+    <div class="row"><span>1:00p</span> <button type="button" class="check" data-time="1:00p">Check Seats</button></div>
+    <div class="row"><span>4:45p</span> <button type="button" class="check" data-time="4:45p">Check Seats</button></div>
+  </section>
+  <section class="filler">
+    <p>Avengers: Doomsday brings the heroes of the multiverse together against their greatest threat yet. Showtimes listed here are for the selected theater and date; prices and seat availability may change at any time, and online ticketing fees may apply to each ticket purchased through this site.</p>
+    <p>Accessibility: this auditorium offers wheelchair spaces, companion seats, assistive listening devices and closed captioning devices. Ask a team member at the box office for help with any accessibility need, or call the theater directly before your visit to reserve a device in advance.</p>
+    <p>Concessions: reserve your snacks with your tickets and pick them up at the express counter. Outside food and drink are not permitted. Refills on large popcorn and large fountain drinks are available on the day of purchase only, for members of the loyalty program, at participating locations.</p>
+    <p>Policies: all seats are reserved. Please arrive early to find your seat before the previews begin. Children under six are not admitted to R-rated films after six in the evening. Tickets are non-refundable within two hours of showtime, except where the law requires otherwise, and exchanges depend on availability.</p>
+    <p>Parking: the theater shares a garage with the shopping centre. Validate your parking ticket at the box office for three free hours. Electric vehicle charging is available on level two. Ride-share pick-up and drop-off is at the north entrance, next to the main doors and the bicycle racks.</p>
+    <p>Premium formats: IMAX, Dolby Cinema and RealD 3D showings carry an extra charge shown at checkout. Recliner seating is available in every auditorium. Some showings are open caption, marked with a CC label next to the time. Discount Tuesdays apply to members, and matinee prices apply before four in the afternoon.</p>
+    <p>Gift cards can be used for tickets and concessions, online and at the box office. Balances never expire. Lost or stolen cards cannot be replaced unless they were registered to an account. Group sales and private screenings for parties of twenty or more can be booked through the theater's events team by email.</p>
+    <p>Safety and conduct: bags may be checked at the entrance. Recording any part of a film is prohibited and may lead to removal from the theater without a refund. Please silence phones before the feature begins, and keep conversation to a minimum so that every guest can enjoy the show. Thank you for choosing this theater.</p>
+    <p>Trailers and run time: the listed run time covers the feature only. Previews and advertisements usually run for about twenty minutes before the film begins. Doors open thirty minutes before each showtime, and late seating is available for most showings unless the auditorium is full.</p>
+  </section>
+  <iframe aria-label="Advertisement" width="300" height="250" srcdoc="<p>ad</p>"></iframe>
+</main>
+<aside id="seat-map-preview-modal" aria-modal="true" aria-label="AMC Example 16" hidden>
+  <header><h2>AMC Example 16</h2><button type="button" aria-label="Close">&times;</button></header>
+  <div class="preview-body">
+    <section class="card" data-time="12:15a">
+      <h3>Avengers: Doomsday (2026)</h3><div class="time">12:15a</div>
+      <button type="button" class="buy">Buy Tickets</button> <button type="button" class="preview">Preview</button>
+      <canvas width="420" height="260"></canvas>
+    </section>
+    <section class="card" data-time="1:00p">
+      <h3>Avengers: Doomsday (2026)</h3><div class="time">1:00p</div>
+      <button type="button" class="buy">Buy Tickets</button> <button type="button" class="preview">Preview</button>
+      <canvas width="420" height="260"></canvas>
+    </section>
+    <section class="card" data-time="4:45p">
+      <h3>Avengers: Doomsday (2026)</h3><div class="time">4:45p</div>
+      <button type="button" class="buy">Buy Tickets</button> <button type="button" class="preview">Preview</button>
+      <canvas width="420" height="260"></canvas>
+    </section>
+  </div>
+</aside>
+<script>
+(function () {
+  var ROWS = ["A", "B", "C", "D", "E", "F"];
+  var FREE = { "12:15a": ["A1", "A2", "A3", "A4"], "1:00p": [], "4:45p": ["C3", "C4", "C5"] };
+  var SEAT = 24, PITCH_X = 36, PITCH_Y = 34, X0 = 30, Y0 = 40;
+  var aside = document.getElementById("seat-map-preview-modal");
+  var body = aside.querySelector(".preview-body");
+  window.__seatClicks = [];
+
+  function seatOrigin(seat) {
+    var r = ROWS.indexOf(seat.charAt(0)), n = Number(seat.slice(1));
+    return { x: X0 + (n - 1) * PITCH_X, y: Y0 + r * PITCH_Y };
+  }
+
+  function draw(card) {
+    var time = card.getAttribute("data-time");
+    var ctx = card.querySelector("canvas").getContext("2d");
+    ctx.font = "14px sans-serif";
+    ctx.fillStyle = "#222";
+    ctx.fillText("SCREEN", 180, 20);
+    for (var r = 0; r < ROWS.length; r++) {
+      for (var n = 1; n <= 10; n++) {
+        var seat = ROWS[r] + n, o = seatOrigin(seat);
+        if (FREE[time].indexOf(seat) >= 0) {
+          ctx.fillStyle = "#3b82f6";
+          ctx.fillRect(o.x, o.y, SEAT, SEAT);
+        } else {
+          ctx.strokeStyle = "#9ca3af";
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(o.x + 4, o.y + 4); ctx.lineTo(o.x + SEAT - 4, o.y + SEAT - 4);
+          ctx.moveTo(o.x + SEAT - 4, o.y + 4); ctx.lineTo(o.x + 4, o.y + SEAT - 4);
+          ctx.stroke();
+        }
+      }
+    }
+  }
+
+  var cards = aside.querySelectorAll(".card");
+  for (var i = 0; i < cards.length; i++) {
+    (function (card) {
+      var time = card.getAttribute("data-time");
+      draw(card);
+      card.querySelector(".buy").addEventListener("click", function () {
+        location.hash = "buy-" + time.replace(/[^0-9a-z]/gi, "-");
+      });
+      var canvas = card.querySelector("canvas");
+      canvas.addEventListener("click", function (ev) {
+        var rect = canvas.getBoundingClientRect();
+        var x = (ev.clientX - rect.left) * (canvas.width / rect.width);
+        var y = (ev.clientY - rect.top) * (canvas.height / rect.height);
+        for (var r = 0; r < ROWS.length; r++) {
+          for (var n = 1; n <= 10; n++) {
+            var seat = ROWS[r] + n, o = seatOrigin(seat);
+            if (x >= o.x && x < o.x + SEAT && y >= o.y && y < o.y + SEAT) {
+              window.__seatClicks.push(time + " " + seat);
+              return;
+            }
+          }
+        }
+      });
+    })(cards[i]);
+  }
+
+  var checks = document.querySelectorAll("button.check");
+  for (var j = 0; j < checks.length; j++) {
+    checks[j].addEventListener("click", function () { aside.hidden = false; });
+  }
+  aside.querySelector('button[aria-label="Close"]').addEventListener("click", function () { aside.hidden = true; });
+
+  /** Scrolls the card for `time` to the centre of the panel; returns the seat centre in viewport CSS px. */
+  window.seatPoint = function (time, seat) {
+    var card = aside.querySelector('.card[data-time="' + time + '"]');
+    body.scrollTop = card.offsetTop - (body.clientHeight - card.offsetHeight) / 2;
+    var canvas = card.querySelector("canvas");
+    var rect = canvas.getBoundingClientRect();
+    var o = seatOrigin(seat);
+    return {
+      x: rect.left + (o.x + SEAT / 2) * (rect.width / canvas.width),
+      y: rect.top + (o.y + SEAT / 2) * (rect.height / canvas.height),
+    };
+  };
+})();
+</script>
+</body></html>

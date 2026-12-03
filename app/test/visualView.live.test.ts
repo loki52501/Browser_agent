@@ -1,0 +1,90 @@
+import fs from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { AgentBrowserEngine } from "../src/adapters/engine/agentBrowser";
+
+const FIX = path.resolve(__dirname, "fixtures/visual");
+
+describe.skipIf(!process.env.RUN_LIVE_BROWSER_TESTS)("visual view (live)", () => {
+  let engine: AgentBrowserEngine;
+  let profileDir: string;
+  let server: http.Server;
+  let base = "";
+
+  beforeAll(async () => {
+    server = http.createServer((req, res) => {
+      const name = path.basename(new URL(req.url ?? "/", "http://x").pathname);
+      const file = path.join(FIX, name);
+      if (name.endsWith(".html") && fs.existsSync(file)) {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(fs.readFileSync(file));
+      } else {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "visual-live-"));
+    engine = new AgentBrowserEngine({
+      allowedOrigin: "*",
+      chromePath: "",
+      profileDir,
+      session: `visual-live-${Date.now()}`,
+    });
+    await engine.start();
+  }, 60_000);
+
+  afterAll(async () => {
+    await engine.stop();
+    fs.rmSync(profileDir, { recursive: true, force: true });
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  const run = (args: string[]) =>
+    (engine as unknown as { run(a: string[]): Promise<{ code: number; stdout: string; stderr: string }> }).run(args);
+
+  /** Runs JS in the page and returns the unwrapped value as a string. */
+  async function evalJs(src: string): Promise<string> {
+    const res = await run(["eval", "-b", Buffer.from(src, "utf8").toString("base64")]);
+    if (res.code !== 0) throw new Error(`eval failed: ${res.stderr || res.stdout}`);
+    let v: unknown = JSON.parse(res.stdout.trim());
+    if (v && typeof v === "object" && "data" in (v as object)) v = (v as { data: unknown }).data;
+    return typeof v === "string" ? v : JSON.stringify(v);
+  }
+
+  /** Opens the fixture and opens the 4:45p seat preview. */
+  async function openPreview(): Promise<void> {
+    await engine.open(`${base}/seat-preview.html`);
+    const [o] = await engine.act([{ action: "click", role: "button", name: "Check Seats", nth: 2 }]);
+    expect(o).toMatchObject({ ok: true });
+  }
+
+  it("the fixture's page text before the panel is longer than the look's text cap", async () => {
+    await engine.open(`${base}/seat-preview.html`);
+    expect(Number(await evalJs("document.querySelector('main').innerText.length"))).toBeGreaterThan(2500);
+  }, 60_000);
+
+  it("lists no pop-up while the preview is closed", async () => {
+    await engine.open(`${base}/seat-preview.html`);
+    expect((await engine.probeView()).value!.popups).toEqual([]);
+  }, 60_000);
+
+  it("finds the open preview with its close button and own scrollbar", async () => {
+    await openPreview();
+    const v = (await engine.probeView()).value!;
+    expect(v.popups).toHaveLength(1);
+    expect(v.popups[0]).toMatchObject({ label: "AMC Example 16", scrollable: true, closeName: "Close" });
+    expect(v.popups[0].coverage).toBeGreaterThan(0.33);
+    expect(v.popups[0].text).toContain("Buy Tickets");
+    expect(v.visual.canvasArea).toBeGreaterThan(0);
+  }, 60_000);
+
+  it("ignores the advertisement frame", async () => {
+    await engine.open(`${base}/seat-preview.html`);
+    expect((await engine.probeView()).value!.visual.opaqueFrames).toBe(0);
+  }, 60_000);
+});

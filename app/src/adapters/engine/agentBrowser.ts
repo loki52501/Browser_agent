@@ -7,7 +7,8 @@ import { z } from "zod";
 import type { PageFacts, Snapshot, Step, StepOutcome, TargetFacts } from "../../model/types";
 import type { Engine, ProbeOptions, ProbeResult, SnapshotOptions } from "./Engine";
 import { filterElementsByQuery, redactSnapshot } from "./redaction";
-import { PAGE_FACTS_PROBE, buildTargetProbe } from "./probes";
+import { PAGE_FACTS_PROBE, buildTargetProbe, buildViewProbe } from "./probes";
+import { ViewFactsSchema, type ViewFacts } from "./pageView";
 import { parseSnapshot, resolveStep, type ParsedPageElement } from "./snapshotParser";
 
 export type Exec = (args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>;
@@ -737,6 +738,22 @@ export class AgentBrowserEngine implements Engine {
       if (opts.signal?.aborted) return probeFail("aborted");
       const res = await this.run(["eval", "-b", Buffer.from(PAGE_FACTS_PROBE, "utf8").toString("base64")]);
       return parseProbeOutput(res, PageFactsSchema);
+    } catch (err) {
+      return probeFail("exception", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * Open pop-ups (topmost first) and visual signals, or the reason there are none.
+   * Each call marks the pop-ups with a new token; `marker` is the full CSS selector.
+   */
+  async probeView(opts: ProbeOptions = {}): Promise<ProbeResult<ViewFacts>> {
+    try {
+      if (opts.signal?.aborted) return probeFail("aborted");
+      const token = randomUUID().replace(/-/g, "").slice(0, 12);
+      const probe = buildViewProbe(token);
+      const res = await this.run(["eval", "-b", Buffer.from(probe, "utf8").toString("base64")]);
+      return parseProbeOutput(res, ViewFactsSchema);
     } catch (err) {
       return probeFail("exception", err instanceof Error ? err.message : String(err));
     }
