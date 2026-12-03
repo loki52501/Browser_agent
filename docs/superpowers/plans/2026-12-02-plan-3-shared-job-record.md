@@ -487,6 +487,33 @@ export function renderPrivateNotes(cp: Checkpoint): string | null; // "[Your not
 
 ---
 
+### Task 9b: The agent can see tool call ids, and cite a screenshot as evidence
+
+Added 2 December 2026 after the live Avengers run on plan 1's code (task `5599aebc`). The agent read the free seats from Fandango's seat-preview screenshot, but `finish` was rejected twice: it cited `toolCallId: "note"` and `"look"` because no tool call id appears in any text it can read, and the free seats it saw exist only in the image, so no verbatim quote could match the stored text.
+
+**Files:**
+- Modify: `app/src/runner/contextBuilder.ts` (tool result rendering), `app/src/runner/completion.ts` (`validateEvidenceItems`, second-opinion payload), `app/src/runner/tools.ts` (`finish` evidence schema and prompt rule 8), `app/src/runner/taskRunner.ts` (`handleFinishTool` passes cited screenshots)
+- Test: `app/test/completion.test.ts`, `app/test/contextBuilder.test.ts` (or the existing context test file)
+
+**Interfaces:**
+- Every tool result text the model reads starts with a line `[toolCallId: <id>]` (the stored `tool_calls.id`), for full and stub results alike, and `note` results echo the ids they cite.
+- Finish evidence items gain optional `source: "text" | "screenshot"` (default `"text"`). A `"screenshot"` item must cite a `look`/`observe` tool call whose stored result has a screenshot path; its `quote` is then the agent's description of what the screenshot shows and is not matched against the stored text.
+- The second-opinion check receives the cited screenshots as images (at most 2, newest first, loaded from `screenshot_path`), with the instruction to verify the description against the image; a screenshot item whose file is missing is rejected with `Screenshot for tool call "<id>" is no longer available; look again and cite the new one.`
+- Screenshot evidence is never accepted for a page with a sensitive value (no screenshot exists there anyway).
+
+- [ ] **Step 1: Write the failing tests**:
+  - `"tool results show their toolCallId"`: the rendered tool_result text for a look, an act and a stubbed older look each starts with `[toolCallId: <id>]`.
+  - `"finish accepts screenshot evidence citing a look with a screenshot"`: quote text absent from stored text, `source: "screenshot"`, cited look has `screenshotPath` → code checks pass and the judge payload contains 1 image.
+  - `"finish rejects screenshot evidence citing a call without a screenshot"` and `"... citing an act call"`.
+  - `"text evidence still needs a verbatim quote"` (unchanged behaviour).
+- [ ] **Step 2: Run them to make sure they fail.** `npx vitest run test/completion.test.ts test/contextBuilder.test.ts`.
+- [ ] **Step 3: Implement**, and update prompt rule 8 to say: cite the `toolCallId` shown at the top of each tool result; for what you saw only in a screenshot, use `source: "screenshot"` and describe what it shows.
+- [ ] **Step 4: Run the tests to make sure they pass**, plus `test/completionFixture.test.ts test/longTask.test.ts`.
+- [ ] **Step 5: Real-site check**: re-run the Avengers question on Fandango through the app (owner pre-approved live checks) and confirm the run finishes `done` citing the seat-preview screenshot.
+- [ ] **Step 6: Commit** `feat(completion): visible tool call ids and screenshot evidence`.
+
+---
+
 ### Task 10: Restart keeps the same record; old rows still work
 
 **Files:**
