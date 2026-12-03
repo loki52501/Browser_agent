@@ -205,6 +205,14 @@ export class DeterministicGate implements Gate {
     url: string,
     facts?: GateFacts
   ): StepClassification {
+    // Fail closed: Task 7 replaces this with the point gate (spec §5.3).
+    if (step.action === "click_at") {
+      return {
+        needsApproval: true,
+        level: "full",
+        reason: "Point clicks need full approval until the point gate exists",
+      };
+    }
     if (step.action !== "click") {
       return {
         needsApproval: false,
