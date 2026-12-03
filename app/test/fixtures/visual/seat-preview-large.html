@@ -1,0 +1,76 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Seat preview, large page - fixture</title>
+<!--
+  What fandango.com does (2 Dec 2026): the seat preview is a fixed <aside class="dialog"> with no
+  role or aria-modal, placed after more than 4,000 elements of the page; its scrolling part is an
+  inner section; seats are small divs, not a canvas. A privacy banner is fixed to the bottom, comes
+  later in the document, and does not scroll.
+-->
+<style>
+  body { margin: 0; font-family: sans-serif; min-height: 4000px; }
+  main { padding: 16px 40px; }
+  .filler span { display: inline-block; width: 4px; height: 4px; }
+  #seat-map-preview-modal { position: fixed; inset: 0; z-index: 100; background: rgba(0,0,0,.6); }
+  #seat-map-preview-modal:not([hidden]) { display: flex; justify-content: center; }
+  .smp-modal__wrap-preview { position: relative; width: 760px; margin: 16px 0; background: #111; color: #eee; display: flex; flex-direction: column; }
+  .smp-modal__wrap-preview h3 { margin: 0; padding: 16px; }
+  .js-modal-close-btn { position: absolute; top: 10px; right: 10px; width: 24px; height: 24px; font-size: 0; }
+  .smp__content { flex: 1 1 auto; overflow-y: auto; }
+  .card { height: 500px; box-sizing: border-box; padding: 12px 16px; border-bottom: 1px solid #333; }
+  .smp__seats-container { position: relative; width: 358px; height: 300px; }
+  .smp__seat { position: absolute; width: 10px; height: 10px; background: #666; }
+  .smp__seat--free { background: #3b82f6; }
+  #privacy-banner { position: fixed; left: 0; right: 0; bottom: 0; height: 170px; z-index: 2147483647; background: #fff; color: #222; padding: 16px; box-sizing: border-box; }
+</style>
+</head>
+<body>
+<main id="page">
+  <h1>Avengers: Doomsday showtimes</h1>
+  <section aria-label="AMC Metreon 16">
+    <h2>AMC Metreon 16</h2>
+    <div><span>1:00p</span> <button type="button" class="check">Check Seats</button></div>
+    <div><span>4:45p</span> <button type="button" class="check">Check Seats</button></div>
+  </section>
+  <section class="filler" id="filler"></section>
+  <aside id="seat-map-preview-modal" class="smp-modal dialog style-lightbox" hidden>
+    <div class="smp-modal__wrap-preview">
+      <button type="button" class="js-modal-close-btn">Close</button>
+      <h3>AMC Metreon 16</h3>
+      <section class="smp__content">
+        <div class="card" data-time="1:00p"><h4>Avengers: Doomsday (2026)</h4><p>1:00p</p><a href="#buy-1-00p">Buy Tickets</a> <span>Preview</span><div class="smp__seats-container"></div></div>
+        <div class="card" data-time="4:45p"><h4>Avengers: Doomsday (2026)</h4><p>4:45p</p><a href="#buy-4-45p">Buy Tickets</a> <span>Preview</span><div class="smp__seats-container"></div></div>
+        <div class="card" data-time="12:15a"><h4>Avengers: Doomsday (2026)</h4><p>12:15a</p><a href="#buy-12-15a">Buy Tickets</a> <span>Preview</span><div class="smp__seats-container"></div></div>
+      </section>
+    </div>
+  </aside>
+</main>
+<div id="privacy-banner" role="dialog" aria-label="Privacy">
+  <p>This site uses cookies. By continuing, you agree to our Terms.</p>
+  <button type="button">Your Privacy Choices</button> <button type="button">Continue</button>
+</div>
+<script>
+(function () {
+  // More than 4,000 elements before the pop-up, as on the real page.
+  var filler = document.getElementById("filler");
+  var frag = document.createDocumentFragment();
+  for (var i = 0; i < 4500; i++) frag.appendChild(document.createElement("span"));
+  filler.appendChild(frag);
+  var containers = document.querySelectorAll(".smp__seats-container");
+  for (var c = 0; c < containers.length; c++) {
+    for (var r = 0; r < 6; r++) {
+      for (var n = 0; n < 12; n++) {
+        var s = document.createElement("div");
+        s.className = "smp__seat" + ((r === 2 && n > 3 && n < 7) ? " smp__seat--free" : "");
+        s.style.left = (20 + n * 26) + "px";
+        s.style.top = (20 + r * 40) + "px";
+        containers[c].appendChild(s);
+      }
+    }
+  }
+  var aside = document.getElementById("seat-map-preview-modal");
+  var checks = document.querySelectorAll("button.check");
+  for (var j = 0; j < checks.length; j++) checks[j].addEventListener("click", function () { aside.hidden = false; });
+  aside.querySelector(".js-modal-close-btn").addEventListener("click", function () { aside.hidden = true; });
+})();
+</script>
+</body></html>

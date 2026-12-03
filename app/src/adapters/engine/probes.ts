@@ -55,6 +55,9 @@ export const POPUP_RULES = {
 /** How many elements of body the panel scan looks at. */
 const PANEL_SCAN_LIMIT = 4000;
 
+/** Points per side of the viewport grid whose element stacks the panel scan also walks. */
+const PANEL_GRID = 6;
+
 /**
  * JS source: helpers plus `function openPopups() -> Element[]` (topmost first),
  * shared by the view and scroll probes. Also defines `visRect(e)` (the part of e's box
@@ -92,17 +95,34 @@ export const POPUP_HELPER = `
       var d = dialogs[i];
       if (cands.indexOf(d) < 0 && share(d) >= POPUP_RULES.dialogMinShare && isShown(d)) cands.push(d);
     }
+    var checked = new Set();
+    function considerPanel(e) {
+      if (checked.has(e)) return;
+      checked.add(e);
+      if (cands.indexOf(e) >= 0) return;
+      var pos = getComputedStyle(e).position;
+      if (pos !== "fixed" && pos !== "sticky") return;
+      if (share(e) < POPUP_RULES.panelMinShare || !isShown(e)) return;
+      // An empty backdrop is not a pop-up: it needs text or a control.
+      if (!String(e.innerText || "").trim() && !e.querySelector(${JSON.stringify(CONTROL_SELECTOR)})) return;
+      cands.push(e);
+    }
     var all = document.body ? document.body.getElementsByTagName("*") : [];
     var limit = Math.min(all.length, ${PANEL_SCAN_LIMIT});
-    for (var j = 0; j < limit; j++) {
-      var e = all[j];
-      if (cands.indexOf(e) >= 0) continue;
-      var pos = getComputedStyle(e).position;
-      if (pos !== "fixed" && pos !== "sticky") continue;
-      if (share(e) < POPUP_RULES.panelMinShare || !isShown(e)) continue;
-      // An empty backdrop is not a pop-up: it needs text or a control.
-      if (!String(e.innerText || "").trim() && !e.querySelector(${JSON.stringify(CONTROL_SELECTOR)})) continue;
-      cands.push(e);
+    for (var j = 0; j < limit; j++) considerPanel(all[j]);
+    // Large pages put pop-ups past the scan limit (fandango.com: element 4,102 of 5,259), so
+    // also walk up from what lies at a grid of viewport points, every layer included.
+    var GRID = ${PANEL_GRID};
+    for (var gx = 0; gx < GRID; gx++) {
+      for (var gy = 0; gy < GRID; gy++) {
+        var stack = document.elementsFromPoint(((gx + 0.5) * vw) / GRID, ((gy + 0.5) * vh) / GRID);
+        for (var s = 0; s < stack.length; s++) {
+          for (var n = stack[s]; n && n.nodeType === 1 && n !== document.body && n !== document.documentElement; n = n.parentElement) {
+            if (checked.has(n)) break;
+            considerPanel(n);
+          }
+        }
+      }
     }
     var outer = cands.filter(function (c) {
       for (var k = 0; k < cands.length; k++) if (cands[k] !== c && cands[k].contains(c)) return false;
@@ -288,7 +308,7 @@ export const PAGE_SCROLL_AMOUNT = 1000;
 /**
  * The scroll probe: finds the container a scroll should move and marks it with
  * data-agent-scroll="<marker>". Starts at the element under `point` (viewport CSS px)
- * when given, else at the topmost open pop-up, else scrolls the page. Returns JSON
+ * when given, else at the topmost open pop-up that scrolls, else scrolls the page. Returns JSON
  * ScrollResolution.
  */
 export function buildScrollTargetProbe(point: { x: number; y: number } | null, marker: string): string {
@@ -328,8 +348,11 @@ export function buildScrollTargetProbe(point: { x: number; y: number } | null, m
   var chosen = null;
   if (POINT) {
     chosen = scrollingAncestor(document.elementFromPoint(POINT.x, POINT.y));
-  } else if (popups.length) {
-    chosen = scrollingAncestor(popups[0]) || largestScrollingDescendant(popups[0]);
+  } else {
+    // Topmost pop-up that scrolls: a banner that does not scroll must not send it to the page.
+    for (var q = 0; q < popups.length && !chosen; q++) {
+      chosen = scrollingAncestor(popups[q]) || largestScrollingDescendant(popups[q]);
+    }
   }
   if (!chosen) return JSON.stringify(PAGE);
   chosen.setAttribute("data-agent-scroll", MARK);

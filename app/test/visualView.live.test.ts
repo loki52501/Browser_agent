@@ -133,6 +133,41 @@ describe.skipIf(!process.env.RUN_LIVE_BROWSER_TESTS)("visual view (live)", () =>
     expect(await evalJs("JSON.stringify(window.__seatClicks)")).toContain("4:45p C4");
   }, 60_000);
 
+  describe("a fixed panel late in a large page, as on fandango.com", () => {
+    async function openLarge(): Promise<void> {
+      await engine.open(`${base}/seat-preview-large.html`);
+      expect(Number(await evalJs("document.body.getElementsByTagName('*').length"))).toBeGreaterThan(4500);
+      const [o] = await engine.act([{ action: "click", role: "button", name: "Check Seats", nth: 1 }]);
+      expect(o).toMatchObject({ ok: true });
+    }
+
+    it("finds the preview with no dialog markup after more than 4,000 elements", async () => {
+      await openLarge();
+      const v = (await engine.probeView()).value!;
+      const preview = v.popups.find((p) => p.label === "AMC Metreon 16");
+      expect(preview).toMatchObject({ scrollable: true, closeName: "Close" });
+      expect(preview!.text).toContain("4:45p");
+      expect(v.popups.some((p) => p.label === "Privacy")).toBe(true);
+    }, 60_000);
+
+    it("look lists the preview's controls with a screenshot", async () => {
+      await openLarge();
+      const snap = await engine.snapshot({ screenshot: "auto" });
+      expect(snap.popups?.map((p) => p.label)).toContain("AMC Metreon 16");
+      expect(snap.elements.filter((e) => e.name === "Buy Tickets" && e.scope === "popup")).toHaveLength(3);
+      expect(snap.elements.some((e) => e.name === "Close" && e.scope === "popup")).toBe(true);
+      expect(snap.screenshotReasons).toContain("popup-open");
+    }, 60_000);
+
+    it("scroll with no target moves the scrolling preview, not the page, when a banner is open too", async () => {
+      await openLarge();
+      const [o] = await engine.act([{ action: "scroll", direction: "down" }]);
+      expect(o).toMatchObject({ ok: true, detail: "scrolled the pop-up" });
+      expect(Number(await evalJs("document.querySelector('.smp__content').scrollTop"))).toBeGreaterThan(0);
+      expect(Number(await evalJs("window.scrollY"))).toBe(0);
+    }, 60_000);
+  });
+
   it("the point probe reads a button's label", async () => {
     await openPreview();
     const p = JSON.parse(await evalJs("(() => { const b = document.querySelector('.card .preview').getBoundingClientRect(); return JSON.stringify({ x: b.x + b.width / 2, y: b.y + b.height / 2 }); })()"));
