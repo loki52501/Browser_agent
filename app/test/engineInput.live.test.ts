@@ -96,7 +96,11 @@ describe.skipIf(!process.env.RUN_LIVE_BROWSER_TESTS)("click checks, sturdier inp
     if (!all.some(isField)) {
       // In a narrow window the skin folds the field behind a "Search" button or link.
       const opener = all.find((e) => /^(button|link)$/.test(e.role) && /^search$/i.test(e.name));
-      if (opener) await engine.act([{ action: "click", role: opener.role, name: opener.name }]);
+      if (opener) {
+        await engine.act([{ action: "click", role: opener.role, name: opener.name }]);
+        // Let the search overlay finish its transition before the field is looked at.
+        await engine.settle({ quietMs: 300, maxMs: 3000, loadingMaxMs: 3000 }).catch(() => undefined);
+      }
       all = await elements();
     }
     const box = all.find(isField);

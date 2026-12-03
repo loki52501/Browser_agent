@@ -250,7 +250,7 @@ export class FakeEngine implements Engine {
   async act(steps: Step[]): Promise<StepOutcome[]> {
     const outcomes: StepOutcome[] = [];
 
-    for (const step of steps) {
+    for (const [index, step] of steps.entries()) {
       const clonedStep = structuredClone(step);
       // As the real engine: a covered or disabled click is refused before it runs.
       const check = clonedStep.action === "click" ? this.clickabilityByName[clonedStep.name] : undefined;
@@ -260,6 +260,9 @@ export class FakeEngine implements Engine {
             ? `covered by "${check.coveredBy}"`
             : `${(clonedStep as { role: string }).role} "${(clonedStep as { name: string }).name}" is disabled`;
         outcomes.push({ step: clonedStep, ok: false, status: "failed", error, ms: 0 });
+        for (const rest of steps.slice(index + 1)) {
+          outcomes.push({ step: structuredClone(rest), ok: false, status: "failed", error: "skipped after earlier failure", ms: 0 });
+        }
         break;
       }
       this.ran.push(clonedStep);

@@ -335,15 +335,26 @@ const InputMarkSchema = z.object({ marked: z.boolean() });
 
 const InputStateSchema = z.object({
   active: z
-    .object({ isTarget: z.boolean(), editable: z.boolean(), name: z.string(), value: z.string() })
+    .object({
+      isTarget: z.boolean(),
+      // Missing (an older probe) counts as unrelated: never type again on a guess.
+      related: z.boolean().default(false),
+      editable: z.boolean(),
+      name: z.string(),
+      value: z.string(),
+    })
     .nullable(),
 });
 
 const SetDateSchema = z.object({ value: z.string().nullable() });
 
 const InputKindSchema = z.object({
-  kind: z.enum(["native_select", "native_date", "text", "combobox", "other"]),
+  kind: z.enum(["native_select", "native_date", "text", "combobox", "other", "unknown"]),
 });
+
+/** How long inputKind waits before it looks again when no element had the target's box. */
+const INPUT_KIND_RETRY_SETTLE = { quietMs: 150, maxMs: 1000, loadingMaxMs: 1000 };
+const LAYOUT_RETRY_MS = 150;
 
 function parseBatchResults(stdout: string): BatchEntry[] | null {
   const trimmed = stdout.trim();
@@ -1107,45 +1118,57 @@ export class AgentBrowserEngine implements Engine {
 
   /**
    * Clears the field, types all but the last character, then presses the last one as a real
-   * key. If the focus moved into another input (an autocomplete overlay), types the text again
-   * there. Reads the value back from where the text went. The text never appears in an error.
+   * key. If the focus moved into another input that belongs to the target (an autocomplete
+   * overlay), types the text again there; into an unrelated input it types nothing more and
+   * fails. Reads the value back from where the text went. The text never appears in an error.
    */
   async typeText(step: Step, value: string): Promise<TypeTextResult> {
     const ref = await this.refFor(step).catch(() => null);
     if (!ref) return { ok: false, readBack: null };
     this.clearProbeCache();
-    const box = await this.boxOf(ref).catch(() => null);
     const cleared = await this.run(["fill", ref, "--", ""]);
     if (cleared.code !== 0) return { ok: false, readBack: null };
+    // The box is read after clearing: a field can move as it takes focus or loses its value
+    // (wikipedia.org's search box shifts 26 px while its overlay opens). If no element has the
+    // box by the time the mark probe runs, the layout was still moving: read it again once.
     const token = randomUUID().replace(/-/g, "").slice(0, 12);
-    if (box) await this.evalJson(buildInputMarkProbe(box, token), InputMarkSchema);
+    let box: ViewportBox | null = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      box = await this.boxOf(ref).catch(() => null);
+      if (!box) break;
+      if ((await this.evalJson(buildInputMarkProbe(box, token), InputMarkSchema))?.marked) break;
+      if (attempt === 0) await new Promise((r) => setTimeout(r, LAYOUT_RETRY_MS));
+    }
 
     const chars = Array.from(value);
     const head = chars.slice(0, -1).join("");
     const lastKey = chars.length > 0 ? keyForChar(chars[chars.length - 1]) : null;
-    if (lastKey) {
-      if (head) await this.run(["type", ref, "--", head]);
-      await this.run(["press", "--", lastKey]);
-    } else if (value) {
-      await this.run(["type", ref, "--", value]);
-    }
+    // Each command must succeed; a failed one ends the attempt (its text is never reported).
+    const sendAll = async (commands: string[][]): Promise<boolean> => {
+      for (const cmd of commands) if ((await this.run(cmd)).code !== 0) return false;
+      return true;
+    };
+    const keys = (typeHead: (text: string) => string[]): string[][] =>
+      lastKey ? [...(head ? [typeHead(head)] : []), ["press", "--", lastKey]] : value ? [typeHead(value)] : [];
+    if (!(await sendAll(keys((text) => ["type", ref, "--", text])))) return { ok: false, readBack: null };
 
     const state = (await this.evalJson(buildInputStateProbe(token, box), InputStateSchema))?.active ?? null;
     if (state && !state.isTarget && state.editable) {
-      // The page moved the focus into another input while typing: type it there in full.
+      const focusMovedTo = state.name || "another input";
+      // The page moved the focus into another input while typing. The fill was approved for the
+      // target only: type again there only when that input belongs to the target (an overlay
+      // pop-up, the same combobox, an aria-controls / aria-owns link). Otherwise touch nothing.
+      if (!state.related) return { ok: false, readBack: null, focusMovedTo };
       let readBack = state.value;
       if (readBack !== value) {
-        await this.run(["press", "--", process.platform === "darwin" ? "Meta+a" : "Control+a"]);
-        if (lastKey) {
-          if (head) await this.run(["keyboard", "type", "--", head]);
-          await this.run(["press", "--", lastKey]);
-        } else if (value) {
-          await this.run(["keyboard", "type", "--", value]);
+        const selectAll = ["press", "--", process.platform === "darwin" ? "Meta+a" : "Control+a"];
+        if (!(await sendAll([selectAll, ...keys((text) => ["keyboard", "type", "--", text])]))) {
+          return { ok: false, readBack: null, focusMovedTo };
         }
         const again = (await this.evalJson(buildInputStateProbe(token, box), InputStateSchema))?.active ?? null;
         readBack = again ? again.value : readBack;
       }
-      return { ok: readBack === value, readBack, focusMovedTo: state.name || "another input" };
+      return { ok: readBack === value, readBack, focusMovedTo };
     }
     const got = await this.run(["get", "value", ref, "--json"]);
     const readBack = got.code === 0 ? readValue(got.stdout) : null;
@@ -1182,9 +1205,22 @@ export class AgentBrowserEngine implements Engine {
       const ref = await this.refFor(step);
       if (!ref) return "other";
       await this.run(["scrollintoview", ref]);
-      const box = await this.boxOf(ref);
-      if (!box) return "other";
-      return (await this.evalJson(buildInputKindProbe(box), InputKindSchema))?.kind ?? "other";
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (attempt > 0) {
+          // No element had the box: the page was still moving (a scroll, an overlay opening).
+          // Let it settle, read the box again and look once more.
+          try {
+            await this.settle(INPUT_KIND_RETRY_SETTLE);
+          } catch {
+            await new Promise((r) => setTimeout(r, LAYOUT_RETRY_MS));
+          }
+        }
+        const box = await this.boxOf(ref);
+        if (!box) return "other";
+        const kind = (await this.evalJson(buildInputKindProbe(box), InputKindSchema))?.kind ?? "other";
+        if (kind !== "unknown") return kind;
+      }
+      return "other";
     } catch {
       return "other";
     }

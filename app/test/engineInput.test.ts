@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { AgentBrowserEngine } from "../src/adapters/engine/agentBrowser";
+import { buildInputKindProbe } from "../src/adapters/engine/probes";
+import { FakeEngine } from "./fakes/engine";
 import type { Step } from "../src/model/types";
 
 type Reply = { code?: number; stdout?: string; stderr?: string };
@@ -114,6 +116,13 @@ describe("click target check (§6 idea 5)", () => {
     expect(batches[0]).not.toContain("click @e3");
   });
 
+  it("the fake engine, like the real one, skips the steps after a refused click", async () => {
+    const fake = new FakeEngine({ clickability: { Go: { ok: false, reason: "covered", coveredBy: "Accept cookies" } } });
+    const out = await fake.act([click("Go"), fill("City", "a"), click("Next")]);
+    expect(out.map((o) => o.error)).toEqual(['covered by "Accept cookies"', "skipped after earlier failure", "skipped after earlier failure"]);
+    expect(out.every((o) => !o.ok)).toBe(true);
+  });
+
   it("checkClickable reports the cover for a step", async () => {
     const { engine } = scripted((cmd, probe) => {
       if (cmd[0] === "snapshot") return '- button "Go" [ref=e3]';
@@ -153,7 +162,7 @@ describe("sturdier input (§6 idea 6)", () => {
       if (probe?.includes("INPUT_STATE_PROBE")) {
         states++;
         const value = states === 1 ? "y" : "Avengers Doomsday";
-        return JSON.stringify({ active: { isTarget: false, editable: true, name: "Search movies, theaters", value } });
+        return JSON.stringify({ active: { isTarget: false, related: true, editable: true, name: "Search movies, theaters", value } });
       }
     });
     const res = await engine.typeText!(fill("Search", "Avengers Doomsday"), "Avengers Doomsday");
@@ -163,6 +172,64 @@ describe("sturdier input (§6 idea 6)", () => {
     expect(after).toContainEqual(["press", "--", "Control+a"]);
     expect(after).toContainEqual(["keyboard", "type", "--", "Avengers Doomsda"]);
     expect(after.filter((c) => c[0] === "press" && c[2] === "y").length).toBe(2);
+  });
+
+  it("reads the field's box after clearing it, and again when the mark finds nothing there", async () => {
+    let marks = 0;
+    const { engine, sent } = scripted((cmd, probe) => {
+      if (cmd[0] === "snapshot") return '- combobox "Search Wikipedia" [ref=e2]';
+      if (cmd[0] === "get" && cmd[1] === "box") return BOX;
+      if (probe?.includes("INPUT_MARK_PROBE")) return JSON.stringify({ marked: ++marks > 1 });
+      if (probe?.includes("INPUT_STATE_PROBE"))
+        return JSON.stringify({ active: { isTarget: true, related: true, editable: true, name: "Search Wikipedia", value: "ab" } });
+      if (cmd[0] === "get" && cmd[1] === "value") return ok({ value: "ab" });
+    });
+    expect((await engine.typeText!({ action: "fill", role: "combobox", name: "Search Wikipedia", value: "ab" }, "ab")).ok).toBe(true);
+    expect(marks).toBe(2);
+    const clearAt = sent.findIndex((c) => c[0] === "fill");
+    const boxes = sent.map((c, i) => (c[0] === "get" && c[1] === "box" ? i : -1)).filter((i) => i >= 0);
+    expect(boxes).toHaveLength(2);
+    expect(boxes[0]).toBeGreaterThan(clearAt);
+  });
+
+  it("does not type again into an unrelated field the page focused", async () => {
+    const { engine, sent } = scripted((cmd, probe) => {
+      if (cmd[0] === "snapshot") return '- textbox "City" [ref=e2]';
+      if (cmd[0] === "get" && cmd[1] === "box") return BOX;
+      if (probe?.includes("INPUT_MARK_PROBE")) return JSON.stringify({ marked: true });
+      if (probe?.includes("INPUT_STATE_PROBE"))
+        return JSON.stringify({ active: { isTarget: false, related: false, editable: true, name: "Promo code", value: "y" } });
+    });
+    const res = await engine.typeText!(fill("City", "Berkeley"), "Berkeley");
+    expect(res).toEqual({ ok: false, readBack: null, focusMovedTo: "Promo code" });
+    expect(sent.some((c) => c[0] === "keyboard")).toBe(false);
+    expect(sent).not.toContainEqual(["press", "--", "Control+a"]);
+    // The state probe asks whether the focused field sits in a pop-up or is linked to the target.
+    const stateProbe = sent
+      .filter((c) => c[0] === "eval")
+      .map((c) => Buffer.from(c[2], "base64").toString("utf8"))
+      .find((p) => p.includes("INPUT_STATE_PROBE"));
+    expect(stateProbe).toContain("openPopups");
+    expect(stateProbe).toContain("aria-controls");
+  });
+
+  it("reports a failed type or key command as a failure", async () => {
+    const { engine, sent } = scripted((cmd, probe) => {
+      if (cmd[0] === "snapshot") return '- textbox "City" [ref=e2]';
+      if (cmd[0] === "get" && cmd[1] === "box") return BOX;
+      if (cmd[0] === "type") return { code: 1, stderr: "element detached" };
+      if (probe?.includes("INPUT_STATE_PROBE")) return JSON.stringify({ active: { isTarget: true, related: true, editable: true, name: "City", value: "" } });
+    });
+    expect(await engine.typeText!(fill("City", "Berkeley"), "Berkeley")).toEqual({ ok: false, readBack: null });
+    expect(sent.some((c) => c[0] === "press")).toBe(false);
+
+    const pressFails = scripted((cmd, probe) => {
+      if (cmd[0] === "snapshot") return '- textbox "City" [ref=e2]';
+      if (cmd[0] === "get" && cmd[1] === "box") return BOX;
+      if (cmd[0] === "press") return { code: 1, stderr: "no page" };
+      if (probe?.includes("INPUT_STATE_PROBE")) return JSON.stringify({ active: { isTarget: true, related: true, editable: true, name: "City", value: "" } });
+    });
+    expect(await pressFails.engine.typeText!(fill("City", "Berkeley"), "Berkeley")).toEqual({ ok: false, readBack: null });
   });
 
   it("sends a last space as the Space key and never puts the text in an error", async () => {
@@ -198,6 +265,32 @@ describe("sturdier input (§6 idea 6)", () => {
     expect(await engine.inputKind!(fill("Date", "2026-12-18"))).toBe("native_date");
     expect(await engine.inputKind!({ action: "fill", role: "combobox", name: "City", value: "x" })).toBe("combobox");
     expect(await engine.inputKind!(fill("Nowhere", "x"))).toBe("other");
+  });
+
+  it("looks again after a short wait when no element has the target's box yet", async () => {
+    let kindProbes = 0;
+    const { engine, sent } = scripted((cmd, probe) => {
+      if (cmd[0] === "snapshot") return '- combobox "Search Wikipedia" [ref=e3]';
+      if (cmd[0] === "get" && cmd[1] === "box") return BOX;
+      if (probe?.includes("INPUT_KIND_PROBE")) return JSON.stringify({ kind: ++kindProbes === 1 ? "unknown" : "combobox" });
+    });
+    expect(await engine.inputKind!({ action: "fill", role: "combobox", name: "Search Wikipedia", value: "x" })).toBe("combobox");
+    expect(kindProbes).toBe(2);
+    // The box is read again before the second look.
+    expect(sent.filter((c) => c[0] === "get" && c[1] === "box").length).toBe(2);
+
+    const never = scripted((cmd, probe) => {
+      if (cmd[0] === "snapshot") return '- combobox "Search Wikipedia" [ref=e3]';
+      if (cmd[0] === "get" && cmd[1] === "box") return BOX;
+      if (probe?.includes("INPUT_KIND_PROBE")) return JSON.stringify({ kind: "unknown" });
+    });
+    expect(await never.engine.inputKind!({ action: "fill", role: "combobox", name: "Search Wikipedia", value: "x" })).toBe("other");
+  });
+
+  it("the input kind probe tells a missing element from a non-input", () => {
+    const src = buildInputKindProbe({ x: 1, y: 2, width: 3, height: 4 });
+    expect(src).toContain('kind: "unknown"');
+    expect(src).toContain('var kind = "other"');
   });
 
   it("sets a native select and a native date directly", async () => {

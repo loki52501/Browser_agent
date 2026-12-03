@@ -1251,31 +1251,64 @@ export function buildInputMarkProbe(box: ViewportBox, token: string): string {
 
 /**
  * Where the focus is after typing (marker INPUT_STATE_PROBE). Returns JSON `{ active: null }`
- * or `{ active: { isTarget, editable, name, value } }`; isTarget is true when the focused element
- * is (inside) the field marked with `token`, or, with no mark, has the box `box`.
+ * or `{ active: { isTarget, related, editable, name, value } }`; isTarget is true when the focused
+ * element is (inside) the field marked with `token`, or, with no mark, has the box `box`. related
+ * is true when it is the target, sits in an open pop-up (openPopups), shares the target's
+ * combobox widget, or is linked to the target through aria-controls / aria-owns.
  */
 export function buildInputStateProbe(token: string, box: ViewportBox | null): string {
   return `(function () {
   // INPUT_STATE_PROBE
   var TOKEN = ${JSON.stringify(token)}, ATTR = ${JSON.stringify(INPUT_MARK_ATTR)}, B = ${JSON.stringify(box)};
   ${BOX_HELPER}
+  ${POPUP_HELPER}
   var a = document.activeElement;
   while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement;
   if (!a || a === document.body || a === document.documentElement) return JSON.stringify({ active: null });
   var mark = document.querySelector("[" + ATTR + '="' + TOKEN + '"]');
   var isTarget = mark ? (mark === a || mark.contains(a)) : (B ? sameBox(a, B) : false);
   if (mark) mark.removeAttribute(ATTR);
+  // Typing again where the focus went is only safe when that field belongs to the target: it
+  // sits in an open pop-up, is in the same combobox widget, or one names the other in
+  // aria-controls / aria-owns.
+  function inside(n, e) { return !!(n && (n === e || n.contains(e))); }
+  function linked(from, to) {
+    var ids = ((from.getAttribute("aria-controls") || "") + " " + (from.getAttribute("aria-owns") || "")).trim();
+    if (!ids) return false;
+    var list = ids.split(/\\s+/);
+    for (var i = 0; i < list.length; i++) if (inside(document.getElementById(list[i]), to)) return true;
+    return false;
+  }
+  var related = isTarget;
+  var t = mark || (B ? fieldAt(B) : null);
+  if (!related && t) {
+    var widgets = [t, t.closest("[role=combobox]")];
+    var aw = a.closest("[role=combobox]");
+    for (var w = 0; w < widgets.length && !related; w++) {
+      var x = widgets[w];
+      if (!x) continue;
+      if (linked(x, a) || inside(x, a)) related = true;
+    }
+    if (!related && (linked(a, t) || (aw && aw.contains(t)))) related = true;
+  }
+  if (!related) {
+    try {
+      var pops = openPopups();
+      for (var p = 0; p < pops.length && !related; p++) if (pops[p].contains(a)) related = true;
+    } catch (e) {}
+  }
   var NOT_TEXT = /^(button|submit|reset|checkbox|radio|file|image|range|color|hidden)$/;
   var editable = a.isContentEditable || a.tagName === "TEXTAREA" ||
     (a.tagName === "INPUT" && !NOT_TEXT.test(String(a.type || "").toLowerCase()));
   var value = a.isContentEditable ? String(a.innerText || "") : (a.value === undefined ? "" : String(a.value));
-  return JSON.stringify({ active: { isTarget: isTarget, editable: !!editable, name: nameOf(a), value: value } });
+  return JSON.stringify({ active: { isTarget: isTarget, related: related, editable: !!editable, name: nameOf(a), value: value } });
 })()`;
 }
 
 /**
  * The kind of input whose box is `box` (marker INPUT_KIND_PROBE): native select, native
- * date/time input, combobox (role or autocomplete), plain text field, or other. JSON `{ kind }`.
+ * date/time input, combobox (role or autocomplete), plain text field, or other. JSON `{ kind }`;
+ * kind "unknown" when no element under the box's centre has that box.
  */
 export function buildInputKindProbe(box: ViewportBox): string {
   return `(function () {
@@ -1283,7 +1316,8 @@ export function buildInputKindProbe(box: ViewportBox): string {
   var B = ${JSON.stringify(box)};
   ${BOX_HELPER}
   var el = fieldAt(B);
-  if (!el) return JSON.stringify({ kind: "other" });
+  // No element has the box (yet): the layout may still be moving. Not the same as a non-input.
+  if (!el) return JSON.stringify({ kind: "unknown" });
   var field = el.matches("input,select,textarea,[contenteditable],[role=combobox],[role=textbox]") ? el
     : (el.querySelector("input,select,textarea") || el.closest("label") && el.closest("label").control || el);
   var tag = field.tagName, type = String(field.getAttribute("type") || "").toLowerCase();
