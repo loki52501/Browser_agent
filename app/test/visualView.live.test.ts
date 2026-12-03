@@ -108,4 +108,17 @@ describe.skipIf(!process.env.RUN_LIVE_BROWSER_TESTS)("visual view (live)", () =>
     expect(o.ok).toBe(true);
     expect(await engine.url()).toMatch(/#buy-4-45p$/);
   }, 60_000);
+
+  it("scroll with the preview open moves the preview, not the page", async () => {
+    await openPreview();
+    await engine.act([{ action: "scroll", direction: "down" }]);
+    expect(Number(await evalJs("document.querySelector('.preview-body').scrollTop"))).toBeGreaterThan(0);
+    expect(Number(await evalJs("window.scrollY"))).toBe(0);
+  }, 60_000);
+
+  it("scroll at a point outside the preview moves the page", async () => {
+    await openPreview();
+    await engine.act([{ action: "scroll", direction: "down", target: { x: 60, y: 400 } }]);
+    expect(Number(await evalJs("window.scrollY"))).toBeGreaterThan(0);
+  }, 60_000);
 });

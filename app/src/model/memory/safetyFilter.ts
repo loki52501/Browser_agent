@@ -146,8 +146,12 @@ function stepToText(step: Step): string {
       return `${step.action} ${step.url}`;
     case "press":
       return `${step.action} ${step.key}`;
-    case "scroll":
-      return `${step.action} ${step.direction}`;
+    case "scroll": {
+      const t = step.target;
+      if (!t) return `${step.action} ${step.direction}`;
+      if ("role" in t) return `${step.action} ${step.direction} ${t.role} ${t.name}`;
+      return `${step.action} ${step.direction} ${t.x} ${t.y}`;
+    }
     case "back":
       return step.action;
     case "wait":

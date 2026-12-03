@@ -181,8 +181,12 @@ function formatStep(step: Step): string {
       return `Open ${step.url}`;
     case "press":
       return `Press "${step.key}"`;
-    case "scroll":
-      return `Scroll ${step.direction}`;
+    case "scroll": {
+      const t = step.target;
+      if (!t) return `Scroll ${step.direction}`;
+      if ("role" in t) return `Scroll ${step.direction} in "${t.name}"`;
+      return `Scroll ${step.direction} at (${Math.round(t.x)}, ${Math.round(t.y)})`;
+    }
     case "back":
       return "Go back";
     case "wait":

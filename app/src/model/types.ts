@@ -7,9 +7,15 @@ export type Step =
   | { action: "select"; role: string; name: string; value: string; nth?: number }
   | { action: "navigate"; url: string }
   | { action: "press"; key: string }
-  | { action: "scroll"; direction: "down" | "up" }
+  | { action: "scroll"; direction: "down" | "up"; target?: ScrollTarget }
   | { action: "back" }
   | { action: "wait"; ms: number };
+
+/**
+ * Where a scroll goes: an element by role and name, or a point in page CSS px.
+ * With no target the open pop-up scrolls, else the page.
+ */
+export type ScrollTarget = { role: string; name: string; nth?: number } | { x: number; y: number };
 
 /** Interactive accessibility element extracted from a page snapshot. */
 export interface PageElement {
@@ -56,6 +62,8 @@ export interface StepOutcome {
   error?: string;
   ms: number;
   status?: "ok" | "failed" | "outcome_unknown";
+  /** What the step did, when it is not plain from the step: e.g. "scrolled the pop-up". */
+  detail?: string;
 }
 
 /** Supported owner communication channels. */

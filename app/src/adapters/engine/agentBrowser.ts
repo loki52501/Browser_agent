@@ -7,7 +7,14 @@ import { z } from "zod";
 import type { PageFacts, ScreenshotReason, Snapshot, Step, StepOutcome, TargetFacts } from "../../model/types";
 import type { Engine, ProbeOptions, ProbeResult, SnapshotOptions } from "./Engine";
 import { filterElementsByQuery, redactSnapshot } from "./redaction";
-import { PAGE_FACTS_PROBE, buildTargetProbe, buildViewProbe } from "./probes";
+import {
+  PAGE_FACTS_PROBE,
+  PAGE_SCROLL_AMOUNT,
+  buildScrollTargetProbe,
+  buildTargetProbe,
+  buildViewProbe,
+  type ScrollResolution,
+} from "./probes";
 import {
   ViewFactsSchema,
   composePageText,
@@ -159,7 +166,7 @@ export function buildCommand(step: Step, ref = ""): string[] {
     case "press":
       return ["press", "--", step.key];
     case "scroll":
-      return ["scroll", step.direction, "1000"];
+      return buildScrollCommand(step, null);
     case "back":
       return ["back"];
     case "wait": {
@@ -167,6 +174,30 @@ export function buildCommand(step: Step, ref = ""): string[] {
       return ["wait", String(clamped)];
     }
   }
+}
+
+/**
+ * The scroll command for a step and its resolution: the page (today's 1000 px) when
+ * there is no resolution or it is the page, else the marked container.
+ */
+export function buildScrollCommand(
+  step: Extract<Step, { action: "scroll" }>,
+  res: ScrollResolution | null,
+): string[] {
+  if (!res || res.scope === "page" || !res.selector) {
+    return ["scroll", step.direction, String(res?.amount ?? PAGE_SCROLL_AMOUNT)];
+  }
+  return ["scroll", step.direction, String(res.amount), "--selector", res.selector];
+}
+
+/** What a resolved scroll moved, for the step's outcome. */
+function scrollDetail(step: Extract<Step, { action: "scroll" }>, res: ScrollResolution | null): string | undefined {
+  if (!res) return undefined;
+  if (res.scope === "page") return "scrolled the page";
+  const t = step.target;
+  if (t && "role" in t) return `scrolled ${t.role} "${t.name}"`;
+  if (t) return "scrolled the area under the point";
+  return "scrolled the pop-up";
 }
 
 function formatBatchToken(token: string): string {
@@ -277,6 +308,12 @@ const TargetFactsSchema = z.object({
   containerText: z.string(),
 });
 
+const ScrollResolutionSchema = z.object({
+  scope: z.enum(["popup", "element", "page"]),
+  selector: z.string().nullable(),
+  amount: z.number().int().positive(),
+});
+
 const PageFactsSchema = z.object({
   moneyInPlay: z.boolean(),
   moneySignals: z.array(z.string()),
@@ -328,6 +365,13 @@ function parseProbeOutput<T>(
 
 function isDomStep(step: Step): step is Extract<Step, { action: "click" | "fill" | "select" }> {
   return step.action === "click" || step.action === "fill" || step.action === "select";
+}
+
+/** A scroll aimed at an element by role and name: it needs the snapshot to find the ref. */
+function isElementScroll(step: Step): step is Extract<Step, { action: "scroll" }> & {
+  target: { role: string; name: string; nth?: number };
+} {
+  return step.action === "scroll" && step.target !== undefined && "role" in step.target;
 }
 
 /**
@@ -617,7 +661,7 @@ export class AgentBrowserEngine implements Engine {
     if (steps.length === 0) return [];
 
     const startResolve = Date.now();
-    const needsSnapshot = steps.some(isDomStep);
+    const needsSnapshot = steps.some((s) => isDomStep(s) || isElementScroll(s));
     const cached = this.probeCache;
     this.clearProbeCache();
     let elements: ParsedPageElement[] = [];
@@ -634,6 +678,7 @@ export class AgentBrowserEngine implements Engine {
     }
     const commands: string[] = [];
     const resolvedRefs: (string | null)[] = [];
+    const details: (string | undefined)[] = [];
 
     for (const step of steps) {
       if (step.action === "navigate") {
@@ -652,6 +697,27 @@ export class AgentBrowserEngine implements Engine {
         }
         commands.push(formatBatchCommand(buildCommand(step)));
         resolvedRefs.push(null);
+        details.push(undefined);
+        continue;
+      }
+
+      if (step.action === "scroll") {
+        let point: { x: number; y: number } | null = null;
+        if (isElementScroll(step)) {
+          const { role, name, nth } = step.target;
+          const resolved = resolveStep(elements, { action: "click", role, name, ...(nth !== undefined ? { nth } : {}) });
+          if ("error" in resolved) {
+            return [{ step, ok: false, status: "failed", error: resolved.error, ms: Date.now() - startResolve }];
+          }
+          point = await this.elementCentre(resolved.ref);
+        } else if (step.target && "x" in step.target) {
+          point = { x: Math.round(step.target.x), y: Math.round(step.target.y) };
+        }
+        // An element whose box cannot be read falls back to today's page scroll.
+        const res = isElementScroll(step) && !point ? null : await this.resolveScroll(point);
+        commands.push(formatBatchCommand(buildScrollCommand(step, res)));
+        resolvedRefs.push(null);
+        details.push(scrollDetail(step, res));
         continue;
       }
 
@@ -670,11 +736,15 @@ export class AgentBrowserEngine implements Engine {
         }
         commands.push(formatBatchCommand(buildCommand(step, resolved.ref)));
         resolvedRefs.push(resolved.ref);
+        details.push(undefined);
       } else {
         commands.push(formatBatchCommand(buildCommand(step)));
         resolvedRefs.push(null);
+        details.push(undefined);
       }
     }
+    const withDetail = (o: StepOutcome, i: number): StepOutcome =>
+      o.ok && details[i] !== undefined ? { ...o, detail: details[i] } : o;
 
     const startBatch = Date.now();
     let res = await this.run(["batch", "--bail", "--json", ...commands]);
@@ -702,7 +772,7 @@ export class AgentBrowserEngine implements Engine {
     }
 
     if (entries.length === 0 && res.code === 0) {
-      return steps.map((step) => ({ step, ok: true, status: "ok", ms: perStepMs }));
+      return steps.map((step, i) => withDetail({ step, ok: true, status: "ok", ms: perStepMs }, i));
     }
 
     const outcomes: StepOutcome[] = [];
@@ -740,7 +810,7 @@ export class AgentBrowserEngine implements Engine {
         (payload.success === undefined && payload.ok !== false && !payload.error);
 
       if (ok) {
-        outcomes.push({ step, ok: true, status: "ok", ms: perStepMs });
+        outcomes.push(withDetail({ step, ok: true, status: "ok", ms: perStepMs }, i));
       } else {
         bailed = true;
         const errMsg =
@@ -752,6 +822,32 @@ export class AgentBrowserEngine implements Engine {
     }
 
     return outcomes;
+  }
+
+  /** Centre of a ref's box in viewport CSS px after bringing it into view, or null. */
+  private async elementCentre(ref: string): Promise<{ x: number; y: number } | null> {
+    try {
+      await this.run(["scrollintoview", ref]);
+      const boxRes = await this.run(["get", "box", ref]);
+      if (boxRes.code !== 0) return null;
+      const box = parseBox(boxRes.stdout);
+      if (!box) return null;
+      return { x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height / 2) };
+    } catch {
+      return null;
+    }
+  }
+
+  /** Runs the scroll probe; null (today's page scroll) when it fails. */
+  private async resolveScroll(point: { x: number; y: number } | null): Promise<ScrollResolution | null> {
+    try {
+      const marker = randomUUID().replace(/-/g, "").slice(0, 12);
+      const probe = buildScrollTargetProbe(point, marker);
+      const res = await this.run(["eval", "-b", Buffer.from(probe, "utf8").toString("base64")]);
+      return parseProbeOutput(res, ScrollResolutionSchema).value;
+    } catch {
+      return null;
+    }
   }
 
   async describeTarget(step: Step): Promise<TargetFacts | null> {

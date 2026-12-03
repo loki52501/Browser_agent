@@ -90,7 +90,7 @@ const TELEGRAM_MISSING_REASON =
   "Approval/verification links require Telegram, which is not configured";
 
 const OUTCOME_UNKNOWN_TEXT =
-  "Process restarted mid-step; outcome unknown. Do not assume this step succeeded or re-run blindly—inspect the page first.";
+  "Process restarted mid-step; outcome unknown. Do not assume this step succeeded or re-run blindlyâ€”inspect the page first.";
 
 const WAITER_POLL_MS = 50;
 
@@ -264,6 +264,14 @@ function formatSnapshotResultText(snapshot: Snapshot): string {
   return formatSnapshotText(snapshot);
 }
 
+/** `scroll down`, `scroll down in region "Seat map"`, `scroll down at (640, 400)`. */
+function formatScrollText(step: Extract<Step, { action: "scroll" }>): string {
+  const t = step.target;
+  if (!t) return `scroll ${step.direction}`;
+  if ("role" in t) return `scroll ${step.direction} in ${t.role} "${t.name}"${t.nth !== undefined ? ` #${t.nth}` : ""}`;
+  return `scroll ${step.direction} at (${Math.round(t.x)}, ${Math.round(t.y)})`;
+}
+
 function formatStepText(step: Step): string {
   switch (step.action) {
     case "click":
@@ -277,7 +285,7 @@ function formatStepText(step: Step): string {
     case "press":
       return `press ${step.key}`;
     case "scroll":
-      return `scroll ${step.direction}`;
+      return formatScrollText(step);
     case "back":
       return "back";
     case "wait":
@@ -471,7 +479,7 @@ export function createDefaultGate(shopUrl: string): Gate {
 }
 
 /**
- * Core task orchestrator implementing the §6 tool loop, transactional checkpointing,
+ * Core task orchestrator implementing the Â§6 tool loop, transactional checkpointing,
  * waiting-state management, and crash recovery.
  */
 export class TaskRunner implements Runner {
@@ -770,7 +778,7 @@ export class TaskRunner implements Runner {
           channel,
           kind: "text",
           payload: {
-            text: `Busy with another task — queued yours next: "${trimmed}".`,
+            text: `Busy with another task â€” queued yours next: "${trimmed}".`,
           },
           nextAttemptAt: this.now(),
         });
@@ -1820,7 +1828,7 @@ export class TaskRunner implements Runner {
           return;
         }
 
-        // Fall back to the AI loop from the current page on step failure (§8.2).
+        // Fall back to the AI loop from the current page on step failure (Â§8.2).
         const updated =
           (await this.store.tasks.incrementTurns(task.id, 1)) ?? task;
         await this.runTaskLoop(updated, control);
@@ -2634,7 +2642,7 @@ export class TaskRunner implements Runner {
 
     const lines = outcomes.map(
       (o, idx) =>
-        `Step ${idx + 1} (${formatStepText(o.step)}): ${o.ok ? "ok" : `failed (${o.error ?? "error"})`}`
+        `Step ${idx + 1} (${formatStepText(o.step)}): ${o.ok ? `ok${o.detail ? ` (${o.detail})` : ""}` : `failed (${o.error ?? "error"})`}`
     );
     if (stoppedReason && !hadError) {
       lines.push(stoppedReason);

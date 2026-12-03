@@ -274,6 +274,75 @@ export function buildViewProbe(token: string): string {
 })()`;
 }
 
+/** Where a scroll goes, as found by the scroll probe. */
+export interface ScrollResolution {
+  scope: "popup" | "element" | "page";
+  /** CSS selector of the marked container; null scrolls the page. */
+  selector: string | null;
+  amount: number;
+}
+
+/** Pixels a page scroll moves (today's amount). */
+export const PAGE_SCROLL_AMOUNT = 1000;
+
+/**
+ * The scroll probe: finds the container a scroll should move and marks it with
+ * data-agent-scroll="<marker>". Starts at the element under `point` (viewport CSS px)
+ * when given, else at the topmost open pop-up, else scrolls the page. Returns JSON
+ * ScrollResolution.
+ */
+export function buildScrollTargetProbe(point: { x: number; y: number } | null, marker: string): string {
+  return `(function () {
+  var POINT = ${JSON.stringify(point)};
+  var MARK = ${JSON.stringify(marker)};
+  ${POPUP_HELPER}
+  var old = document.querySelectorAll("[data-agent-scroll]");
+  for (var o = 0; o < old.length; o++) old[o].removeAttribute("data-agent-scroll");
+  var PAGE = { scope: "page", selector: null, amount: ${PAGE_SCROLL_AMOUNT} };
+  function isPage(e) {
+    return !e || e === document.scrollingElement || e === document.documentElement || e === document.body;
+  }
+  function scrolls(e) {
+    if (isPage(e) || e.scrollHeight <= e.clientHeight + 4) return false;
+    return /^(auto|scroll|overlay)$/.test(getComputedStyle(e).overflowY);
+  }
+  function scrollingAncestor(e) {
+    for (var n = e; n && n.nodeType === 1; n = n.parentElement) {
+      if (isPage(n)) return null;
+      if (scrolls(n)) return n;
+    }
+    return null;
+  }
+  function largestScrollingDescendant(e) {
+    var best = null, bestArea = 0;
+    var all = e.getElementsByTagName("*");
+    for (var i = 0; i < all.length && i < 4000; i++) {
+      if (!scrolls(all[i])) continue;
+      var b = visRect(all[i]);
+      var area = b ? b.width * b.height : 0;
+      if (area > bestArea) { best = all[i]; bestArea = area; }
+    }
+    return best;
+  }
+  var popups = openPopups();
+  var chosen = null;
+  if (POINT) {
+    chosen = scrollingAncestor(document.elementFromPoint(POINT.x, POINT.y));
+  } else if (popups.length) {
+    chosen = scrollingAncestor(popups[0]) || largestScrollingDescendant(popups[0]);
+  }
+  if (!chosen) return JSON.stringify(PAGE);
+  chosen.setAttribute("data-agent-scroll", MARK);
+  var inPopup = false;
+  for (var p = 0; p < popups.length; p++) if (popups[p] === chosen || popups[p].contains(chosen)) inPopup = true;
+  return JSON.stringify({
+    scope: inPopup ? "popup" : "element",
+    selector: '[data-agent-scroll="' + MARK + '"]',
+    amount: Math.max(1, Math.round(chosen.clientHeight * 0.8)),
+  });
+})()`;
+}
+
 /** Build the target probe for the element under viewport point (x, y). */
 export function buildTargetProbe(x: number, y: number, name: string): string {
   return `(function () {

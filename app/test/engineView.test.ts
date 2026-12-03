@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { AgentBrowserEngine } from "../src/adapters/engine/agentBrowser";
+import { AgentBrowserEngine, buildScrollCommand } from "../src/adapters/engine/agentBrowser";
 
 type Res = { code: number; stdout: string; stderr: string };
 
@@ -90,7 +90,15 @@ export const POPUP_VIEW = {
  * Options are added as later tasks need them.
  */
 export function makeView(
-  opts: { popup?: boolean; fullSnapshot?: string; view?: unknown; viewEvalCode?: number } = {},
+  opts: {
+    popup?: boolean;
+    fullSnapshot?: string;
+    view?: unknown;
+    viewEvalCode?: number;
+    scrollOut?: unknown;
+    scrollEvalCode?: number;
+    box?: string;
+  } = {},
 ) {
   const calls: string[][] = [];
   const view = opts.view ?? (opts.popup ? POPUP_VIEW : NO_POPUP_VIEW);
@@ -106,8 +114,13 @@ export function makeView(
       if (src.includes("data-agent-popup")) {
         return { code: opts.viewEvalCode ?? 0, stdout: encoded(view), stderr: "" };
       }
+      if (src.includes("data-agent-scroll")) {
+        const out = opts.scrollOut ?? { scope: "page", selector: null, amount: 1000 };
+        return { code: opts.scrollEvalCode ?? 0, stdout: opts.scrollEvalCode ? "" : encoded(out), stderr: "" };
+      }
       return { code: 0, stdout: '"{}"', stderr: "" };
     }
+    if (has("box")) return { code: 0, stdout: opts.box ?? "x: 8\ny: 26\nwidth: 100\nheight: 18", stderr: "" };
     if (has("snapshot") && has("-s")) {
       return { code: 0, stdout: '- button "Buy Tickets" [ref=e40]\n- button "Close" [ref=e41]', stderr: "" };
     }
@@ -209,5 +222,44 @@ describe("snapshot with pop-ups", () => {
     await engine.act([{ action: "click", role: "button", name: "Close" }]);
     expect(calls.filter((c) => c.includes("snapshot")).length).toBe(before);
     expect(calls.at(-1)!.join(" ")).toContain("click @e41");
+  });
+});
+
+describe("scroll inside what the agent sees", () => {
+  it("buildScrollCommand", () => {
+    const down = { action: "scroll", direction: "down" } as const;
+    expect(buildScrollCommand(down, null)).toEqual(["scroll", "down", "1000"]);
+    expect(buildScrollCommand(down, { scope: "page", selector: null, amount: 1000 })).toEqual(["scroll", "down", "1000"]);
+    expect(buildScrollCommand(down, { scope: "popup", selector: '[data-agent-scroll="k"]', amount: 600 })).toEqual(["scroll", "down", "600", "--selector", '[data-agent-scroll="k"]']);
+  });
+
+  it("scroll with no target asks the scroll probe and scrolls the pop-up", async () => {
+    const { engine, calls } = makeView({ scrollOut: { scope: "popup", selector: '[data-agent-scroll="k"]', amount: 600 } });
+    const [o] = await engine.act([{ action: "scroll", direction: "up" }]);
+    expect(o).toMatchObject({ ok: true, detail: "scrolled the pop-up" });
+    expect(calls.find((c) => c.includes("batch"))!.join(" ")).toContain("scroll up 600 --selector");
+  });
+
+  it("scroll at a point passes the point to the probe", async () => {
+    const { engine, calls } = makeView({ scrollOut: { scope: "element", selector: '[data-agent-scroll="k"]', amount: 300 } });
+    await engine.act([{ action: "scroll", direction: "down", target: { x: 640, y: 400 } }]);
+    const src = decodedEvals(calls).find((s) => s.includes("data-agent-scroll"))!;
+    expect(src).toContain("640");
+    expect(src).toContain("400");
+  });
+
+  it("scroll at an element resolves its ref and box centre first", async () => {
+    const { engine, calls } = makeView({ fullSnapshot: '- region "Seat map" [ref=e7]', box: "x: 100\ny: 200\nwidth: 400\nheight: 300", scrollOut: { scope: "element", selector: '[data-agent-scroll="k"]', amount: 240 } });
+    const [o] = await engine.act([{ action: "scroll", direction: "down", target: { role: "region", name: "Seat map" } }]);
+    expect(calls.some((c) => c.includes("box") && c.includes("@e7"))).toBe(true);
+    expect(decodedEvals(calls).find((s) => s.includes("data-agent-scroll"))).toContain("300"); // centre x 300, y 350
+    expect(o).toMatchObject({ ok: true, detail: 'scrolled region "Seat map"' });
+  });
+
+  it("a failed scroll probe falls back to today's page scroll", async () => {
+    const { engine, calls } = makeView({ scrollEvalCode: 1 });
+    const [o] = await engine.act([{ action: "scroll", direction: "down" }]);
+    expect(o.ok).toBe(true);
+    expect(calls.find((c) => c.includes("batch"))!.join(" ")).toContain("scroll down 1000");
   });
 });

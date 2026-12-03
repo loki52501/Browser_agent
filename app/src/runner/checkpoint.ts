@@ -147,8 +147,12 @@ function formatStepSummary(step: Step): string {
       return `navigate ${step.url}`;
     case "press":
       return `press ${step.key}`;
-    case "scroll":
-      return `scroll ${step.direction}`;
+    case "scroll": {
+      const t = step.target;
+      if (!t) return `scroll ${step.direction}`;
+      if ("role" in t) return `scroll ${step.direction} in ${t.role} "${t.name}"${t.nth !== undefined ? ` #${t.nth}` : ""}`;
+      return `scroll ${step.direction} at (${Math.round(t.x)}, ${Math.round(t.y)})`;
+    }
     case "back":
       return "back";
     case "wait":
