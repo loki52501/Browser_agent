@@ -231,7 +231,10 @@ export type ToolName =
   | "recall"
   | "ask_user"
   | "hand_off"
-  | "finish";
+  | "finish"
+  | "web_search"
+  | "web_decide"
+  | "run_helpers";
 
 /** Tool names from before the primitives, still dispatched for old histories. */
 export type LegacyToolName = "look" | "navigate" | "note" | "run_skill";
@@ -719,6 +722,12 @@ export interface FinishEvidenceItem {
   criterion: string;
   toolCallId: string;
   quote: string;
+  /**
+   * "text" (default): `quote` must appear verbatim in the cited tool call's stored result.
+   * "screenshot": the cited call is an observe whose screenshot showed it; `quote` is the
+   * agent's description of what the screenshot shows.
+   */
+  source?: "text" | "screenshot";
 }
 
 /** Structured completion claim submitted by the model via the finish tool. */

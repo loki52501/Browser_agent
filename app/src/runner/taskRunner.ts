@@ -85,6 +85,8 @@ import {
 import { verifyTaskCompletion } from "./completion";
 import { extractAmountFromText } from "./gate";
 import { classifyScope } from "./scope";
+import { formatDecision, formatSearchResults, type DecisionQuestion, type WebTools } from "../adapters/web/parallel";
+import type { HelperRunner } from "./helpers";
 import { formatSnapshotText } from "./snapshotText";
 import { clickWasCovered, resolveClickPoint, type ScreenshotStamp } from "./visualView";
 import {
@@ -276,6 +278,10 @@ export interface TaskRunnerDeps {
   scopeModel?: string;
   /** Diagnostic log line sink (probe failures, background scope errors). Defaults to silent. */
   log?: (line: string) => void;
+  /** Web search and grounded decisions (Parallel). Without it, web_search/web_decide return an error. */
+  webTools?: WebTools | null;
+  /** Parallel helper agents. Without it, run_helpers returns an error. */
+  helpers?: HelperRunner | null;
 }
 
 interface WaiterEntry<T> {
@@ -609,6 +615,8 @@ export class TaskRunner implements Runner {
   private readonly onAfterTaskFinished?: (taskId: string) => void | Promise<void>;
   private readonly now: () => Date;
   private readonly scopeModel?: string;
+  private readonly webTools: WebTools | null;
+  private readonly helpers: HelperRunner | null;
   private readonly log: (line: string) => void;
 
   /** Pending scope work per task: the start-of-task classification, then any owner upgrades. */
@@ -658,6 +666,8 @@ export class TaskRunner implements Runner {
     this.onAfterTaskFinished = deps.onAfterTaskFinished;
     this.now = deps.now ?? (() => new Date());
     this.scopeModel = deps.scopeModel;
+    this.webTools = deps.webTools ?? null;
+    this.helpers = deps.helpers ?? null;
     this.log = deps.log ?? (() => undefined);
   }
 
@@ -2188,7 +2198,10 @@ export class TaskRunner implements Runner {
           canonical === "act" ||
           canonical === "ask_user" ||
           canonical === "hand_off" ||
-          canonical === "recall"
+          canonical === "recall" ||
+          canonical === "web_search" ||
+          canonical === "web_decide" ||
+          canonical === "run_helpers"
         ) {
           anyBrowserProgress = true;
         }
@@ -2313,6 +2326,11 @@ export class TaskRunner implements Runner {
           toolCallId,
           args
         );
+      case "web_search":
+      case "web_decide":
+        return this.handleWebTool(task, turn, llmCallId, toolCallId, toolUse.name, args, startMs);
+      case "run_helpers":
+        return this.handleRunHelpersTool(task, control, turn, llmCallId, toolCallId, args, startMs);
       case "finish":
         return this.handleFinishTool(
           task,
@@ -3593,6 +3611,111 @@ export class TaskRunner implements Runner {
     }
 
     return { isError: false, terminated: false, cancelled: false };
+  }
+
+  /** web_search and web_decide: Parallel Search / Decisions, results stored as the tool result. */
+  private async handleWebTool(
+    task: TaskRecord,
+    turn: number,
+    llmCallId: string,
+    toolCallId: string,
+    toolName: string,
+    args: Record<string, unknown>,
+    startMs: number
+  ): Promise<{ isError: boolean; terminated: boolean; cancelled: boolean }> {
+    const record = async (resultText: string, resultJson: Record<string, unknown>, isError: boolean) => {
+      await this.store.toolCalls.append({
+        id: toolCallId,
+        taskId: task.id,
+        llmCallId,
+        turn,
+        toolName,
+        args,
+        resultText,
+        resultJson,
+        isError,
+        durationMs: Date.now() - startMs,
+      });
+      return { isError, terminated: false, cancelled: false };
+    };
+    if (!this.webTools) {
+      return record("Web tools are not configured (no PARALLEL_API_KEY). Use the browser instead.", { error: "not_configured" }, true);
+    }
+    try {
+      if (toolName === "web_search") {
+        const queries = Array.isArray(args.queries)
+          ? args.queries.filter((q): q is string => typeof q === "string" && q.trim().length > 0).map((q) => q.trim())
+          : [];
+        if (queries.length === 0) return record("Invalid web_search arguments: give 1-3 queries.", { error: "invalid_args" }, true);
+        const objective = typeof args.objective === "string" ? args.objective.trim() : undefined;
+        const res = await this.webTools.search({ objective, queries });
+        return record(formatSearchResults(res), { searchId: res.searchId ?? null, urls: res.results.map((r) => r.url), results: res.results }, false);
+      }
+      const questions = args.questions && typeof args.questions === "object" ? (args.questions as Record<string, DecisionQuestion>) : null;
+      if (!questions || Object.keys(questions).length === 0) {
+        return record("Invalid web_decide arguments: give at least one question.", { error: "invalid_args" }, true);
+      }
+      const res = await this.webTools.decide({ state: args.state ?? "", questions });
+      return record(formatDecision(res), { answers: res.answers, citations: res.citations }, false);
+    } catch (err) {
+      return record(`${toolName} failed: ${errorText(err)}`, { error: "web_tool_failed" }, true);
+    }
+  }
+
+  /** run_helpers: parallel look-up helpers, each in its own browser; their reports are the result. */
+  private async handleRunHelpersTool(
+    task: TaskRecord,
+    control: ActiveRunControl,
+    turn: number,
+    llmCallId: string,
+    toolCallId: string,
+    args: Record<string, unknown>,
+    startMs: number
+  ): Promise<{ isError: boolean; terminated: boolean; cancelled: boolean }> {
+    const briefs = Array.isArray(args.helpers)
+      ? (args.helpers as Array<Record<string, unknown>>)
+          .filter((h) => h && typeof h.brief === "string" && h.brief.trim().length > 0)
+          .slice(0, 4)
+          .map((h) => ({ brief: String(h.brief).trim(), startUrl: typeof h.startUrl === "string" ? h.startUrl : undefined }))
+      : [];
+    let resultText: string;
+    let resultJson: Record<string, unknown>;
+    let isError = false;
+    if (!this.helpers) {
+      resultText = "Helpers are not configured in this app; do the work yourself.";
+      resultJson = { error: "not_configured" };
+      isError = true;
+    } else if (briefs.length === 0) {
+      resultText = "Invalid run_helpers arguments: give 1-4 helpers with a brief each.";
+      resultJson = { error: "invalid_args" };
+      isError = true;
+    } else {
+      const reports = await this.helpers.run({
+        taskId: task.id,
+        goal: task.goal,
+        briefs,
+        isCancelled: () => control.cancelRequested,
+        onProgress: (line) => this.log(`[helpers] ${line}`),
+      });
+      resultText = reports
+        .map((r, i) => `Helper ${i + 1} (${r.status}, ${Math.round(r.ms / 1000)} s): ${briefs[i].brief}\n${r.report}`)
+        .join("\n\n");
+      resultJson = { reports };
+      isError = reports.every((r) => r.status !== "done");
+    }
+    await this.store.toolCalls.append({
+      id: toolCallId,
+      taskId: task.id,
+      llmCallId,
+      turn,
+      toolName: "run_helpers",
+      args,
+      resultText,
+      resultJson,
+      isError,
+      durationMs: Date.now() - startMs,
+    });
+    return { isError, terminated: control.cancelRequested, cancelled: control.cancelRequested };
   }
 
   private async handleRecallTool(

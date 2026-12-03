@@ -61,7 +61,7 @@ function setup() {
 }
 
 describe("primitive-era tool vocabulary", () => {
-  it("advertises the eight primitive-era tools", () => {
+  it("advertises the primitive-era tools plus web search, decisions and helpers", () => {
     expect(RUNNER_TOOLS.map((t) => t.name)).toEqual([
       "observe",
       "act",
@@ -70,6 +70,9 @@ describe("primitive-era tool vocabulary", () => {
       "recall",
       "ask_user",
       "hand_off",
+      "web_search",
+      "web_decide",
+      "run_helpers",
       "finish",
     ]);
   });

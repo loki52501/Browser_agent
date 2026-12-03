@@ -34,6 +34,8 @@ const SECOND_OPINION_SYSTEM = [
   'Return verdict "met" only if the evidence and final page view clearly support the claimed outcome.',
   'Return verdict "not_met" if the criteria are clearly not satisfied, contradicted by the final page view, or missing key requirements.',
   'Return verdict "cannot_tell" if the evidence is ambiguous or insufficient to confirm either way.',
+  'Evidence with source "screenshot" is the agent\'s description of a screenshot that code confirmed was taken on that page (seat maps and other drawn content have no text). Treat it as observed unless the page view or other evidence contradicts it.',
+  "Evidence citing run_helpers quotes reports from helper agents that browsed other pages in their own browsers; the final page view will not show those pages.",
   "Keep reason concise and factual.",
 ].join(" ");
 
@@ -95,9 +97,21 @@ function validateEvidenceItems(
       return `Evidence for criterion "${item.criterion}" has an empty quote.`;
     }
 
-    const citedCall = toolCallById.get(item.toolCallId);
+    const citedId = item.toolCallId.trim().replace(/^\[?toolCallId:\s*/i, "").replace(/\]$/, "");
+    const citedCall = toolCallById.get(citedId);
     if (!citedCall) {
-      return `Evidence for criterion "${item.criterion}" cites unknown toolCallId "${item.toolCallId}".`;
+      return `Evidence for criterion "${item.criterion}" cites unknown toolCallId "${item.toolCallId}". Use the id shown as [toolCallId: …] at the top of a tool result.`;
+    }
+
+    if (item.source === "screenshot") {
+      // A fact seen only in a screenshot cannot be quoted from text: the cited call must
+      // be an observe that actually had a screenshot. The second-opinion check sees the
+      // description and the page text, and the run's screenshots stay stored for review.
+      const isObserve = citedCall.toolName === "observe" || citedCall.toolName === "look";
+      if (!isObserve || !citedCall.screenshotPath) {
+        return `Screenshot evidence for criterion "${item.criterion}" must cite an observe that had a screenshot; tool call "${citedId}" has none.`;
+      }
+      continue;
     }
 
     if (!quoteAppearsInToolCall(trimmedQuote, citedCall)) {

@@ -276,7 +276,29 @@ function appendOrMergeMessage(
   }
 }
 
+/** Every tool result the model reads starts with its id, so `finish` can cite it. */
+function withToolCallId(block: LlmContentBlock, id: string): LlmContentBlock {
+  if (block.type !== "tool_result") return block;
+  const head = `[toolCallId: ${id}]`;
+  if (typeof block.content === "string") {
+    return { ...block, content: `${head}\n${block.content}` };
+  }
+  const [first, ...rest] = block.content;
+  if (first && first.type === "text") {
+    return { ...block, content: [{ ...first, text: `${head}\n${first.text}` }, ...rest] };
+  }
+  return { ...block, content: [{ type: "text", text: head }, ...block.content] };
+}
+
 function buildFullToolResultBlock(
+  call: ContextToolCall,
+  result: ContextToolResult | undefined,
+  isNewestLook: boolean,
+): LlmContentBlock {
+  return withToolCallId(buildToolResultBlockBody(call, result, isNewestLook), call.id);
+}
+
+function buildToolResultBlockBody(
   call: ContextToolCall,
   result: ContextToolResult | undefined,
   isNewestLook: boolean,

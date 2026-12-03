@@ -175,7 +175,7 @@ describe("checkpoint manager", () => {
 });
 
 describe("runner tool definitions", () => {
-  it("defines exactly the 8 primitive-era tools with no pay or approve tool", () => {
+  it("defines the 11 runner tools with no pay or approve tool", () => {
     const names = RUNNER_TOOLS.map((t) => t.name);
     expect(names).toEqual([
       "observe",
@@ -185,9 +185,12 @@ describe("runner tool definitions", () => {
       "recall",
       "ask_user",
       "hand_off",
+      "web_search",
+      "web_decide",
+      "run_helpers",
       "finish",
     ]);
-    expect(names).toHaveLength(8);
+    expect(names).toHaveLength(11);
     expect(names).not.toContain("pay");
     expect(names).not.toContain("approve");
 
@@ -332,7 +335,7 @@ describe("contextBuilder", () => {
     const turn1Block = turn1ResultMsg.content[0];
     expect(turn1Block.type).toBe("tool_result");
     if (turn1Block.type === "tool_result") {
-      expect(turn1Block.content).toBe("look: fandango.com/movies/123, 212 controls");
+      expect(turn1Block.content).toBe("[toolCallId: call_look_1]\nlook: fandango.com/movies/123, 212 controls");
     }
 
     // Turn 2's look (newest) must contain full elements, pageText, and image

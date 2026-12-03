@@ -24,6 +24,8 @@ import {
   type VapiCallEvent,
 } from "./channels/vapi";
 import { loadConfig } from "./config";
+import { webToolsFromEnv } from "./adapters/web/parallel";
+import { ParallelHelperRunner } from "./runner/helpers";
 import { DefaultEpisodeWriter } from "./model/memory/episodes";
 import { KnowledgeManager } from "./model/memory/knowledge";
 import { PostTaskLearner } from "./model/memory/learning";
@@ -323,10 +325,24 @@ async function main(): Promise<void> {
     readTunnelUrl() ??
     `http://127.0.0.1:${config.panelPort}`;
 
+  const webTools = webToolsFromEnv();
+  const helpers = new ParallelHelperRunner({
+    llm,
+    gate,
+    webTools,
+    makeEngine: (session, profileDir) =>
+      new AgentBrowserEngine({ allowedOrigin: "*", chromePath: config.chromePath, profileDir, session }),
+    model: process.env.HELPER_MODEL?.trim() || "claude-sonnet-5-5",
+    screenshotDir: path.resolve(APP_ROOT, config.screenshotDir),
+  });
+  console.log(`Web tools (Parallel): ${webTools ? "enabled" : "disabled (no PARALLEL_API_KEY)"}; helpers: up to 4 in parallel`);
+
   const runner = new TaskRunner({
     store,
     engine,
     llm,
+    webTools,
+    helpers,
     shopUrl,
     allowRealWeb: config.allowRealWeb,
     gate,
