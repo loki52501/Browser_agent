@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { PopupSummary, ScreenshotReason } from "../../model/types";
+import type { PageBlock, PopupSummary, ScreenshotReason } from "../../model/types";
 import type { ParsedPageElement } from "./snapshotParser";
 
 export interface Box {
@@ -157,3 +157,100 @@ export function composePageText(
   if (body !== undefined) parts.push(`Page behind the pop-up:\n${body}`);
   return parts.join("\n\n");
 }
+
+/**
+ * Roles `snapshot -i` lists for context (headings, say) that nothing acts on: an unmatched
+ * element with one of these is not added to the view as a control.
+ */
+const NOT_ACTIONABLE_ROLES: ReadonlySet<string> = new Set([
+  "heading", "img", "image", "paragraph", "statictext", "text", "generic", "group", "list",
+  "listitem", "region", "article", "main", "navigation", "banner", "contentinfo", "complementary",
+  "document", "table", "row", "cell", "columnheader", "rowheader", "figure", "separator", "dialog",
+  "alertdialog", "form", "labeltext", "presentation", "none", "iframe", "rootwebarea",
+]);
+
+function normName(s: string): string {
+  return s.replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+/**
+ * Gives each control block of the page-state probe the ref of its `snapshot -i` element, in
+ * order: same role and name first, then same role and name up to case and spaces, then the
+ * same name alone (the probe's role guess can differ from the accessibility tree's). A joined
+ * control takes the snapshot's role and name, which is what an act step resolves against.
+ * Snapshot elements the probe did not see (shadow roots, frames) follow as main controls,
+ * unless the probe stopped early (`truncated`): then the leftovers are mostly the unread rest
+ * of the page, footer links included, and would be shown as main content.
+ */
+export function joinBlocksToRefs(
+  blocks: PageBlock[],
+  elements: ParsedPageElement[],
+  opts: { truncated?: boolean } = {},
+): PageBlock[] {
+  const out = blocks.map((b) => ({ ...b }));
+  const used = new Set<number>();
+  const passes: Array<(b: PageBlock, el: ParsedPageElement) => boolean> = [
+    (b, el) => el.role === b.role && el.name === b.name,
+    (b, el) => el.role === b.role && normName(el.name) === normName(b.name ?? ""),
+    (b, el) => normName(b.name ?? "") !== "" && normName(el.name) === normName(b.name ?? ""),
+  ];
+  for (const matches of passes) {
+    for (const b of out) {
+      if (b.kind !== "control" || b.ref !== undefined) continue;
+      const i = elements.findIndex((el, j) => el.ref !== "" && !used.has(j) && matches(b, el));
+      if (i < 0) continue;
+      used.add(i);
+      const el = elements[i];
+      b.ref = el.ref;
+      b.role = el.role;
+      b.name = el.name;
+      if ((b.value === undefined || b.value === "") && el.value) b.value = el.value;
+    }
+  }
+  if (opts.truncated) return out;
+  elements.forEach((el, j) => {
+    if (el.ref === "" || used.has(j) || NOT_ACTIONABLE_ROLES.has(el.role.toLowerCase())) return;
+    out.push({
+      region: "main",
+      kind: "control",
+      ref: el.ref,
+      role: el.role,
+      name: el.name,
+      ...(el.value ? { value: el.value } : {}),
+    });
+  });
+  return out;
+}
+
+const LoadingSignSchema = z.object({
+  kind: z.enum(["spinner", "skeleton", "progressbar", "busy", "text", "disabled_buttons"]),
+  detail: z.string(),
+});
+
+const PageBlockSchema = z.object({
+  region: z.enum(["popup", "main", "header", "footer", "nav", "aside", "ad"]),
+  kind: z.enum(["heading", "text", "control"]),
+  text: z.string().optional(),
+  level: z.number().optional(),
+  role: z.string().optional(),
+  name: z.string().optional(),
+  value: z.string().optional(),
+  state: z.array(z.string()).optional(),
+});
+
+/** What PAGE_STATE_PROBE returns: PageStateRaw without refs, plus whether it hid a sensitive value. */
+export const PageStateProbeSchema = z.object({
+  url: z.string(),
+  title: z.string(),
+  openRequests: z.number(),
+  dialogs: z.array(z.string()),
+  loadErrors: z.array(z.string()),
+  blocks: z.array(PageBlockSchema),
+  scriptHosts: z.array(z.string()),
+  loadingSigns: z.array(LoadingSignSchema),
+  moneyInPlay: z.boolean().nullable(),
+  sensitive: z.boolean(),
+  truncated: z.boolean(),
+});
+
+export type PageStateProbeOutput = z.infer<typeof PageStateProbeSchema>;

@@ -1,4 +1,4 @@
-import type { PageElement, Snapshot } from "../../model/types";
+import type { PageBlock, PageElement, Snapshot } from "../../model/types";
 import type { ParsedPageElement } from "./snapshotParser";
 
 export const REDACTED_PLACEHOLDER = "[REDACTED]";
@@ -252,4 +252,42 @@ export function filterElementsByQuery<T extends PageElement>(
     }
     return tokens.every((token) => role.includes(token) || name.includes(token));
   });
+}
+
+/**
+ * Redacts page-view blocks as snapshot() redacts elements and page text: control names and
+ * values, heading and text lines. Order and every other field are kept.
+ */
+export function redactPageBlocks(
+  url: string,
+  title: string,
+  blocks: PageBlock[],
+): { blocks: PageBlock[]; hasSensitiveValue: boolean } {
+  const controls = blocks.filter((b) => b.kind === "control");
+  const lines = blocks.filter((b) => b.kind !== "control");
+  const red = redactSnapshot({
+    url,
+    title,
+    elements: controls.map((b) => ({
+      ref: b.ref ?? "",
+      role: b.role ?? "",
+      name: b.name ?? "",
+      ...(b.value !== undefined ? { value: b.value } : {}),
+    })),
+    ...(lines.length > 0 ? { pageText: lines.map((b) => (b.text ?? "").replace(/\r?\n/g, " ")).join("\n") } : {}),
+  });
+  const textOut = red.pageText !== undefined ? red.pageText.split("\n") : [];
+  let ci = 0;
+  let ti = 0;
+  const out = blocks.map((b): PageBlock => {
+    if (b.kind === "control") {
+      const el = red.elements[ci++];
+      const next: PageBlock = { ...b, name: el.name };
+      if (el.value !== undefined) next.value = el.value;
+      return next;
+    }
+    const t = textOut[ti++];
+    return b.text !== undefined ? { ...b, text: t ?? b.text } : b;
+  });
+  return { blocks: out, hasSensitiveValue: red.hasSensitiveValue };
 }

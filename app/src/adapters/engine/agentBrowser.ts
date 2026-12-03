@@ -4,11 +4,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
-import type { PageFacts, ScreenshotReason, Snapshot, Step, StepOutcome, TargetFacts } from "../../model/types";
+import type { PageFacts, PageStateRaw, ScreenshotReason, Snapshot, Step, StepOutcome, TargetFacts } from "../../model/types";
 import type { Engine, ProbeOptions, ProbeResult, SnapshotOptions } from "./Engine";
-import { filterElementsByQuery, redactSnapshot } from "./redaction";
+import { filterElementsByQuery, redactPageBlocks, redactSnapshot } from "./redaction";
 import {
   PAGE_FACTS_PROBE,
+  PAGE_STATE_PROBE,
   PAGE_SCROLL_AMOUNT,
   buildScrollTargetProbe,
   buildTargetProbe,
@@ -16,9 +17,11 @@ import {
   type ScrollResolution,
 } from "./probes";
 import {
+  PageStateProbeSchema,
   ViewFactsSchema,
   composePageText,
   decideAutoScreenshot,
+  joinBlocksToRefs,
   mergePopupElements,
   pngSize,
   type ViewFacts,
@@ -1014,6 +1017,42 @@ export class AgentBrowserEngine implements Engine {
       const probe = buildViewProbe(token);
       const res = await this.run(["eval", "-b", Buffer.from(probe, "utf8").toString("base64")]);
       return parseProbeOutput(res, ViewFactsSchema);
+    } catch (err) {
+      return probeFail("exception", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * Facts for the compact page view: the page-state probe, then `snapshot -i` (its refs are
+   * the newest and act() may reuse them), joined by ref; names, values and text redacted as
+   * in snapshot().
+   */
+  async pageState(opts: ProbeOptions = {}): Promise<ProbeResult<PageStateRaw>> {
+    try {
+      if (opts.signal?.aborted) return probeFail("aborted");
+      this.clearProbeCache();
+      const generation = this.probeGeneration;
+      const res = await this.run(["eval", "-b", Buffer.from(PAGE_STATE_PROBE, "utf8").toString("base64")]);
+      const probed = parseProbeOutput(res, PageStateProbeSchema);
+      if (!probed.value) return probeFail(probed.reason ?? "eval-failed", probed.detail);
+      if (opts.signal?.aborted) return probeFail("aborted");
+      const snap = await this.run(["snapshot", "-i"]);
+      if (snap.code !== 0) return probeFail("snapshot-failed", cliError(snap));
+      const elements = parseSnapshot(unwrapTextOutput(snap.stdout, "snapshot"));
+      const { sensitive, truncated, ...raw } = probed.value;
+      if (generation === this.probeGeneration) {
+        this.probeCache = { url: raw.url, elements, at: Date.now() };
+      }
+      const joined = joinBlocksToRefs(raw.blocks, elements, { truncated });
+      const red = redactPageBlocks(raw.url, raw.title, joined);
+      return {
+        value: {
+          ...raw,
+          blocks: red.blocks,
+          ...(sensitive || red.hasSensitiveValue ? { hasSensitiveValue: true } : {}),
+          ...(truncated ? { truncated: true } : {}),
+        },
+      };
     } catch (err) {
       return probeFail("exception", err instanceof Error ? err.message : String(err));
     }

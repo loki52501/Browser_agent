@@ -1,4 +1,4 @@
-import type { PageFacts, Snapshot, Step, StepOutcome, TargetFacts } from "../../model/types";
+import type { PageFacts, PageStateRaw, Snapshot, Step, StepOutcome, TargetFacts } from "../../model/types";
 import type { ViewFacts } from "./pageView";
 
 /** Options for capturing a browser page snapshot. */
@@ -62,4 +62,9 @@ export interface Engine {
    * `matchedName` then says whether its text matches `describe`.
    */
   probePoint?(point: { x: number; y: number }, describe: string, opts?: ProbeOptions): Promise<ProbeResult<TargetFacts>>;
+  /**
+   * Facts for the compact page view: one page-state probe plus one `snapshot -i`, joined by
+   * ref, with sensitive values redacted. Its refs are the newest, as after `snapshot()`.
+   */
+  pageState?(opts?: ProbeOptions): Promise<ProbeResult<PageStateRaw>>;
 }

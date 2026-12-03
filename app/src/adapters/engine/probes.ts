@@ -560,3 +560,322 @@ export const PAGE_FACTS_PROBE = `(function () {
   if (SAVED.test(scanned)) signals.push("saved card");
   return JSON.stringify({ moneyInPlay: signals.length > 0, moneySignals: signals });
 })()`;
+
+/** Window property where the settle script (Task 3) keeps its counters, e.g. `openRequests`. */
+export const SETTLE_GLOBAL = "__agentSettle";
+
+/** Limits of the page-state probe. */
+export const PAGE_STATE_RULES = {
+  /** Characters of one text block, heading or control name. */
+  textCap: 300,
+  valueCap: 100,
+  maxBlocks: 1500,
+  maxElements: 20000,
+  maxErrors: 5,
+  maxScriptHosts: 30,
+  maxLoadingSigns: 5,
+} as const;
+
+/** Controls the page view lists: the gate's control list plus field and widget roles. */
+const STATE_CONTROL_SELECTOR =
+  CONTROL_SELECTOR +
+  ",[role=combobox],[role=textbox],[role=searchbox],[role=slider],[role=listbox],[role=menuitemcheckbox],[role=menuitemradio],[role=treeitem]";
+
+/**
+ * The page-state probe behind the compact page view. Walks shown elements in reading order,
+ * open pop-ups first (plan 1's openPopups order, each pop-up's close button first), and returns
+ * JSON blocks (heading, text, control) tagged with their region: popup, ad (labelled as one),
+ * header and footer (page-level only, as ARIA's banner and contentinfo), nav, aside, else main.
+ * Also open requests (from the settle script's counters, 0 when not installed), failed loads,
+ * script hosts, plain loading signs, and money in play (the page-facts probe). Controls carry
+ * no ref: the engine joins them to `snapshot -i` by role and name. Password and card field
+ * values are never read out.
+ */
+export const PAGE_STATE_PROBE = `(function () {
+  ${AD_HELPER}
+  ${POPUP_HELPER}
+  var RULES = ${JSON.stringify(PAGE_STATE_RULES)};
+  var CONTROLS = ${JSON.stringify(STATE_CONTROL_SELECTOR)};
+  var CLOSE_RE = /^(close|dismiss|x)\\b|^[\\u00d7\\u2715]|\\bclose\\b/i;
+  var SKIP = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1, IFRAME: 1, OBJECT: 1, EMBED: 1, HEAD: 1 };
+  var blocks = [], walked = 0, sensitive = false, truncated = false, loading = [];
+  var listed = new Set();
+  var buf = [], bufRegion = null;
+  function clean(s) { return String(s == null ? "" : s).replace(/\\s+/g, " ").trim(); }
+  function cap(s, n) { return s.length > n ? s.slice(0, n - 1) + "\\u2026" : s; }
+  function flush() {
+    if (buf.length && blocks.length < RULES.maxBlocks) {
+      var t = clean(buf.join(" "));
+      if (t) blocks.push({ region: bufRegion, kind: "text", text: cap(t, RULES.textCap) });
+    }
+    buf = [];
+    bufRegion = null;
+  }
+  function push(b) {
+    flush();
+    if (blocks.length < RULES.maxBlocks) blocks.push(b);
+    else truncated = true;
+  }
+  function typeOf(e) { return String(e.getAttribute("type") || "").toLowerCase(); }
+  function roleOf(e) {
+    var r = clean(e.getAttribute("role")).split(" ")[0].toLowerCase();
+    if (r) return r;
+    var tag = e.tagName, type = typeOf(e);
+    if (tag === "A") return "link";
+    if (tag === "BUTTON" || tag === "SUMMARY") return "button";
+    if (tag === "SELECT") return e.multiple || e.size > 1 ? "listbox" : "combobox";
+    if (tag === "TEXTAREA") return "textbox";
+    if (tag === "INPUT") {
+      if (type === "checkbox") return "checkbox";
+      if (type === "radio") return "radio";
+      if (type === "button" || type === "submit" || type === "reset" || type === "image") return "button";
+      if (type === "range") return "slider";
+      if (type === "number") return "spinbutton";
+      if (e.hasAttribute("list")) return "combobox";
+      if (type === "search") return "searchbox";
+      return "textbox";
+    }
+    return tag.toLowerCase();
+  }
+  function textOfNode(n) { return clean(n.innerText || n.textContent); }
+  // A control's name from its content, as the accessibility tree reads it: aria-hidden and
+  // hidden parts left out (fandango.com's date buttons read "Friday, December 18", not
+  // "... FRI DEC 18"), image alt text kept; so it joins to the snapshot's name.
+  function transformed(v, tt) {
+    if (tt === "uppercase") return v.toUpperCase();
+    if (tt === "lowercase") return v.toLowerCase();
+    if (tt === "capitalize") return v.replace(/(^|\\s)(\\S)/g, function (m, a, b) { return a + b.toUpperCase(); });
+    return v;
+  }
+  function contentName(e) {
+    var out = [], len = 0;
+    (function add(n, tt) {
+      if (len > RULES.textCap) return;
+      if (n.nodeType === 3) {
+        var v = transformed(String(n.nodeValue || ""), tt);
+        out.push(v);
+        len += v.length;
+        return;
+      }
+      if (n.nodeType !== 1 || SKIP[n.tagName]) return;
+      var cs = getComputedStyle(n);
+      // A block (an absolutely placed sr-only span counts as one) is set off by spaces.
+      var block = n !== e && !/^(inline|contents)/.test(cs.display);
+      if (n !== e) {
+        if (n.getAttribute("aria-hidden") === "true") return;
+        if (cs.display === "none" || cs.visibility === "hidden") return;
+        if (n.tagName === "IMG") {
+          var r = String(n.getAttribute("role") || "").toLowerCase();
+          if (r !== "presentation" && r !== "none") out.push(" " + String(n.getAttribute("alt") || "") + " ");
+          return;
+        }
+      }
+      if (block) out.push(" ");
+      var ch = kids(n);
+      for (var i = 0; i < ch.length; i++) add(ch[i], cs.textTransform);
+      if (block) out.push(" ");
+    })(e, "none");
+    return clean(out.join(""));
+  }
+  function nameOf(e) {
+    var ids = clean(e.getAttribute("aria-labelledby"));
+    if (ids) {
+      var parts = ids.split(" ").map(function (id) { var n = document.getElementById(id); return n ? textOfNode(n) : ""; }).filter(Boolean);
+      if (parts.length) return parts.join(" ");
+    }
+    var a = clean(e.getAttribute("aria-label"));
+    if (a) return a;
+    var tag = e.tagName, type = typeOf(e);
+    var field = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+    if (field && e.labels && e.labels.length) {
+      var l = clean(Array.prototype.map.call(e.labels, textOfNode).join(" "));
+      if (l) return l;
+    }
+    if (tag === "INPUT" && (type === "button" || type === "submit" || type === "reset")) {
+      return clean(e.value) || (type === "submit" ? "Submit" : type === "reset" ? "Reset" : "");
+    }
+    if (tag === "INPUT" && type === "image") return clean(e.getAttribute("alt"));
+    if (!field) {
+      var t = contentName(e);
+      if (t) return t;
+      var img = e.querySelector("img[alt]");
+      if (img && clean(img.getAttribute("alt"))) return clean(img.getAttribute("alt"));
+    }
+    return clean(e.getAttribute("title")) || clean(e.getAttribute("placeholder"));
+  }
+  function valueOf(e) {
+    var tag = e.tagName, type = typeOf(e);
+    if (tag === "INPUT") {
+      if (/^(checkbox|radio|button|submit|reset|image|file|hidden)$/.test(type)) return "";
+      var ac = String(e.getAttribute("autocomplete") || "").toLowerCase();
+      if (type === "password" || ac.indexOf("cc-") === 0) {
+        if (e.value) { sensitive = true; return "[REDACTED]"; }
+        return "";
+      }
+      return String(e.value || "");
+    }
+    if (tag === "TEXTAREA") return String(e.value || "");
+    if (tag === "SELECT") {
+      var o = e.selectedOptions && e.selectedOptions[0];
+      return o ? clean(o.label || o.textContent) : "";
+    }
+    return clean(e.getAttribute("aria-valuetext") || e.getAttribute("aria-valuenow") || "");
+  }
+  function stateOf(e) {
+    var s = [];
+    if (e.disabled === true || e.getAttribute("aria-disabled") === "true") s.push("disabled");
+    var ex = e.getAttribute("aria-expanded");
+    if (e.tagName === "SUMMARY" && e.parentElement && e.parentElement.tagName === "DETAILS") ex = e.parentElement.open ? "true" : "false";
+    if (ex === "true") s.push("expanded");
+    else if (ex === "false") s.push("collapsed");
+    if (e.checked === true || e.getAttribute("aria-checked") === "true") s.push("checked");
+    if (e.getAttribute("aria-pressed") === "true") s.push("pressed");
+    if (e.getAttribute("aria-selected") === "true") s.push("selected");
+    if (e.getAttribute("aria-busy") === "true") s.push("busy");
+    return s;
+  }
+  function control(e, region) {
+    var b = { region: region, kind: "control", role: roleOf(e), name: cap(nameOf(e), RULES.textCap) };
+    var v = cap(valueOf(e), RULES.valueCap);
+    if (v) b.value = v;
+    var st = stateOf(e);
+    if (st.length) b.state = st;
+    return b;
+  }
+  function isHeading(e) {
+    return /^H[1-6]$/.test(e.tagName) || String(e.getAttribute("role") || "").toLowerCase() === "heading";
+  }
+  function levelOf(e) {
+    var m = /^H([1-6])$/.exec(e.tagName);
+    if (m) return Number(m[1]);
+    var l = Number(e.getAttribute("aria-level"));
+    return l > 0 ? l : 2;
+  }
+  // header and footer are page chrome only outside article, aside, main, nav and section.
+  function landmarkOf(e, sectioned) {
+    var t = e.tagName, r = String(e.getAttribute("role") || "").toLowerCase();
+    if (r === "banner" || (t === "HEADER" && !sectioned)) return "header";
+    if (r === "contentinfo" || (t === "FOOTER" && !sectioned)) return "footer";
+    if (t === "NAV" || r === "navigation") return "nav";
+    if (t === "ASIDE" || r === "complementary") return "aside";
+    return null;
+  }
+  function kids(e) {
+    if (e.shadowRoot) return e.shadowRoot.childNodes;
+    if (e.tagName === "SLOT" && e.assignedNodes) {
+      var a = e.assignedNodes({ flatten: true });
+      if (a.length) return a;
+    }
+    return e.childNodes;
+  }
+  function noteLoading(e, region, shown) {
+    if (!shown || loading.length >= RULES.maxLoadingSigns || (region !== "main" && region !== "popup")) return;
+    var r = String(e.getAttribute("role") || "").toLowerCase();
+    var label = cap(clean(e.getAttribute("aria-label")) || e.tagName.toLowerCase(), 80);
+    if (r === "progressbar" || e.tagName === "PROGRESS") loading.push({ kind: "progressbar", detail: label });
+    else if (e.getAttribute("aria-busy") === "true") loading.push({ kind: "busy", detail: label });
+  }
+  function walk(e, region, sectioned, noText) {
+    if (walked++ > RULES.maxElements || blocks.length >= RULES.maxBlocks) {
+      truncated = true;
+      return;
+    }
+    var tag = e.tagName;
+    if (SKIP[tag]) return;
+    if (region !== "popup" && popupSet.has(e)) return;
+    var cs = getComputedStyle(e);
+    if (cs.display === "none") return;
+    var choice = tag === "INPUT" && /^(checkbox|radio)$/.test(typeOf(e));
+    // A styled checkbox or radio often hides its real input; it still counts.
+    if (Number(cs.opacity) === 0 && !choice) return;
+    if (region === "main" || region === "header" || region === "footer" || region === "nav" || region === "aside") {
+      if (isAd(e)) region = "ad";
+      else if (region === "main") region = landmarkOf(e, sectioned) || "main";
+    }
+    var role = String(e.getAttribute("role") || "").toLowerCase();
+    if (/^(ARTICLE|ASIDE|MAIN|NAV|SECTION)$/.test(tag) || role === "main" || role === "region") sectioned = true;
+    var shown = cs.visibility === "visible";
+    noteLoading(e, region, shown);
+    var r = null;
+    function hasBox() {
+      if (!r) r = e.getBoundingClientRect();
+      return r.width > 1 && r.height > 1;
+    }
+    if (e.matches(CONTROLS)) {
+      if (!listed.has(e) && shown && (choice || hasBox())) {
+        listed.add(e);
+        push(control(e, region));
+      }
+      noText = true;
+    } else if (isHeading(e)) {
+      var ht = textOfNode(e);
+      if (shown && ht && hasBox()) push({ region: region, kind: "heading", text: cap(ht, RULES.textCap), level: levelOf(e) });
+      noText = true;
+    }
+    if (tag.toLowerCase() === "svg") noText = true;
+    var isBlock = !/^(inline|contents)/.test(cs.display);
+    if (isBlock) flush();
+    var ch = kids(e);
+    for (var i = 0; i < ch.length; i++) {
+      var c = ch[i];
+      if (c.nodeType === 1) walk(c, region, sectioned, noText);
+      else if (c.nodeType === 3 && !noText && shown && String(c.nodeValue || "").trim() && hasBox()) {
+        if (bufRegion !== null && bufRegion !== region) flush();
+        bufRegion = region;
+        buf.push(c.nodeValue);
+      }
+    }
+    if (isBlock) flush();
+  }
+  var popups = openPopups();
+  var popupSet = new Set(popups);
+  for (var p = 0; p < popups.length; p++) {
+    var btns = popups[p].querySelectorAll("button,[role=button],a");
+    for (var q = 0; q < btns.length; q++) {
+      var cn = nameOf(btns[q]);
+      if (cn && CLOSE_RE.test(cn) && isShown(btns[q]) && visRect(btns[q])) {
+        listed.add(btns[q]);
+        push(control(btns[q], "popup"));
+        break;
+      }
+    }
+    walk(popups[p], "popup", false, false);
+    flush();
+  }
+  if (document.body) walk(document.body, "main", false, false);
+  flush();
+  var errors = [];
+  try {
+    var entries = performance.getEntriesByType("navigation").concat(performance.getEntriesByType("resource"));
+    for (var k = 0; k < entries.length && errors.length < RULES.maxErrors; k++) {
+      var st = Number(entries[k].responseStatus || 0);
+      if (st < 400) continue;
+      try { var u = new URL(entries[k].name); errors.push(st + " " + u.host + u.pathname.slice(0, 80)); } catch (e1) { errors.push(String(st)); }
+    }
+  } catch (e2) { errors = []; }
+  var hosts = [];
+  var scripts = document.querySelectorAll("script[src]");
+  for (var s = 0; s < scripts.length && hosts.length < RULES.maxScriptHosts; s++) {
+    try {
+      var h = new URL(scripts[s].getAttribute("src"), document.baseURI).hostname.toLowerCase();
+      if (h && hosts.indexOf(h) < 0) hosts.push(h);
+    } catch (e3) { /* unparsable src */ }
+  }
+  var counters = window[${JSON.stringify(SETTLE_GLOBAL)}];
+  var open = counters && Number(counters.openRequests) > 0 ? Number(counters.openRequests) : 0;
+  var money = null;
+  try { money = JSON.parse(${PAGE_FACTS_PROBE}).moneyInPlay === true; } catch (e4) { money = null; }
+  return JSON.stringify({
+    url: String(location.href),
+    title: String(document.title || ""),
+    openRequests: open,
+    dialogs: [],
+    loadErrors: errors,
+    blocks: blocks,
+    scriptHosts: hosts,
+    loadingSigns: loading,
+    moneyInPlay: money,
+    sensitive: sensitive,
+    truncated: truncated,
+  });
+})()`;

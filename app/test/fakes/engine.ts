@@ -7,6 +7,7 @@ import type {
 import type {
   PageElement,
   PageFacts,
+  PageStateRaw,
   PopupSummary,
   ScreenshotReason,
   TargetFacts,
@@ -25,6 +26,8 @@ export interface ScriptedPage {
   /** What a `screenshot: "auto"` snapshot finds on this page (empty or absent: no screenshot). */
   autoScreenshotReasons?: ScreenshotReason[];
   popups?: PopupSummary[];
+  /** What `pageState()` returns on this page; absent: built from the elements and page text. */
+  pageState?: PageStateRaw;
 }
 
 /** Optional dynamic handler invoked for each step in `FakeEngine.act`. */
@@ -90,6 +93,7 @@ export class FakeEngine implements Engine {
   public readonly describeTargetCalls: Step[] = [];
   public pageFactsCalls = 0;
   public readonly snapshotCalls: SnapshotOptions[] = [];
+  public pageStateCalls = 0;
   public readonly probePointCalls: Array<{ point: { x: number; y: number }; describe: string }> = [];
 
   private currentUrl: string;
@@ -262,6 +266,36 @@ export class FakeEngine implements Engine {
     return this.pointFactsValue
       ? { value: structuredClone(this.pointFactsValue) }
       : { value: null, reason: "not-resolved" };
+  }
+
+  async pageState(_opts?: ProbeOptions): Promise<ProbeResult<PageStateRaw>> {
+    this.pageStateCalls += 1;
+    const page = this.resolvePage(this.currentUrl);
+    if (page.pageState) return { value: structuredClone(page.pageState) };
+    const facts = this.pageFactsValue;
+    const money = facts instanceof Error || facts === null ? null : facts.moneyInPlay;
+    const blocks: PageStateRaw["blocks"] = [];
+    for (const el of page.elements.filter((e) => e.scope === "popup")) {
+      blocks.push({ region: "popup", kind: "control", ref: el.ref, role: el.role, name: el.name });
+    }
+    if (page.pageText) blocks.push({ region: "main", kind: "text", text: page.pageText });
+    for (const el of page.elements.filter((e) => e.scope !== "popup")) {
+      blocks.push({ region: "main", kind: "control", ref: el.ref, role: el.role, name: el.name });
+    }
+    return {
+      value: {
+        url: this.currentUrl,
+        title: page.title ?? "",
+        openRequests: 0,
+        dialogs: [],
+        loadErrors: [],
+        blocks,
+        scriptHosts: [],
+        loadingSigns: [],
+        moneyInPlay: money,
+        ...(page.hasSensitiveValue ? { hasSensitiveValue: true } : {}),
+      },
+    };
   }
 
   async pageFacts(): Promise<PageFacts | null> {

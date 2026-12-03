@@ -47,6 +47,46 @@ export type LoadingSign = {
   detail: string;
 };
 
+/** Where a block of the page view sits. */
+export type PageRegion = "popup" | "main" | "header" | "footer" | "nav" | "aside" | "ad";
+
+/** One heading, run of visible text, or control of the page, in reading order (pop-ups first). */
+export interface PageBlock {
+  region: PageRegion;
+  kind: "heading" | "text" | "control";
+  text?: string;
+  level?: number;
+  /** Snapshot ref ("@e7") of a control; absent when the snapshot had no match. */
+  ref?: string;
+  role?: string;
+  name?: string;
+  value?: string;
+  /** e.g. "disabled", "expanded", "collapsed", "checked", "selected", "busy". */
+  state?: string[];
+}
+
+/** Raw facts behind the compact page view: one `snapshot -i` and one page-state probe, joined by ref. */
+export interface PageStateRaw {
+  url: string;
+  title: string;
+  openRequests: number;
+  dialogs: string[];
+  loadErrors: string[];
+  blocks: PageBlock[];
+  scriptHosts: string[];
+  loadingSigns: LoadingSign[];
+  moneyInPlay: boolean | null;
+  /** A sensitive value was redacted from the blocks (no screenshot may be kept). */
+  hasSensitiveValue?: boolean;
+  /** The probe stopped at its block or element limit; the page goes on past the last block. */
+  truncated?: boolean;
+}
+
+/** `role|name|nth` keys of the controls seen in the last page view, kept per task. */
+export interface PageViewMemory {
+  keys: string[];
+}
+
 /** How the wait after a step ended. */
 export interface SettleRecord {
   ms: number;
