@@ -180,7 +180,9 @@ export class AnthropicLlm implements LlmAdapter {
   private readonly model: string;
 
   constructor(opts: AnthropicLlmOptions) {
-    this.client = opts.client ?? new Anthropic({ apiKey: opts.apiKey });
+    // A hung connection gives up after 2 minutes and is retried (up to 4 times with backoff),
+    // so a brief API or network stall does not fail the whole task.
+    this.client = opts.client ?? new Anthropic({ apiKey: opts.apiKey, timeout: 120_000, maxRetries: 4 });
     this.model = opts.model;
   }
 

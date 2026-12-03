@@ -10,7 +10,26 @@ import type { PageBlock, PageRegion, PageStateRaw } from "../../model/types";
 export const NOISE_RULES: Array<{ dialogText: RegExp; buttonNames: string[]; popupOnly?: boolean }> = [
   {
     dialogText: /\bcookies?\b|\bconsent\b|privacy (preferences|choices|settings)/i,
+    // Owner rule: cookie banners may always be answered; the minimal option first, else accept.
     buttonNames: [
+      "Reject all",
+      "Reject all cookies",
+      "Reject non-essential",
+      "Reject optional cookies",
+      "Necessary only",
+      "Necessary cookies only",
+      "Only necessary",
+      "Only necessary cookies",
+      "Use necessary cookies only",
+      "Accept necessary",
+      "Accept necessary cookies",
+      "Accept only necessary",
+      "Essential only",
+      "Only essential",
+      "Accept essential cookies",
+      "Decline all",
+      "Decline optional cookies",
+      "Continue without accepting",
       "Accept all",
       "Accept all cookies",
       "Accept cookies",
