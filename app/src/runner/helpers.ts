@@ -235,9 +235,12 @@ export class ParallelHelperRunner implements HelperRunner {
 
     try {
       await engine.start();
-      if (brief.startUrl && /^https?:\/\//i.test(brief.startUrl)) {
-        await engine.act([{ action: "navigate", url: brief.startUrl } as Step]);
-      }
+      // A new session's first command also launches the browser. open() loads about:blank
+      // first, so the launch and a heavy first page each get their own time limit (a batched
+      // navigate on a fresh session took ~30 s on Fandango and timed out).
+      const firstUrl = brief.startUrl && /^https?:\/\//i.test(brief.startUrl) ? brief.startUrl : "https://duckduckgo.com/";
+      progress(`starting browser on ${firstUrl}`);
+      await engine.open(firstUrl);
       const messages: LlmMessage[] = [
         {
           role: "user",
