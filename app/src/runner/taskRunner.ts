@@ -87,6 +87,7 @@ import { extractAmountFromText } from "./gate";
 import { classifyScope } from "./scope";
 import { formatDecision, formatSearchResults, type DecisionQuestion, type WebTools } from "../adapters/web/parallel";
 import type { HelperRunner } from "./helpers";
+import { MAX_HELPER_ROUNDS, orchestratorRoundNote, previousTaskContext } from "./orchestration";
 import { formatSnapshotText } from "./snapshotText";
 import { clickWasCovered, resolveClickPoint, type ScreenshotStamp } from "./visualView";
 import {
@@ -1989,6 +1990,8 @@ export class TaskRunner implements Runner {
     let samePageTurns = 0;
     let lastObservedUrl = "";
     let lastStepFailed = task.consecutiveFailedTurns > 0;
+    // A follow-up in the same conversation starts from the previous request's result.
+    const previousTaskSummary = await this.loadPreviousTaskContext(task);
 
     while (true) {
       if (control.cancelRequested) {
@@ -2051,6 +2054,7 @@ export class TaskRunner implements Runner {
       const context = buildLlmContext({
         goal: task.goal,
         checkpoint: task.checkpoint,
+        previousTaskSummary: previousTaskSummary ?? undefined,
         turns,
         stablePersonaText,
         retrievedMemoryText,
@@ -3662,6 +3666,25 @@ export class TaskRunner implements Runner {
     }
   }
 
+  /** Helper rounds this task has already run (refused calls do not count). */
+  private async helperRoundsSoFar(taskId: string): Promise<number> {
+    const calls = await this.store.toolCalls.listByTask(taskId);
+    return calls.filter(
+      (c) => c.toolName === "run_helpers" && !(c.resultJson as { error?: string } | null)?.error
+    ).length;
+  }
+
+  /** The previous ended request of this task's conversation, for a follow-up's first message. */
+  private async loadPreviousTaskContext(task: TaskRecord): Promise<string | null> {
+    try {
+      const tasks = await this.store.tasks.listByConversation(task.conversationId);
+      return previousTaskContext(task, tasks, this.now());
+    } catch (err) {
+      this.log(`[conversation] previous task context unavailable: ${errorText(err)}`);
+      return null;
+    }
+  }
+
   /** run_helpers: parallel look-up helpers, each in its own browser; their reports are the result. */
   private async handleRunHelpersTool(
     task: TaskRecord,
@@ -3689,10 +3712,18 @@ export class TaskRunner implements Runner {
       resultText = "Invalid run_helpers arguments: give 1-4 helpers with a brief each.";
       resultJson = { error: "invalid_args" };
       isError = true;
+    } else if ((await this.helperRoundsSoFar(task.id)) >= MAX_HELPER_ROUNDS) {
+      resultText = `All ${MAX_HELPER_ROUNDS} helper rounds are used. Finish now with what you have: done if every criterion is proven, otherwise could_not saying what is still unknown.`;
+      resultJson = { error: "helper_rounds_exhausted" };
+      isError = true;
     } else {
+      const round = (await this.helperRoundsSoFar(task.id)) + 1;
+      const latest = (await this.store.tasks.get(task.id)) ?? task;
+      const criteria = latest.checkpoint.criteria;
       const reports = await this.helpers.run({
         taskId: task.id,
         goal: task.goal,
+        criteria,
         briefs,
         isCancelled: () => control.cancelRequested,
         onProgress: (line) => this.log(`[helpers] ${line}`),
@@ -3700,7 +3731,12 @@ export class TaskRunner implements Runner {
       resultText = reports
         .map((r, i) => `Helper ${i + 1} (${r.status}, ${Math.round(r.ms / 1000)} s): ${briefs[i].brief}\n${r.report}`)
         .join("\n\n");
-      resultJson = { reports };
+      resultText += `\n\n${orchestratorRoundNote(
+        round,
+        criteria,
+        reports.map((r, i) => ({ status: r.status, brief: briefs[i].brief, report: r.report })),
+      )}`;
+      resultJson = { reports, round };
       isError = reports.every((r) => r.status !== "done");
     }
     await this.store.toolCalls.append({

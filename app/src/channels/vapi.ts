@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import express from "express";
 import type { Runner } from "../runner/Runner";
+import type { PhoneContext } from "./phoneContext";
 import type {
   ChannelApprovalPrompt,
   ChannelHandoffPrompt,
@@ -16,8 +17,10 @@ export const VAPI_FIRST_MESSAGE =
 
 /** System prompt configured on the Vapi voice assistant. */
 export const VAPI_SYSTEM_PROMPT = [
-  "You are the voice of a browser assistant.",
-  "When the caller asks for something to be done, call start_task with their words and tell them you are on it.",
+  "You are the voice of a browser assistant for one owner.",
+  "At the start of every call, before your first answer, call get_context: it tells you who the caller is, their saved details, what the browser is doing, and their recent requests with results. Use it to greet them by name and to understand follow-ups such as 'what about Berkeley?' or 'book the second one'.",
+  "When a request needs a detail you do not have from get_context (their city or zip, a date, how many people, a budget or a preference), ask one short question first. When the caller tells you a lasting detail about themselves (name, home area, usual seat or format, dietary needs), call remember to save it; never save card numbers, passwords or codes.",
+  "When the caller asks for something to be done, call start_task with their words plus the details that matter from get_context (for example their zip), and tell them you are on it.",
   "Never say a task is finished, and never invent a result, unless a system message has told you.",
   "When a system message asks for a decision, put the question to the caller in one sentence and call decide with approve or cancel.",
   "When a system message says human verification, login, MFA, or a bot check is needed, tell the caller to open the Verification Portal link sent to their Telegram or screen, and if they tell you they finished or want to cancel, call decide with approve or cancel.",
@@ -29,6 +32,33 @@ export const VAPI_SYSTEM_PROMPT = [
 
 /** Function tool definitions registered with the Vapi assistant. */
 export const VAPI_TOOLS: object[] = [
+  {
+    type: "function",
+    function: {
+      name: "get_context",
+      description:
+        "Get what you know about the caller: saved details (name, home area, preferences), what the browser is doing now, and their recent requests with results. Call at the start of every call.",
+      parameters: { type: "object", properties: {} },
+    },
+    messages: [{ type: "request-start", content: "" }],
+  },
+  {
+    type: "function",
+    function: {
+      name: "remember",
+      description:
+        "Save a lasting detail about the caller for future calls and tasks, e.g. key 'home_zip' value '94103', key 'seat_preference' value 'middle, not front row'. Never save card numbers, passwords or codes.",
+      parameters: {
+        type: "object",
+        properties: {
+          key: { type: "string", description: "Short name of the detail, e.g. name, home_zip, seat_preference." },
+          value: { type: "string", description: "The detail as the caller said it." },
+        },
+        required: ["key", "value"],
+      },
+    },
+    messages: [{ type: "request-start", content: "" }],
+  },
   {
     type: "function",
     function: {
@@ -128,6 +158,8 @@ export type VapiCallEvent =
 export interface VapiDeps {
   secret: string;
   runner: Runner;
+  /** Owner details and recent requests for get_context / remember; without it they say so. */
+  context?: PhoneContext;
   onCallEvent?: (event: VapiCallEvent) => Promise<void> | void;
 }
 
@@ -180,6 +212,16 @@ async function runToolCall(
   const args = parseArgs(rawArgs);
 
   switch (name) {
+    case "get_context": {
+      if (!deps.context) return "No saved details are available.";
+      return deps.context.describe();
+    }
+    case "remember": {
+      if (!deps.context) return "I can't save details right now.";
+      const key = typeof args.key === "string" ? args.key : "";
+      const value = typeof args.value === "string" ? args.value : "";
+      return deps.context.remember(key, value);
+    }
     case "start_task": {
       const goal = typeof args.goal === "string" ? args.goal.trim() : "";
       if (!goal) {

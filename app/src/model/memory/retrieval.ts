@@ -477,16 +477,17 @@ export class TwoStageRetriever implements Retriever {
     requireQueryMatchInFallback: boolean
   ): Promise<EpisodeRecord[]> {
     const trimmed = query.trim();
-    const searched =
+    const searched = (
       trimmed.length > 0
         ? await this.store.episodes.search(trimmed, undefined, EPISODE_FETCH_LIMIT)
-        : [];
+        : []
+    ).filter(isLiveEpisode);
 
     if (searched.length >= EPISODE_FETCH_LIMIT) {
       return searched;
     }
 
-    const recent = await this.store.episodes.listRecent(EPISODE_FETCH_LIMIT);
+    const recent = (await this.store.episodes.listRecent(EPISODE_FETCH_LIMIT)).filter(isLiveEpisode);
     const seenIds = new Set(searched.map((ep) => ep.id));
     const queryTokens = uniqueTokens([trimmed]);
     const merged = [...searched];
@@ -837,4 +838,12 @@ export class TwoStageRetriever implements Retriever {
       }
     }
   }
+}
+
+/** Owner feedback value that takes an episode out of memory without deleting it. */
+export const RETIRED_EPISODE = "retired";
+
+/** False for episodes the owner (or a cleanup) retired: their lessons may be stale. */
+export function isLiveEpisode(ep: EpisodeRecord): boolean {
+  return ep.ownerFeedback !== RETIRED_EPISODE;
 }

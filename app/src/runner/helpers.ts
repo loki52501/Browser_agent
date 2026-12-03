@@ -31,6 +31,8 @@ export interface HelperReport {
 export interface HelperRunInput {
   taskId: string;
   goal: string;
+  /** The owner's success criteria the lead recorded, so a helper aims at what matters. */
+  criteria?: readonly string[];
   briefs: HelperBrief[];
   isCancelled?: () => boolean;
   onProgress?: (line: string) => void;
@@ -260,7 +262,11 @@ export class ParallelHelperRunner implements HelperRunner {
           content: [
             {
               type: "text",
-              text: `The lead's overall goal (context only): ${input.goal}\n\nYour brief: ${brief.brief}${
+              text: `The owner's request (context only): ${input.goal}${
+                input.criteria && input.criteria.length > 0
+                  ? `\nWhat the owner needs proven (your brief covers part of it):\n${input.criteria.map((c) => `- ${c}`).join("\n")}`
+                  : ""
+              }\n\nYour brief: ${brief.brief}${
                 brief.startUrl ? `\nYour browser is already on ${brief.startUrl}.` : ""
               }\n\nYou have about ${Math.round(this.budgetMs / 1000)} seconds. Start now.`,
             },

@@ -26,6 +26,7 @@ import {
 import { loadConfig } from "./config";
 import { webToolsFromEnv } from "./adapters/web/parallel";
 import { ParallelHelperRunner } from "./runner/helpers";
+import { PhoneContextService } from "./channels/phoneContext";
 import { DefaultEpisodeWriter } from "./model/memory/episodes";
 import { KnowledgeManager } from "./model/memory/knowledge";
 import { PostTaskLearner } from "./model/memory/learning";
@@ -393,6 +394,18 @@ async function main(): Promise<void> {
         createVapiRouter({
           secret: config.vapiWebhookSecret,
           runner: vapiRunner,
+          context: new PhoneContextService({
+            listFacts: () => store.persona.listFacts(),
+            setFact: async (key, value) => {
+              await persona.setStatedFact(key, value, "phone");
+            },
+            recentEpisodes: (limit) => store.episodes.listRecent(limit),
+            currentActivity: async () => {
+              const st = await runner.status();
+              if (st.status === "idle" || !st.goal) return "idle";
+              return `${st.status.replace(/_/g, " ")}: ${st.goal}${st.pendingQuestion ? ` (waiting for your answer: ${st.pendingQuestion})` : ""}`;
+            },
+          }),
           onCallEvent: async (ev: VapiCallEvent) => {
             if (ev.type === "status-update") {
               await phoneCoordinator.handleCallEvent({
