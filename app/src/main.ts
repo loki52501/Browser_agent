@@ -331,7 +331,8 @@ async function main(): Promise<void> {
     gate,
     webTools,
     makeEngine: (session, profileDir) =>
-      new AgentBrowserEngine({ allowedOrigin: "*", chromePath: config.chromePath, profileDir, session }),
+      // agent-browser's own Chromium: separate from the owner's Chrome, and it loads extensions.
+      new AgentBrowserEngine({ allowedOrigin: "*", chromePath: "", profileDir, session }),
     model: process.env.HELPER_MODEL?.trim() || "claude-sonnet-5-5",
     screenshotDir: path.resolve(APP_ROOT, config.screenshotDir),
   });
