@@ -57,6 +57,7 @@ import {
 import { verifyTaskCompletion } from "./completion";
 import { extractAmountFromText } from "./gate";
 import { classifyScope } from "./scope";
+import { formatSnapshotText } from "./snapshotText";
 import {
   buildLlmContext,
   type ContextToolCall,
@@ -260,26 +261,7 @@ function stripSnapshotBase64(snapshot: Snapshot): Snapshot {
 }
 
 function formatSnapshotResultText(snapshot: Snapshot): string {
-  const lines: string[] = [
-    `URL: ${snapshot.url}`,
-    `Title: ${snapshot.title}`,
-  ];
-  if (snapshot.hasSensitiveValue) {
-    const fields =
-      snapshot.redactedFields && snapshot.redactedFields.length > 0
-        ? `: ${snapshot.redactedFields.join(", ")}`
-        : "";
-    lines.push(`[Sensitive fields redacted${fields}; screenshot omitted]`);
-  }
-  lines.push(`Elements (${snapshot.elements.length}):`);
-  for (const el of snapshot.elements) {
-    lines.push(`- [${el.ref}] ${el.role}: ${el.name}`);
-  }
-  if (snapshot.pageText && snapshot.pageText.trim().length > 0) {
-    lines.push("Page text:");
-    lines.push(snapshot.pageText);
-  }
-  return lines.join("\n");
+  return formatSnapshotText(snapshot);
 }
 
 function formatStepText(step: Step): string {

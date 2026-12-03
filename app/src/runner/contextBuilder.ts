@@ -6,6 +6,7 @@ import type {
 } from "../adapters/llm/Llm";
 import type { Checkpoint, Snapshot, ToolName } from "../model/types";
 import { renderCheckpointText } from "./checkpoint";
+import { formatSnapshotText } from "./snapshotText";
 import { DEFAULT_SYSTEM_PROMPT, RUNNER_TOOLS } from "./tools";
 
 const DEFAULT_FULL_TURNS_KEPT = 4;
@@ -214,32 +215,20 @@ function formatFullLookText(result: ContextToolResult): string {
       : "(empty look result)";
   }
 
-  const lines: string[] = [
-    `URL: ${snapshot.url}`,
-    `Title: ${snapshot.title}`,
-  ];
+  // The screenshot line describes the image actually attached, which may be on the result.
+  const screenshotBase64 = snapshot.screenshotBase64 ?? result.screenshotBase64;
+  const lines = formatSnapshotText(
+    screenshotBase64 ? { ...snapshot, screenshotBase64 } : snapshot,
+  ).split("\n");
 
-  if (snapshot.hasSensitiveValue) {
-    const fields =
-      snapshot.redactedFields && snapshot.redactedFields.length > 0
-        ? `: ${snapshot.redactedFields.join(", ")}`
-        : "";
-    lines.push(`[Sensitive fields redacted${fields}; screenshot omitted]`);
-  }
-
-  lines.push(`Elements (${snapshot.elements.length}):`);
   if (snapshot.elements.length === 0) {
-    lines.push("- (none)");
-  } else {
-    for (const el of snapshot.elements) {
-      lines.push(`- [${el.ref}] ${el.role}: ${el.name}`);
-    }
+    const header = lines.indexOf("Elements (0):");
+    if (header >= 0) lines.splice(header + 1, 0, "- (none)");
   }
 
-  if (snapshot.pageText && snapshot.pageText.trim().length > 0) {
-    lines.push("Page text:");
-    lines.push(snapshot.pageText);
-  } else if (
+  const hasPageText = !!snapshot.pageText && snapshot.pageText.trim().length > 0;
+  if (
+    !hasPageText &&
     snapshot.elements.length === 0 &&
     result.resultText.trim().length > 0
   ) {
