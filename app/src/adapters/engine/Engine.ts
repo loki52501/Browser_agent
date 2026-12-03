@@ -57,4 +57,9 @@ export interface Engine {
   probePage?(opts?: ProbeOptions): Promise<ProbeResult<PageFacts>>;
   /** Open pop-ups and visual signals of the page as shown, with the reason when it has no answer. */
   probeView?(opts?: ProbeOptions): Promise<ProbeResult<ViewFacts>>;
+  /**
+   * Facts about the element under a page point (CSS px), read directly with no snapshot;
+   * `matchedName` then says whether its text matches `describe`.
+   */
+  probePoint?(point: { x: number; y: number }, describe: string, opts?: ProbeOptions): Promise<ProbeResult<TargetFacts>>;
 }

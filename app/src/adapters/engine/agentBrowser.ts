@@ -173,8 +173,19 @@ export function buildCommand(step: Step, ref = ""): string[] {
       const clamped = Math.min(5000, Math.max(200, Math.round(step.ms)));
       return ["wait", String(clamped)];
     }
+    case "click_at":
+      throw new Error("click_at is several mouse commands: use buildClickAtCommands");
   }
 }
+
+/** The mouse commands that click a page point (CSS px): move there, press and release the left button. */
+export function buildClickAtCommands(step: Extract<Step, { action: "click_at" }>): string[][] {
+  const x = String(Math.round(step.x));
+  const y = String(Math.round(step.y));
+  return [["mouse", "move", x, y], ["mouse", "down", "left"], ["mouse", "up", "left"]];
+}
+
+const CLICK_AT_ALONE_ERROR = "click_at must be the only step in an engine act() call";
 
 /**
  * The scroll command for a step and its resolution: the page (today's 1000 px) when
@@ -306,6 +317,7 @@ const TargetFactsSchema = z.object({
   region: z.enum(["main", "header", "footer", "nav", "aside", "ad"]),
   matchedName: z.boolean(),
   containerText: z.string(),
+  label: z.string().optional(),
 });
 
 const ScrollResolutionSchema = z.object({
@@ -660,6 +672,16 @@ export class AgentBrowserEngine implements Engine {
   async act(steps: Step[]): Promise<StepOutcome[]> {
     if (steps.length === 0) return [];
 
+    const pointStep = steps.find((s): s is Extract<Step, { action: "click_at" }> => s.action === "click_at");
+    if (pointStep) {
+      // The runner checks each point against a fresh screenshot one step at a time, so a
+      // point click never rides along with other steps.
+      if (steps.length !== 1) {
+        return [{ step: pointStep, ok: false, status: "failed", error: CLICK_AT_ALONE_ERROR, ms: 0 }];
+      }
+      return [await this.clickAt(pointStep)];
+    }
+
     const startResolve = Date.now();
     const needsSnapshot = steps.some((s) => isDomStep(s) || isElementScroll(s));
     const cached = this.probeCache;
@@ -824,6 +846,36 @@ export class AgentBrowserEngine implements Engine {
     return outcomes;
   }
 
+  /** Clicks a page point with the mouse; any action clears the probe cache. */
+  private async clickAt(step: Extract<Step, { action: "click_at" }>): Promise<StepOutcome> {
+    this.clearProbeCache();
+    const commands = buildClickAtCommands(step).map(formatBatchCommand);
+    const start = Date.now();
+    const res = await this.run(["batch", "--bail", "--json", ...commands]);
+    const ms = Date.now() - start;
+    const entries = parseBatchResults(res.stdout);
+    if (entries === null) {
+      return { step, ok: false, status: "failed", error: res.stderr.trim() || res.stdout.trim() || `batch failed with exit code ${res.code}`, ms };
+    }
+    for (let i = 0; i < commands.length; i++) {
+      const entry = entries[i];
+      if (!entry) {
+        if (entries.length === 0 && res.code === 0) break;
+        return { step, ok: false, status: "failed", error: res.stderr.trim() || `batch exited with code ${res.code}`, ms };
+      }
+      const payload = entry.result && typeof entry.result === "object" ? entry.result : entry;
+      const ok = payload.success === true || (payload.success === undefined && payload.ok !== false && !payload.error);
+      if (!ok) {
+        const error =
+          (typeof payload.error === "string" && payload.error) ||
+          (typeof entry.error === "string" && entry.error) ||
+          `${commands[i]} failed`;
+        return { step, ok: false, status: "failed", error, ms };
+      }
+    }
+    return { step, ok: true, status: "ok", ms };
+  }
+
   /** Centre of a ref's box in viewport CSS px after bringing it into view, or null. */
   private async elementCentre(ref: string): Promise<{ x: number; y: number } | null> {
     try {
@@ -909,6 +961,25 @@ export class AgentBrowserEngine implements Engine {
       const cx = Math.round(box.x + box.width / 2);
       const cy = Math.round(box.y + box.height / 2);
       const probe = buildTargetProbe(cx, cy, step.name);
+      const res = await this.run(["eval", "-b", Buffer.from(probe, "utf8").toString("base64")]);
+      return parseProbeOutput(res, TargetFactsSchema);
+    } catch (err) {
+      return probeFail("exception", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * Facts about the element under a page point (CSS px), or the reason there are none.
+   * Reads the point directly: no snapshot, scroll or box, so the page is not moved.
+   */
+  async probePoint(
+    point: { x: number; y: number },
+    describe: string,
+    opts: ProbeOptions = {},
+  ): Promise<ProbeResult<TargetFacts>> {
+    try {
+      if (opts.signal?.aborted) return probeFail("aborted");
+      const probe = buildTargetProbe(Math.round(point.x), Math.round(point.y), describe);
       const res = await this.run(["eval", "-b", Buffer.from(probe, "utf8").toString("base64")]);
       return parseProbeOutput(res, TargetFactsSchema);
     } catch (err) {

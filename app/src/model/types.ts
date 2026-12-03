@@ -9,7 +9,12 @@ export type Step =
   | { action: "press"; key: string }
   | { action: "scroll"; direction: "down" | "up"; target?: ScrollTarget }
   | { action: "back" }
-  | { action: "wait"; ms: number };
+  | { action: "wait"; ms: number }
+  /**
+   * Click a point of the screen. x, y are page CSS px when they reach the engine
+   * (the runner converts screenshot pixels); `describe` says what the agent means to hit.
+   */
+  | { action: "click_at"; x: number; y: number; describe: string };
 
 /**
  * Where a scroll goes: an element by role and name, or a point in page CSS px.
@@ -732,6 +737,8 @@ export interface TargetFacts {
   region: TargetRegion;
   matchedName: boolean;
   containerText: string;
+  /** The control's own text as the probe read it (collapsed, lower case, max 300 chars); "" when it has none. */
+  label?: string;
 }
 export interface PageFacts {
   moneyInPlay: boolean;

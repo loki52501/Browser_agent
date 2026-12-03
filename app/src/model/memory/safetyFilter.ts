@@ -156,6 +156,8 @@ function stepToText(step: Step): string {
       return step.action;
     case "wait":
       return `${step.action} ${step.ms}`;
+    case "click_at":
+      return `${step.action} ${step.x} ${step.y} ${step.describe}`;
   }
 }
 

@@ -191,6 +191,8 @@ function formatStep(step: Step): string {
       return "Go back";
     case "wait":
       return `Wait ${step.ms} ms`;
+    case "click_at":
+      return `Click at (${Math.round(step.x)}, ${Math.round(step.y)}): ${step.describe}`;
   }
 }
 

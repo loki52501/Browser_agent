@@ -549,6 +549,12 @@ export class PostTaskLearner implements Learner {
             reason: "Skill proposal must include at least one step.",
           };
         }
+        if (proposal.steps.some((tpl) => tpl?.step?.action === "click_at")) {
+          return {
+            accepted: false,
+            reason: "Skills cannot replay click_at: screen points do not carry over between runs.",
+          };
+        }
         await this.store.skills.create({
           name: proposal.name.trim(),
           goalPattern: proposal.goalPattern.trim(),

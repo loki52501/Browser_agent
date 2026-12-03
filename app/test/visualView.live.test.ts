@@ -121,4 +121,20 @@ describe.skipIf(!process.env.RUN_LIVE_BROWSER_TESTS)("visual view (live)", () =>
     await engine.act([{ action: "scroll", direction: "down", target: { x: 60, y: 400 } }]);
     expect(Number(await evalJs("window.scrollY"))).toBeGreaterThan(0);
   }, 60_000);
+
+  it("click_at hits a seat drawn on the canvas, and the point probe sees an unreadable canvas in the aside", async () => {
+    await openPreview();
+    const p = JSON.parse(await evalJs("JSON.stringify(seatPoint('4:45p', 'C4'))")) as { x: number; y: number };
+    const facts = (await engine.probePoint({ x: Math.round(p.x), y: Math.round(p.y) }, "free seat C4")).value!;
+    expect(facts).toMatchObject({ region: "aside", label: "" });
+    const [o] = await engine.act([{ action: "click_at", x: Math.round(p.x), y: Math.round(p.y), describe: "free seat C4" }]);
+    expect(o.ok).toBe(true);
+    expect(await evalJs("JSON.stringify(window.__seatClicks)")).toContain("4:45p C4");
+  }, 60_000);
+
+  it("the point probe reads a button's label", async () => {
+    await openPreview();
+    const p = JSON.parse(await evalJs("(() => { const b = document.querySelector('.card .preview').getBoundingClientRect(); return JSON.stringify({ x: b.x + b.width / 2, y: b.y + b.height / 2 }); })()"));
+    expect((await engine.probePoint({ x: Math.round(p.x), y: Math.round(p.y) }, "Preview")).value).toMatchObject({ label: "preview", matchedName: true });
+  }, 60_000);
 });

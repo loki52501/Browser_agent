@@ -157,6 +157,8 @@ function formatStepSummary(step: Step): string {
       return "back";
     case "wait":
       return `wait ${step.ms}ms`;
+    case "click_at":
+      return `click_at (${Math.round(step.x)}, ${Math.round(step.y)}) "${step.describe}"`;
   }
 }
 

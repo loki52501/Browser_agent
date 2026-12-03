@@ -523,6 +523,47 @@ describe("PostTaskLearner and §11 memory safety", () => {
     );
     expect(updatedEp?.ownerFeedback).toBe("Thanks, accurate!");
   });
+
+  it("rejects a skill whose steps include click_at: screen points do not carry over", async () => {
+    const store = new FakeStore();
+    const llm = new FakeLlm();
+    const learner = new PostTaskLearner({ store, completer: llm });
+
+    const { task } = await seedCompletedTask(store, {
+      goal: "Pick seat C4 at the 4:45p showing on cinema.example",
+      ownerMessage: "Pick seat C4 at the 4:45p showing on cinema.example",
+      pageUrl: "https://cinema.example/showtimes",
+      pageText: "Showtimes",
+    });
+
+    llm.queueJsonData({ summary: "Picked seat C4.", whatWorked: ["Clicked the seat"], whatFailed: [] });
+    llm.queueJsonData({
+      usedEntryIds: [],
+      helpedEntryIds: [],
+      failedEntryIds: [],
+      proposals: [
+        {
+          kind: "skill_create",
+          name: "Pick a seat",
+          goalPattern: "pick seat {seat} on cinema.example",
+          site: "cinema.example",
+          parameters: [],
+          steps: [
+            { pathPattern: "/showtimes", step: { action: "click", role: "button", name: "Check Seats" } },
+            { pathPattern: "/showtimes", step: { action: "click_at", x: 1, y: 2, describe: "seat" } },
+          ],
+          reason: "Worked once",
+        },
+      ] satisfies LearningProposal[],
+    });
+    llm.queueJsonData({ kind: "description", reason: "A procedure name." });
+
+    const outcome = await learner.learnFromTask(task.id);
+    expect(outcome.accepted).toHaveLength(0);
+    expect(outcome.rejected).toHaveLength(1);
+    expect(outcome.rejected[0].reason).toBe("Skills cannot replay click_at: screen points do not carry over between runs.");
+    expect(await store.skills.listActive()).toHaveLength(0);
+  });
 });
 
 describe("Conversation episodes without tasks (§8.1 & §11)", () => {

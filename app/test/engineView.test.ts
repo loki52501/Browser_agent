@@ -263,3 +263,34 @@ describe("scroll inside what the agent sees", () => {
     expect(calls.find((c) => c.includes("batch"))!.join(" ")).toContain("scroll down 1000");
   });
 });
+
+describe("click_at and the point probe", () => {
+  it("click_at clicks the page point with the mouse", async () => {
+    const { engine, calls } = makeView({});
+    const [o] = await engine.act([{ action: "click_at", x: 412, y: 300, describe: "free seat C4" }]);
+    expect(o.ok).toBe(true);
+    expect(calls.at(-1)).toEqual(expect.arrayContaining(["batch", "mouse move 412 300", "mouse down left", "mouse up left"]));
+    expect(calls.some((c) => c.includes("snapshot"))).toBe(false);
+  });
+
+  it("click_at must be alone in an engine act call", async () => {
+    const { engine, calls } = makeView({});
+    const out = await engine.act([{ action: "click_at", x: 1, y: 1, describe: "x" }, { action: "wait", ms: 200 }]);
+    expect(out[0]).toMatchObject({ ok: false, error: "click_at must be the only step in an engine act() call" });
+    expect(calls.some((c) => c.includes("batch"))).toBe(false);
+  });
+
+  it("probePoint reads the element under the point without a snapshot", async () => {
+    const { engine, calls } = make({ evalOut: encoded({ ...FACTS, kind: "script", label: "" }) });
+    expect((await engine.probePoint!({ x: 412, y: 300 }, "free seat C4")).value).toMatchObject({ kind: "script", label: "" });
+    expect(calls.some((c) => c.includes("snapshot") || c.includes("box"))).toBe(false);
+  });
+
+  it("probePoint sends the point and the description to the target probe", async () => {
+    const { engine, calls } = make({ evalOut: encoded({ ...FACTS, label: "preview" }) });
+    await engine.probePoint!({ x: 412, y: 300 }, "free seat C4");
+    const src = decodedEvals(calls)[0];
+    expect(src).toContain("X = 412, Y = 300");
+    expect(src).toContain('"free seat C4"');
+  });
+});

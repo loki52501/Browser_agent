@@ -434,6 +434,7 @@ export function buildTargetProbe(x: number, y: number, name: string): string {
   out.region = ad ? "ad" : (structural || "main");
   var text = norm(control.getAttribute("aria-label") || control.innerText || control.value || control.getAttribute("title") || control.getAttribute("alt") || "");
   if (!text) { var img = control.querySelector("img[alt]"); if (img) text = norm(img.getAttribute("alt")); }
+  out.label = text.slice(0, 300);
   var want = norm(STEP_NAME);
   out.matchedName = text.length > 0 && want.length > 0 && (text === want || containsWord(text, want) || (text.length >= 4 && containsWord(want, text)));
   // The amount may only come from the control's own section; never the whole page.
