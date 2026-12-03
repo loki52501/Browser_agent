@@ -101,7 +101,8 @@ describe("TaskRunner crash recovery (resumePending)", () => {
       const serialized = JSON.stringify(req.messages);
       expect(serialized).toContain("outcome unknown");
       expect(serialized).toContain("Ticket #101 active");
-      const lookId = findLastToolCallId(req, "look");
+      // The runner's recovery look is recorded under the primitive name.
+      const lookId = findLastToolCallId(req, "observe");
       return {
         contentBlocks: [],
         text: "",

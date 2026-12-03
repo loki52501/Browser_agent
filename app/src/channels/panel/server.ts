@@ -193,6 +193,16 @@ function formatStep(step: Step): string {
       return `Wait ${step.ms} ms`;
     case "click_at":
       return `Click at (${Math.round(step.x)}, ${Math.round(step.y)}): ${step.describe}`;
+    case "wait_for": {
+      const what = step.appears ? `"${step.appears.name}"` : step.text !== undefined ? `"${step.text}"` : step.url ?? "the page";
+      return `Wait for ${what}`;
+    }
+    case "pick_date":
+      return `Pick ${step.date} in "${step.name}"`;
+    case "dialog":
+      return step.accept ? "Accept the dialog" : "Dismiss the dialog";
+    case "route":
+      return `Run saved route ${step.skillId}`;
   }
 }
 

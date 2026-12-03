@@ -175,20 +175,19 @@ describe("checkpoint manager", () => {
 });
 
 describe("runner tool definitions", () => {
-  it("defines exactly the 9 spec tools with no pay or approve tool", () => {
+  it("defines exactly the 8 primitive-era tools with no pay or approve tool", () => {
     const names = RUNNER_TOOLS.map((t) => t.name);
     expect(names).toEqual([
-      "look",
+      "observe",
       "act",
-      "navigate",
-      "note",
+      "reason",
+      "reinforce",
       "recall",
       "ask_user",
       "hand_off",
-      "run_skill",
       "finish",
     ]);
-    expect(names).toHaveLength(9);
+    expect(names).toHaveLength(8);
     expect(names).not.toContain("pay");
     expect(names).not.toContain("approve");
 
@@ -222,7 +221,7 @@ describe("runner tool definitions", () => {
     expect(DEFAULT_SYSTEM_PROMPT).toContain(
       "9. When a look shows a pop-up, read it first; close it with its close button to get back to the page. When the screenshot shows something the text does not (seat maps, canvases, embedded frames), trust the screenshot: use `scroll` with a `target` to scroll the area you see, and `click_at` with the screenshot's pixel coordinates and a short `describe` only when there is no named element to click. click_at works only against the newest screenshot; after any action, look again first."
     );
-    const look = RUNNER_TOOLS.find((t) => t.name === "look")!;
+    const look = RUNNER_TOOLS.find((t) => t.name === "observe")!;
     expect(look.description).toContain(
       "Open pop-ups are listed first. A screenshot is added automatically when the page shows something its text cannot (a pop-up, a canvas, an embedded frame, or a covered click)."
     );

@@ -158,6 +158,18 @@ function stepToText(step: Step): string {
       return `${step.action} ${step.ms}`;
     case "click_at":
       return `${step.action} ${step.x} ${step.y} ${step.describe}`;
+    case "wait_for":
+      return [step.action, step.appears?.role, step.appears?.name, step.text, step.url]
+        .filter((p): p is string => typeof p === "string")
+        .join(" ");
+    case "pick_date":
+      return `${step.action} ${step.role} ${step.name} ${step.date}`;
+    case "dialog":
+      return [step.action, step.accept ? "accept" : "dismiss", step.text]
+        .filter((p): p is string => typeof p === "string")
+        .join(" ");
+    case "route":
+      return [step.action, step.skillId, ...Object.entries(step.params).map(([k, v]) => `${k} ${v}`)].join(" ");
   }
 }
 

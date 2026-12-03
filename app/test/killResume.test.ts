@@ -336,7 +336,8 @@ describe("§11 End-to-end kill-and-resume at every waiting point", () => {
       const serialized = JSON.stringify(req.messages);
       expect(serialized).toContain("outcome unknown");
       expect(serialized).toContain("Shipping Address: 123 Main St");
-      const lookId = findLastToolCallId(req, "look");
+      // The runner's recovery look is recorded under the primitive name.
+      const lookId = findLastToolCallId(req, "observe");
       return {
         contentBlocks: [],
         text: "",
@@ -385,7 +386,7 @@ describe("§11 End-to-end kill-and-resume at every waiting point", () => {
     expect(unknownCall?.isError).toBe(true);
 
     const freshLook = calls.find(
-      (c) => c.toolName === "look" && c.resultJson?.isRecoveryLook === true
+      (c) => c.toolName === "observe" && c.resultJson?.isRecoveryLook === true
     );
     expect(freshLook).toBeDefined();
 

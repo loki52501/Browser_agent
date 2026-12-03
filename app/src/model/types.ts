@@ -1,7 +1,19 @@
 /**
- * Core browser step primitives, matching the demo engine actions.
+ * What the agent expects after a step: a URL (substring, or regex in `/…/`), an element
+ * or text that appears, or text on the page. Checked by code after the step settles.
  */
-export type Step =
+export type StepExpect = {
+  url?: string;
+  appears?: { role: string; name: string } | { text: string };
+  text?: string;
+};
+
+/**
+ * Core browser step primitives. Every kind takes an optional `expect`.
+ * `wait_for`, `pick_date`, `dialog` and `route` are expanded by the runner, not sent
+ * to the engine as one command. `wait` is legacy: parsed from old checkpoints only.
+ */
+export type Step = (
   | { action: "click"; role: string; name: string; nth?: number }
   | { action: "fill"; role: string; name: string; value: string; nth?: number }
   | { action: "select"; role: string; name: string; value: string; nth?: number }
@@ -9,12 +21,41 @@ export type Step =
   | { action: "press"; key: string }
   | { action: "scroll"; direction: "down" | "up"; target?: ScrollTarget }
   | { action: "back" }
+  /** Legacy fixed sleep: parsed from old checkpoints only, not offered to the model. */
   | { action: "wait"; ms: number }
   /**
    * Click a point of the screen. x, y are page CSS px when they reach the engine
    * (the runner converts screenshot pixels); `describe` says what the agent means to hit.
    */
-  | { action: "click_at"; x: number; y: number; describe: string };
+  | { action: "click_at"; x: number; y: number; describe: string }
+  /** Wait until something appears or the URL matches; `seconds` defaults to 10, capped at 30. */
+  | { action: "wait_for"; appears?: { role: string; name: string }; text?: string; url?: string; seconds?: number }
+  /** Choose a date (YYYY-MM-DD) in a date field or picker. */
+  | { action: "pick_date"; role: string; name: string; date: string; nth?: number }
+  /** Answer a page dialog (alert, confirm, prompt). */
+  | { action: "dialog"; accept: boolean; text?: string }
+  /** Run a stored skill's steps, each through the gate. */
+  | { action: "route"; skillId: string; params: Record<string, string> }
+) & { expect?: StepExpect };
+
+/** Most seconds a `wait_for` step may wait. */
+export const WAIT_FOR_MAX_SECONDS = 30;
+
+/** A sign that the page is still loading. */
+export type LoadingSign = {
+  kind: "spinner" | "skeleton" | "progressbar" | "busy" | "text" | "disabled_buttons";
+  detail: string;
+};
+
+/** How the wait after a step ended. */
+export interface SettleRecord {
+  ms: number;
+  endedBy: "quiet" | "done_signal" | "limit" | "nothing_started";
+  limitMs: number;
+  stillLoading: LoadingSign[];
+  patternId?: string;
+  move?: number;
+}
 
 /**
  * Where a scroll goes: an element by role and name, or a point in page CSS px.
@@ -69,6 +110,12 @@ export interface StepOutcome {
   status?: "ok" | "failed" | "outcome_unknown";
   /** What the step did, when it is not plain from the step: e.g. "scrolled the pop-up". */
   detail?: string;
+  /** One-line result shown to the agent, e.g. `ok click "Go" → went to …`. */
+  line?: string;
+  /** Whether the page changed after the step. */
+  changed?: boolean;
+  /** How the wait after the step ended. */
+  settle?: SettleRecord;
 }
 
 /** Supported owner communication channels. */
@@ -100,15 +147,17 @@ export type TaskMode = "ai" | "replay";
 
 /** Tool names exposed to the LLM in the runner tool loop. */
 export type ToolName =
-  | "look"
+  | "observe"
   | "act"
-  | "navigate"
-  | "note"
+  | "reason"
+  | "reinforce"
   | "recall"
   | "ask_user"
   | "hand_off"
-  | "run_skill"
   | "finish";
+
+/** Tool names from before the primitives, still dispatched for old histories. */
+export type LegacyToolName = "look" | "navigate" | "note" | "run_skill";
 
 /** Append-only verified observation recorded during a task. */
 export interface CheckedItem {
@@ -185,7 +234,9 @@ export type LlmCallPurpose =
   | "completion_check"
   | "episode"
   | "learning"
-  | "safety_check";
+  | "safety_check"
+  | "observe_extract"
+  | "context_summary";
 
 /** Persisted append-only LLM call accounting record. */
 export interface LlmCallRecord {

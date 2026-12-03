@@ -168,7 +168,7 @@ function buildFallbackTaskSummary(
   }
   if (whatWorked.length === 0 && task.status === "done") {
     for (const tc of toolCalls) {
-      if (!tc.isError && tc.toolName !== "note") {
+      if (!tc.isError && tc.toolName !== "reason" && tc.toolName !== "note") {
         whatWorked.push(`${tc.toolName} succeeded`.slice(0, 160));
         if (whatWorked.length >= 3) {
           break;

@@ -175,6 +175,11 @@ export function buildCommand(step: Step, ref = ""): string[] {
     }
     case "click_at":
       throw new Error("click_at is several mouse commands: use buildClickAtCommands");
+    case "wait_for":
+    case "pick_date":
+    case "dialog":
+    case "route":
+      throw new Error(`${step.action} is expanded by the runner, not sent to the engine as one command`);
   }
 }
 

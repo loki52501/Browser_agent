@@ -43,9 +43,12 @@ const MIN_FAILS_FOR_REWORD = 2;
 const CONFIDENCE_BOOST_STEP = 0.1;
 const CONFIDENCE_PENALTY_STEP = -0.05;
 
+// Tool calls whose results show the page. `look`, `navigate` and `run_skill` are the
+// names from before the primitives, kept so old tasks still count.
 const BROWSER_OBSERVATION_TOOLS = new Set([
-  "look",
+  "observe",
   "act",
+  "look",
   "navigate",
   "run_skill",
 ]);

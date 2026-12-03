@@ -7,6 +7,7 @@ import type {
   TerminalTaskStatus,
   ToolCallRecord,
 } from "../model/types";
+import { isObserveTool } from "./primitives/toolNames";
 
 const GATED_INTENT_PATTERN =
   /\b(pay|order|purchase|buy|checkout|send|submit)\b/i;
@@ -125,7 +126,7 @@ function hasPostApprovalLook(
     const usedAtMs = approval.usedAt ? Date.parse(approval.usedAt) : NaN;
 
     return taskToolCalls.some((tc, idx) => {
-      if (tc.toolName !== "look") {
+      if (!isObserveTool(tc.toolName)) {
         return false;
       }
       if (gatedIdx >= 0) {
@@ -187,7 +188,7 @@ function extractLatestPageView(
 ): string | null {
   for (let i = taskToolCalls.length - 1; i >= 0; i -= 1) {
     const tc = taskToolCalls[i];
-    if (tc.toolName !== "look") {
+    if (!isObserveTool(tc.toolName)) {
       continue;
     }
     if (tc.resultText.trim().length > 0) {

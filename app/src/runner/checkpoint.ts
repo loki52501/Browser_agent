@@ -135,7 +135,8 @@ export function incrementFinishRejections(cp: Checkpoint): Checkpoint {
   };
 }
 
-function formatStepSummary(step: Step): string {
+/** One-line text for a step, as the checkpoint and the panel show it. */
+export function formatStepSummary(step: Step): string {
   switch (step.action) {
     case "click":
     case "fill":
@@ -159,7 +160,24 @@ function formatStepSummary(step: Step): string {
       return `wait ${step.ms}ms`;
     case "click_at":
       return `click_at (${Math.round(step.x)}, ${Math.round(step.y)}) "${step.describe}"`;
+    case "wait_for":
+      return formatWaitForText(step);
+    case "pick_date":
+      return `pick_date ${step.date} in ${step.role} "${step.name}"${step.nth !== undefined ? ` #${step.nth}` : ""}`;
+    case "dialog":
+      return step.accept ? "dialog accept" : "dialog dismiss";
+    case "route":
+      return `route ${step.skillId}`;
   }
+}
+
+/** What a `wait_for` step waits for, as one line. */
+export function formatWaitForText(step: Extract<Step, { action: "wait_for" }>): string {
+  const parts: string[] = [];
+  if (step.appears) parts.push(`${step.appears.role} "${step.appears.name}"`);
+  if (step.text !== undefined) parts.push(`text "${step.text}"`);
+  if (step.url !== undefined) parts.push(`url ${step.url}`);
+  return `wait_for ${parts.length > 0 ? parts.join(", ") : "page"}`;
 }
 
 /**

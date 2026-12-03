@@ -51,10 +51,12 @@ import {
   addCriterion,
   clearInflightStep,
   createInitialCheckpoint,
+  formatWaitForText,
   incrementFinishRejections,
   setInflightStep,
   setNextIntention,
 } from "./checkpoint";
+import { canonicalToolName, isObserveTool } from "./primitives/toolNames";
 import { verifyTaskCompletion } from "./completion";
 import { extractAmountFromText } from "./gate";
 import { classifyScope } from "./scope";
@@ -294,6 +296,14 @@ function formatStepText(step: Step): string {
       return `wait ${step.ms}ms`;
     case "click_at":
       return `click_at (${Math.round(step.x)}, ${Math.round(step.y)}) "${step.describe}"`;
+    case "wait_for":
+      return formatWaitForText(step);
+    case "pick_date":
+      return `pick_date ${step.date} in ${step.role} "${step.name}"`;
+    case "dialog":
+      return step.accept ? "dialog accept" : "dialog dismiss";
+    case "route":
+      return `route ${step.skillId}`;
   }
 }
 
@@ -1481,7 +1491,7 @@ export class TaskRunner implements Runner {
       taskId: task.id,
       llmCallId: null,
       turn: Math.max(1, task.turnCount),
-      toolName: "look",
+      toolName: "observe",
       args: { recovery: true },
       resultText: formatSnapshotResultText(snap),
       resultJson: {
@@ -2100,14 +2110,13 @@ export class TaskRunner implements Runner {
         anyError = true;
       } else {
         anyNonError = true;
+        const canonical = canonicalToolName(toolUse.name);
         if (
-          toolUse.name === "look" ||
-          toolUse.name === "navigate" ||
-          toolUse.name === "act" ||
-          toolUse.name === "run_skill" ||
-          toolUse.name === "ask_user" ||
-          toolUse.name === "hand_off" ||
-          toolUse.name === "recall"
+          canonical === "observe" ||
+          canonical === "act" ||
+          canonical === "ask_user" ||
+          canonical === "hand_off" ||
+          canonical === "recall"
         ) {
           anyBrowserProgress = true;
         }
@@ -2131,8 +2140,10 @@ export class TaskRunner implements Runner {
     const startMs = Date.now();
     const args = toolUse.input ?? {};
 
-    switch (toolUse.name) {
-      case "look":
+    // Legacy names (look, navigate, note, run_skill) dispatch to the primitive that
+    // replaced them, so a task started before the primitives resumes after a restart.
+    switch (canonicalToolName(toolUse.name)) {
+      case "observe":
         return this.handleLookTool(
           task,
           control,
@@ -2140,18 +2151,30 @@ export class TaskRunner implements Runner {
           llmCallId,
           toolCallId,
           args,
-          startMs
-        );
-      case "navigate":
-        return this.handleNavigateTool(
-          task,
-          turn,
-          llmCallId,
-          toolCallId,
-          args,
-          startMs
+          startMs,
+          toolUse.name
         );
       case "act":
+        if (toolUse.name === "navigate") {
+          return this.handleNavigateTool(
+            task,
+            turn,
+            llmCallId,
+            toolCallId,
+            args,
+            startMs
+          );
+        }
+        if (toolUse.name === "run_skill") {
+          return this.handleRunSkillTool(
+            task,
+            control,
+            turn,
+            llmCallId,
+            toolCallId,
+            args
+          );
+        }
         return this.handleActTool(
           task,
           control,
@@ -2161,15 +2184,33 @@ export class TaskRunner implements Runner {
           args,
           settings
         );
-      case "note":
+      case "reason":
         return this.handleNoteTool(
           task,
           turn,
           llmCallId,
           toolCallId,
           args,
-          startMs
+          startMs,
+          toolUse.name
         );
+      case "reinforce": {
+        // The reinforce primitive lands with its corrections store (plan 2 Task 9).
+        await this.store.toolCalls.append({
+          id: toolCallId,
+          taskId: task.id,
+          llmCallId,
+          turn,
+          toolName: toolUse.name,
+          args,
+          resultText:
+            "reinforce is not available yet: look again with observe and try a different act.",
+          resultJson: { error: "not_available" },
+          isError: true,
+          durationMs: Date.now() - startMs,
+        });
+        return { isError: true, terminated: false, cancelled: false };
+      }
       case "recall":
         return this.handleRecallTool(
           task,
@@ -2191,15 +2232,6 @@ export class TaskRunner implements Runner {
         );
       case "hand_off":
         return this.handleHandOffTool(
-          task,
-          control,
-          turn,
-          llmCallId,
-          toolCallId,
-          args
-        );
-      case "run_skill":
-        return this.handleRunSkillTool(
           task,
           control,
           turn,
@@ -2303,7 +2335,8 @@ export class TaskRunner implements Runner {
     llmCallId: string,
     toolCallId: string,
     args: Record<string, unknown>,
-    startMs: number
+    startMs: number,
+    toolName: string = "look"
   ): Promise<{ isError: boolean; terminated: boolean; cancelled: boolean }> {
     const query = typeof args.query === "string" ? args.query : undefined;
     const screenshot = args.includeScreenshot === true ? "always" : "auto";
@@ -2337,7 +2370,7 @@ export class TaskRunner implements Runner {
           taskId: task.id,
           llmCallId,
           turn,
-          toolName: "look",
+          toolName,
           args,
           resultText: hoRes.resultText,
           resultJson: { gateReason, handoffError: true },
@@ -2361,7 +2394,7 @@ export class TaskRunner implements Runner {
       taskId: task.id,
       llmCallId,
       turn,
-      toolName: "look",
+      toolName,
       args,
       resultText,
       resultJson: { snapshot: stripSnapshotBase64(snap) },
@@ -2957,7 +2990,8 @@ export class TaskRunner implements Runner {
     llmCallId: string,
     toolCallId: string,
     args: Record<string, unknown>,
-    startMs: number
+    startMs: number,
+    toolName: string = "note"
   ): Promise<{ isError: boolean; terminated: boolean; cancelled: boolean }> {
     const kind = args.kind;
     const text = typeof args.text === "string" ? args.text : "";
@@ -2972,7 +3006,7 @@ export class TaskRunner implements Runner {
         taskId: task.id,
         llmCallId,
         turn,
-        toolName: "note",
+        toolName,
         args,
         resultText: "Invalid note arguments: kind and non-empty text required.",
         resultJson: { error: "invalid_args" },
@@ -3019,7 +3053,7 @@ export class TaskRunner implements Runner {
         taskId: task.id,
         llmCallId,
         turn,
-        toolName: "note",
+        toolName,
         args,
         resultText,
         resultJson: { kind, text: text.trim(), result: resultArg.trim() },
@@ -3676,7 +3710,7 @@ export class TaskRunner implements Runner {
   ): ToolCallRecord[] {
     let lastValidLookIdx = -1;
     for (let i = toolCalls.length - 1; i >= 0; i -= 1) {
-      if (toolCalls[i].toolName === "look" && !toolCalls[i].isError) {
+      if (isObserveTool(toolCalls[i].toolName) && !toolCalls[i].isError) {
         lastValidLookIdx = i;
         break;
       }
@@ -4148,7 +4182,7 @@ export class TaskRunner implements Runner {
       const cachedSnap = this.snapshotCache.get(tc.id);
       const storedSnap = tc.resultJson?.snapshot as Snapshot | undefined;
       const snap = cachedSnap ?? storedSnap;
-      if (tc.toolName === "look" && snap) {
+      if (isObserveTool(tc.toolName) && snap) {
         latestSnapshot = snap;
       }
       return {

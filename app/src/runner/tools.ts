@@ -1,4 +1,5 @@
 import type { LlmToolDefinition } from "../adapters/llm/Llm";
+import { WAIT_FOR_MAX_SECONDS } from "../model/types";
 
 /**
  * Core system instructions cached at the front of every runner LLM call.
@@ -18,7 +19,7 @@ export const DEFAULT_SYSTEM_PROMPT = [
   "9. When a look shows a pop-up, read it first; close it with its close button to get back to the page. When the screenshot shows something the text does not (seat maps, canvases, embedded frames), trust the screenshot: use `scroll` with a `target` to scroll the area you see, and `click_at` with the screenshot's pixel coordinates and a short `describe` only when there is no named element to click. click_at works only against the newest screenshot; after any action, look again first.",
 ].join("\n");
 
-const STEP_SCHEMAS: Array<Record<string, unknown>> = [
+const BASE_STEP_SCHEMAS: Array<Record<string, unknown>> = [
   {
     type: "object",
     properties: {
@@ -132,21 +133,110 @@ const STEP_SCHEMAS: Array<Record<string, unknown>> = [
   {
     type: "object",
     properties: {
-      action: { type: "string", const: "wait" },
-      ms: { type: "integer", minimum: 0, description: "Duration in milliseconds." },
+      action: { type: "string", const: "wait_for" },
+      appears: {
+        type: "object",
+        properties: {
+          role: { type: "string", description: "Accessibility role of the element to wait for." },
+          name: { type: "string", description: "Accessible name of the element to wait for." },
+        },
+        required: ["role", "name"],
+        additionalProperties: false,
+      },
+      text: { type: "string", description: "Text to wait for on the page." },
+      url: { type: "string", description: "URL part to wait for (substring, or a regex wrapped in /…/)." },
+      seconds: {
+        type: "integer",
+        minimum: 1,
+        maximum: WAIT_FOR_MAX_SECONDS,
+        description: "Most seconds to wait (default 10).",
+      },
     },
-    required: ["action", "ms"],
+    required: ["action"],
+    additionalProperties: false,
+  },
+  {
+    type: "object",
+    properties: {
+      action: { type: "string", const: "pick_date" },
+      role: { type: "string", description: "Accessibility role of the date field or button." },
+      name: { type: "string", description: "Accessible name of the date field or button." },
+      date: { type: "string", pattern: "^\\d{4}-\\d{2}-\\d{2}$", description: "Date to choose, YYYY-MM-DD." },
+      nth: { type: "integer", minimum: 0, description: "Optional zero-based match index." },
+    },
+    required: ["action", "role", "name", "date"],
+    additionalProperties: false,
+  },
+  {
+    type: "object",
+    properties: {
+      action: { type: "string", const: "dialog" },
+      accept: { type: "boolean", description: "true to accept (OK), false to dismiss (Cancel)." },
+      text: { type: "string", description: "Text to enter when the dialog asks for it." },
+    },
+    required: ["action", "accept"],
+    additionalProperties: false,
+  },
+  {
+    type: "object",
+    properties: {
+      action: { type: "string", const: "route" },
+      skillId: { type: "string", description: "Identifier of the stored skill to run." },
+      params: {
+        type: "object",
+        additionalProperties: { type: "string" },
+        description: "Named string parameters the skill needs.",
+      },
+    },
+    required: ["action", "skillId", "params"],
     additionalProperties: false,
   },
 ];
 
 /**
- * The 9 spec tools exposed to the LLM in the runner loop.
+ * The optional `expect` every step takes: what should be true once the step settles.
+ * Repeated in every step schema, so it carries no descriptions; the act tool's
+ * description explains it once.
+ */
+const EXPECT_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  properties: {
+    url: { type: "string" },
+    appears: {
+      anyOf: [
+        {
+          type: "object",
+          properties: { role: { type: "string" }, name: { type: "string" } },
+          required: ["role", "name"],
+          additionalProperties: false,
+        },
+        {
+          type: "object",
+          properties: { text: { type: "string" } },
+          required: ["text"],
+          additionalProperties: false,
+        },
+      ],
+    },
+    text: { type: "string" },
+  },
+  additionalProperties: false,
+};
+
+const STEP_SCHEMAS: Array<Record<string, unknown>> = BASE_STEP_SCHEMAS.map((schema) => ({
+  ...schema,
+  properties: { ...(schema.properties as Record<string, unknown>), expect: EXPECT_SCHEMA },
+}));
+
+/**
+ * The 8 primitive-era tools exposed to the LLM in the runner loop. The legacy names
+ * `look`, `navigate`, `note` and `run_skill` are not offered but still dispatched
+ * (see `canonicalToolName`) so tasks started before the primitives resume.
  * `finish` carries `cache: true` so Anthropic caches the full tool prefix.
  */
 export const RUNNER_TOOLS: LlmToolDefinition[] = [
   {
-    name: "look",
+    name: "observe",
     description:
       "Inspect the current browser page: URL, title, interactive controls, and visible text. Optionally filter controls with `query` or request a screenshot. Open pop-ups are listed first. A screenshot is added automatically when the page shows something its text cannot (a pop-up, a canvas, an embedded frame, or a covered click).",
     inputSchema: {
@@ -168,7 +258,7 @@ export const RUNNER_TOOLS: LlmToolDefinition[] = [
   {
     name: "act",
     description:
-      "Execute a sequence of browser steps (click, fill, select, navigate, press, scroll, back, wait, click_at). Scroll takes an optional `target` to scroll an area such as a pop-up; click_at clicks a pixel of the newest screenshot. Stops on the first failure, gated approval, or page change.",
+      "Execute a sequence of browser steps (click, fill, select, navigate, press, scroll, back, click_at, wait_for, pick_date, dialog, route). Each step may carry an optional `expect` checked after it: `url` (a URL part, or a regex in /…/), `appears` (an element by role and name, or text), `text` (on the page, any case). Scroll takes an optional `target` to scroll an area such as a pop-up; click_at clicks a pixel of the newest screenshot. Stops on the first failure, gated approval, or page change.",
     inputSchema: {
       type: "object",
       properties: {
@@ -184,22 +274,7 @@ export const RUNNER_TOOLS: LlmToolDefinition[] = [
     },
   },
   {
-    name: "navigate",
-    description: "Open a URL directly in the current browser tab.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        url: {
-          type: "string",
-          description: "Full http(s) URL to open.",
-        },
-      },
-      required: ["url"],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "note",
+    name: "reason",
     description:
       "Persist task checkpoint state: add a success criterion (`criteria`), append an inspected item and outcome (`checked`), or overwrite the next intention (`next`).",
     inputSchema: {
@@ -222,6 +297,26 @@ export const RUNNER_TOOLS: LlmToolDefinition[] = [
         },
       },
       required: ["kind", "text"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "reinforce",
+    description:
+      "After a failed act, record what went wrong and the correction to try next.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        wrong: {
+          type: "string",
+          description: "What went wrong in the failed attempt.",
+        },
+        correction: {
+          type: "string",
+          description: "What to do differently on the next attempt.",
+        },
+      },
+      required: ["wrong", "correction"],
       additionalProperties: false,
     },
   },
@@ -270,27 +365,6 @@ export const RUNNER_TOOLS: LlmToolDefinition[] = [
         },
       },
       required: ["reason"],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "run_skill",
-    description:
-      "Replay a stored parameterized skill procedure without extra model turns.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        skillId: {
-          type: "string",
-          description: "Identifier of the stored skill to execute.",
-        },
-        params: {
-          type: "object",
-          additionalProperties: { type: "string" },
-          description: "Named string parameters required by the skill.",
-        },
-      },
-      required: ["skillId", "params"],
       additionalProperties: false,
     },
   },

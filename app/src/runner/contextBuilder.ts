@@ -7,6 +7,7 @@ import type {
 import type { Checkpoint, Snapshot, ToolName } from "../model/types";
 import { renderCheckpointText } from "./checkpoint";
 import { formatSnapshotText } from "./snapshotText";
+import { isObserveTool } from "./primitives/toolNames";
 import { DEFAULT_SYSTEM_PROMPT, RUNNER_TOOLS } from "./tools";
 
 const DEFAULT_FULL_TURNS_KEPT = 4;
@@ -199,7 +200,7 @@ function formatToolStub(
   if (!result) {
     return `${call.name}: (outcome unknown)`;
   }
-  if (call.name === "look" || result.toolName === "look") {
+  if (isObserveTool(call.name) || isObserveTool(result.toolName)) {
     return formatLookStub(result);
   }
   const errorPrefix = result.isError ? "error: " : "";
@@ -245,7 +246,7 @@ function findNewestLookLocation(
     const turn = turns[t];
     for (let i = turn.toolCalls.length - 1; i >= 0; i -= 1) {
       const call = turn.toolCalls[i];
-      if (call.name === "look") {
+      if (isObserveTool(call.name)) {
         return { turnIndex: t, toolCallId: call.id };
       }
     }
@@ -281,7 +282,7 @@ function buildFullToolResultBlock(
     };
   }
 
-  if (call.name === "look") {
+  if (isObserveTool(call.name)) {
     if (!isNewestLook) {
       return {
         type: "tool_result",
