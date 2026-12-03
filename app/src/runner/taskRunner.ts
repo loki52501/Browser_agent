@@ -2281,6 +2281,16 @@ export class TaskRunner implements Runner {
     }
   }
 
+  /** The task's newest screenshot still shows the page: same address, nothing acted since. */
+  private async hasFreshScreenshot(taskId: string): Promise<boolean> {
+    const stamp = this.screenshotStamps.get(taskId);
+    if (!stamp) return false;
+    return (
+      stamp.actSeq === (this.actSeq.get(taskId) ?? 0) &&
+      stamp.url === (await this.safeEngineUrl())
+    );
+  }
+
   /** Called before anything is sent to the engine that may change the page. */
   private bumpActSeq(taskId: string): void {
     this.actSeq.set(taskId, (this.actSeq.get(taskId) ?? 0) + 1);
@@ -2850,6 +2860,27 @@ export class TaskRunner implements Runner {
     llmCallId: string | null,
     toolCallId: string
   ): Promise<{ task: TaskRecord; failed: boolean }> {
+    if (approval.step.action === "click_at" && !(await this.hasFreshScreenshot(task.id))) {
+      // Spec §8a: a point is only good against the screenshot it came from. After a
+      // restart nothing shows the page is still the one shown, so it is not run blind.
+      const updated = await this.store.transaction(async (tx) => {
+        await tx.toolCalls.append({
+          id: toolCallId,
+          taskId: task.id,
+          llmCallId,
+          turn,
+          toolName: "act",
+          args: { steps: [approval.step] },
+          resultText: `Approved step (${formatStepText(approval.step)}) was not executed: the page may have changed since its screenshot (the app restarted while waiting). Call look again before click_at.`,
+          resultJson: { approvalId: approval.id, status: "stale_screenshot" },
+          isError: true,
+          durationMs: 0,
+        });
+        return (await tx.tasks.updateStatus(task.id, "running")) ?? task;
+      });
+      return { task: updated, failed: true };
+    }
+
     const consumed = this.auth
       ? await this.auth.consumeApprovalForExecution(approval.id)
       : await this.store.approvals.consumeApproved(approval.id);

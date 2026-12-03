@@ -12,7 +12,7 @@ import type {
 } from "../src/model/types";
 import { DeterministicGate } from "../src/runner/gate";
 import { TaskRunner } from "../src/runner/taskRunner";
-import { FakeEngine, FakeLlm, FakeStore } from "./fakes";
+import { FakeAuth, FakeEngine, FakeLlm, FakeStore } from "./fakes";
 
 const shopUrl = "http://127.0.0.1:4100";
 const screenshotDir = fs.mkdtempSync(path.join(os.tmpdir(), "visual-runner-"));
@@ -380,5 +380,81 @@ describe("runner: click_at against the newest screenshot only", () => {
 
     await runner.cancelActive();
     await runner.waitForIdle();
+  });
+
+  it("an approved click_at resumed after a restart is not run blind: the agent must look again", async () => {
+    // Spec §8a: a point is refused once its screenshot may be stale; after a restart
+    // nothing shows the page is still the one the owner approved a click on.
+    const store1 = new FakeStore();
+    const auth1 = new FakeAuth({ store: store1, initialPasscode: "2468", initialTotpCode: "112233" });
+    const pages = {
+      "/": { title: "Seats", elements: [], pageText: "Seat map" },
+    };
+    const engine1 = new FakeEngine({
+      initialUrl: `${shopUrl}/`,
+      pages,
+      viewport: { width: 1280, height: 800 },
+      pageFacts: moneyPage,
+      pointFacts: canvas,
+    });
+    const llm1 = new FakeLlm();
+    llm1.queueJsonData({ scope: "action", confident: true });
+    llm1.queueToolCall("look", { includeScreenshot: true });
+    llm1.queueToolCall("act", clickAt(10, 10, "free seat C4"));
+    const runner1 = new TaskRunner({
+      store: store1,
+      engine: engine1,
+      llm: llm1,
+      auth: auth1,
+      shopUrl,
+      allowRealWeb: false,
+      gate: new DeterministicGate({ shopUrl }),
+      scopeModel: "scope-test-model",
+      screenshotDir,
+    });
+    const taskId = await startTask(runner1, "Book seat C4 at 4:45p");
+    await waitForCondition(async () => (await runner1.status()).status === "waiting_approval");
+    const approvalId = (await runner1.status()).pendingApprovalId!;
+
+    // Restart while waiting for the approval.
+    const store2 = store1.clone();
+    const auth2 = new FakeAuth({ store: store2, initialPasscode: "2468", initialTotpCode: "112233" });
+    const engine2 = new FakeEngine({
+      initialUrl: `${shopUrl}/`,
+      pages,
+      viewport: { width: 1280, height: 800 },
+      pageFacts: moneyPage,
+      pointFacts: canvas,
+    });
+    const llm2 = new FakeLlm();
+    llm2.queueJsonData({ scope: "action", confident: true });
+    queueFinish(llm2);
+    const runner2 = new TaskRunner({
+      store: store2,
+      engine: engine2,
+      llm: llm2,
+      auth: auth2,
+      shopUrl,
+      allowRealWeb: false,
+      gate: new DeterministicGate({ shopUrl }),
+      scopeModel: "scope-test-model",
+      screenshotDir,
+    });
+    await runner2.resumePending();
+    expect((await runner2.status()).status).toBe("waiting_approval");
+    const dec = await runner2.submitApprovalDecision({
+      approvalId,
+      decision: "approve",
+      passcode: "2468",
+      secondFactorCode: "112233",
+    });
+    expect(dec.ok).toBe(true);
+    await runner2.waitForIdle();
+
+    expect(engine2.ran).toEqual([]);
+    const acts = (await store2.toolCalls.listByTask(taskId)).filter((t) => t.toolName === "act");
+    const last = acts.at(-1)!;
+    expect(last.isError).toBe(true);
+    expect(last.resultText).toContain("Call look again before click_at");
   });
 });

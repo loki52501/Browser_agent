@@ -40,7 +40,8 @@ describe.skipIf(!process.env.RUN_LIVE_BROWSER_TESTS)("visual view (live)", () =>
 
   afterAll(async () => {
     await engine.stop();
-    fs.rmSync(profileDir, { recursive: true, force: true });
+    // Chrome can hold profile files for a moment after it stops (EBUSY on Windows).
+    fs.rmSync(profileDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
