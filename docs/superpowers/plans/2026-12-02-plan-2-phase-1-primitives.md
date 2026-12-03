@@ -15,7 +15,7 @@
 - Run everything from PowerShell in `F:\agentic_browser\app` (capital F): `npx vitest run <file>`, `npx tsc --noEmit`, `npx vitest run` for the full suite.
 - DB tests need `$env:TEST_DATABASE_URL`, read from `app/.env` without printing it: `$env:TEST_DATABASE_URL = ((Get-Content .env | Where-Object { $_ -like 'TEST_DATABASE_URL=*' }) -replace '^TEST_DATABASE_URL=','')`.
 - Never run agent-browser against session `agent-app`. Live tests use their own session name (`<suite>-live-<Date.now()>`) and a `fs.mkdtempSync` profile, and run only with `$env:RUN_LIVE_BROWSER_TESTS = "1"` (pattern: `test/engineProbes.live.test.ts`).
-- The app migrates on start; never run `npm run migrate` by hand. New migration: the next free number at build time (`005_primitives.sql` if plan 1 added none; plan 3's `jobs` migration takes the number after it).
+- The app migrates on start; never run `npm run migrate` by hand. New migration: `005_primitives.sql` (plan 1 added none; checked in Task 0); plan 3's `jobs` migration takes the number after it.
 - Commit trailer on every commit: `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
 - Layer rules (`test/architecture.test.ts`): nothing outside `src/model/store/` writes SQL; nothing outside `src/adapters/llm/` imports the Anthropic SDK; no Windows-only code outside the engine adapter.
 - "Memory entries, site notes, pattern skills, saved routes and site tools never change what the gate decides." Pattern files, corrections and site notes may change waits, hints and prompts only; `Gate.classifyStep` signature is unchanged.
@@ -36,11 +36,13 @@ This plan names plan 1's capabilities generically. Task 0 replaces each right-ha
 
 | Generic name used here | What plan 1 builds | Real name (Task 0) |
 |---|---|---|
-| `popupFirstView` | page view listing open pop-ups and their elements first, the rest marked "(behind a pop-up)" | |
-| `autoScreenshotReason(...)` | decides when observe adds a screenshot (pop-up, canvas/iframe, near-empty text, covered target) | |
-| scroll target | `scroll` step with optional `{role,name}` or `{x,y}` target, scrolling the container under it | |
-| `click_at` step | `{ action: "click_at", x, y, describe }` with gate probe at the point | |
-| `GateDecisionRecord.matchedName/point` | gate record fields added by plan 1 | |
+| `popupFirstView` | page view listing open pop-ups and their elements first, the rest marked "(behind a pop-up)" | Probe: `buildViewProbe(token)` in `src/adapters/engine/probes.ts`, which uses the shared `POPUP_HELPER` JS (`openPopups()`: largest viewport coverage first, then one that scrolls, then the one drawn on top; at most `POPUP_RULES.maxPopups` = 2; also `visRect`, `isShown`, `popupScrollable`). Engine: `Engine.probeView?(opts): Promise<ProbeResult<ViewFacts>>`, and `AgentBrowserEngine.snapshot({ screenshot: "always" \| "auto" \| "never", lastClickCovered })` merges with `mergePopupElements` / `composePageText` (`src/adapters/engine/pageView.ts`). Types: `ViewFacts`, `PopupInfo`, `VisualSignals` (`pageView.ts`); `PopupSummary`, `PageElement.scope?: "popup" \| "behind"`, `Snapshot.popups?`, `Snapshot.screenshotReasons?` (`src/model/types.ts`). Text: `formatSnapshotText` (`src/runner/snapshotText.ts`) writes the "Pop-up open: …" lines and the "(behind a pop-up)" suffix |
+| `autoScreenshotReason(...)` | decides when observe adds a screenshot (pop-up, canvas/iframe, near-empty text, covered target) | `decideAutoScreenshot(view: ViewFacts \| null, { lastClickCovered }): ScreenshotReason[]` (`src/adapters/engine/pageView.ts`, thresholds `AUTO_SHOT`); `ScreenshotReason = "asked" \| "popup-open" \| "drawn-content" \| "sparse-text" \| "click-covered"`; the runner keeps `lastClickCovered` per task, set from `clickWasCovered(record, outcome)` (`src/runner/visualView.ts`) |
+| scroll target | `scroll` step with optional `{role,name}` or `{x,y}` target, scrolling the container under it | `{ action: "scroll"; direction; target?: ScrollTarget }`, `ScrollTarget = { role; name; nth? } \| { x; y }` (`src/model/types.ts`); probe `buildScrollTargetProbe(point, marker)` returning `ScrollResolution`; a point target follows `resolveClickPoint` (newest screenshot only, scaled to page pixels) in `handleActTool` |
+| `click_at` step | `{ action: "click_at", x, y, describe }` with gate probe at the point | `{ action: "click_at"; x; y; describe }` (`src/model/types.ts`); `Engine.probePoint?(point, describe, opts)` runs `buildTargetProbe(x, y, describe)`; `Gate.classifyPointClick` (private, reached through `classifyStep`); `resolveClickPoint(point, screenshotStamp, { url, actSeq })` in `src/runner/visualView.ts`; must be alone in an engine `act` call |
+| `GateDecisionRecord.matchedName/point` | gate record fields added by plan 1 | `GateDecisionRecord.matchedName?: boolean`, `label?: string` (click_at only), `point?: { x; y; describe }` (click_at only), and rules `point-describe-word-list`, `point-unreadable-no-page-facts`, `point-on-checkout`, `point-unreadable-no-money` |
+
+Plan 1 added no migration (latest is `004_scope_gate_facts.sql`), so Task 14's migration is `005_primitives.sql`. Plan 1 open items closed in Task 0: open pop-ups are ordered largest coverage first (a small privacy banner no longer outranks fandango.com's seat preview; the view probe's focus box and visual signals use the first pop-up), and the target probe's fallback label (no control under the point) is empty for anything larger than `POINT_FALLBACK_RULES` (80 characters or 5% of the viewport), so a card's "Buy Tickets" text cannot reach the gate's word list.
 
 ## Review Focus
 
@@ -83,6 +85,8 @@ git commit -m "docs(plan): reconcile phase 1 plan with plan 1 interfaces" -m "Co
 - Modify: `src/runner/checkpoint.ts` (`formatStepSummary`), `src/runner/taskRunner.ts` (`formatStepText`, dispatch aliases), `src/runner/completion.ts:128,190`, `src/model/memory/learning.ts:47-49`, `src/model/memory/episodes.ts:171`, `src/model/memory/safetyFilter.ts:145`, `src/adapters/engine/agentBrowser.ts` (`buildCommand`)
 - Create: `src/runner/primitives/toolNames.ts`
 - Test: `test/primitivesVocabulary.test.ts`; update `test/contextBuilder.test.ts` ("defines exactly the 9 spec tools" becomes 8)
+
+> Plan 1 already changed `types.ts` (`click_at`, `ScrollTarget`), `tools.ts` (click_at and scroll `target` schemas, prompt rule 9), `taskRunner.ts`, `checkpoint.ts`, `learning.ts`, `safetyFilter.ts`: keep those additions; `buildCommand` already throws for `click_at` (the engine runs it alone through `buildClickAtCommands`).
 
 **Interfaces:**
 - Produces (in `src/model/types.ts`):
@@ -138,8 +142,10 @@ it("legacy tool names dispatch and render", async () => {
 - Modify: `src/adapters/engine/probes.ts` (add `PAGE_STATE_PROBE`), `src/adapters/engine/Engine.ts`, `src/adapters/engine/agentBrowser.ts`, `test/fakes/engine.ts`
 - Test: `test/pageView.test.ts`, `test/pageView.live.test.ts`, fixture `test/fixtures/primitives/view.html`
 
+> Plan 1 already has `src/adapters/engine/pageView.ts` (view facts, merge; a different module from the new `src/runner/primitives/pageView.ts`) and the view probe in `probes.ts`. `PAGE_STATE_PROBE` includes `POPUP_HELPER` and tags `region: "popup"` from `openPopups()` (same order as the look) instead of finding pop-ups again.
+
 **Interfaces:**
-- Consumes: `popupFirstView` (plan 1) for pop-up ordering; `parseSnapshot` elements.
+- Consumes: plan 1's pop-up-first view (`openPopups()` order via `POPUP_HELPER`, `Engine.probeView`, `PageElement.scope`) for pop-up ordering; `parseSnapshot` elements.
 - Produces (in `src/model/types.ts`):
   ```ts
   export interface PageStateRaw {
@@ -187,6 +193,8 @@ it("keeps plan 1's pop-up-first order", () => expect(view.text.indexOf("(pop-up)
 - Modify: `src/adapters/engine/probes.ts` (`SETTLE_SCRIPT`, `LOADING_SIGNS_PROBE`), `Engine.ts`, `agentBrowser.ts`, `test/fakes/engine.ts`
 - Test: `test/waitAfterStep.test.ts`, `test/settle.live.test.ts`, fixtures `test/fixtures/primitives/spinner.html`, `forever-spinner.html`
 
+> Plan 1 changed `probes.ts`, `Engine.ts`, `agentBrowser.ts` and `test/fakes/engine.ts`: `LOADING_SIGNS_PROBE` finds pop-ups with `POPUP_HELPER`'s `openPopups()` and reuses `isShown`/`visRect` rather than its own copies.
+
 **Interfaces:**
 - Produces (in `src/model/types.ts`):
   ```ts
@@ -224,6 +232,8 @@ it("uses 15 s when no pattern gives a limit", async () => expect((await waitAfte
 **Files:**
 - Modify: `src/adapters/engine/probes.ts` (`buildClickableProbe(ref box)`, `INPUT_STATE_PROBE`), `Engine.ts`, `agentBrowser.ts`, `test/fakes/engine.ts`
 - Test: `test/engineInput.test.ts` (scripted `Exec`), `test/engineInput.live.test.ts`, fixtures `test/fixtures/primitives/covered.html`, `autocomplete.html`, `native-date.html`, `js-dialog.html`
+
+> Plan 1 already scrolls the target into view and reads the element at its box centre in `probeTarget` (`buildTargetProbe`), and the runner marks a covered click with `clickWasCovered` (`src/runner/visualView.ts`, feeding `lastClickCovered` and the `click-covered` screenshot reason). `checkClickable` extends that path (reuse the box-centre hit test, report the cover's name) and its `covered` result also sets `lastClickCovered`. `click_at` is not checked by `checkClickable`: its point is the target.
 
 **Interfaces:**
 - Produces:
@@ -298,6 +308,8 @@ expect(checkExpectation({ appears: { role: "button", name: "Select seats" } }, e
 - Modify: `src/runner/taskRunner.ts` (`executeStepSequence` → `runActSteps`, `runSingleStepWithInflight`, `handleActTool`; remove `handleNavigateTool` body in favour of the alias)
 - Test: `test/actPrimitive.test.ts`; update `test/runner.test.ts` "stops act batch on first failure and on page URL change" (URL change no longer stops)
 
+> Plan 1 changed `handleActTool`: `runActSteps` keeps its `resolveClickPoint` check for `click_at` and point `scroll` targets (newest screenshot only, then page pixels), keeps `click_at` alone per engine call, keeps the approved-`click_at` resume check from 59526b0, and calls `bumpActSeq` before anything is sent to the engine that may change the page, as today. That invalidates the screenshot, so a `click_at` after another page-changing step in the same act list fails with today's "look again first" error.
+
 **Interfaces:**
 - Consumes: Tasks 1-5; `Gate.classifyStep`; `SkillService` step instantiation (today `instantiateSkillStepsFallback`).
 - Produces:
@@ -349,8 +361,10 @@ it("records settle timings per step", async () => expect(result.outcomes[0].sett
 - Modify: `src/adapters/engine/probes.ts` (`EMBEDDED_JSON_PROBE`, `REPEATED_ITEMS_PROBE`, `SEAT_GRID_PROBE`), `Engine.ts`, `agentBrowser.ts` (`networkJson(sameSiteOnly)` via `network requests` + `network request <id>`), `src/runner/taskRunner.ts` (`handleObserveTool`, replacing `handleLookTool`), `src/config.ts` (`extractModel`)
 - Test: `test/observeFocus.test.ts`, `test/observe.live.test.ts`, fixtures `test/fixtures/primitives/next-data.html`, `showtime-list.html`, `seat-grid.html`
 
+> Plan 1 changed `handleLookTool` (screenshot `"auto"`, `lastClickCovered`, `screenshotStamps` for the newest-screenshot rule) and `agentBrowser.ts` (`snapshot` runs `probeView`). `handleObserveTool` keeps all three; `SEAT_GRID_PROBE` reads the first pop-up (`openPopups()[0]`, the one the look measures) before the page.
+
 **Interfaces:**
-- Consumes: `renderPageView`, `loadingSigns`, `autoScreenshotReason` (plan 1).
+- Consumes: `renderPageView`, `loadingSigns`, `decideAutoScreenshot` (plan 1, through `snapshot({ screenshot: "auto", lastClickCovered })`).
 - Produces:
   ```ts
   type FocusSources = { embeddedJson: () => Promise<unknown[]>; networkJson: () => Promise<unknown[]>; repeatedItems: () => Promise<string[][]>; seatGrid: () => Promise<SeatGrid | null>; regionText: (focus: string) => Promise<string>; extract: (focus: string, text: string) => Promise<string[]> };
@@ -377,7 +391,7 @@ it("observe with no focus returns the page view and records the pattern match", 
 ```
 
 - [ ] **Step 2:** Run `npx vitest run test/observeFocus.test.ts`. Expected: FAIL.
-- [ ] **Step 3:** Implement. Focus matching is code: lower-cased focus words against JSON keys/values and row text, keeping matching subtrees up to 4,000 characters. `extract` calls `llm.completeJson` with `config.extractModel`, effort `low`, input only the focus and the focused region's text (≤ 6,000 characters), logged as purpose `observe_extract`. Before reporting an empty answer, check `loadingSigns()`; if any, wait once with `waitAfterStep` (limit 15 s) and re-read; if still loading, say so. Keep the verification-gate hand-off from `handleLookTool`. Screenshots follow plan 1's `autoScreenshotReason` (step 5 of the order).
+- [ ] **Step 3:** Implement. Focus matching is code: lower-cased focus words against JSON keys/values and row text, keeping matching subtrees up to 4,000 characters. `extract` calls `llm.completeJson` with `config.extractModel`, effort `low`, input only the focus and the focused region's text (≤ 6,000 characters), logged as purpose `observe_extract`. Before reporting an empty answer, check `loadingSigns()`; if any, wait once with `waitAfterStep` (limit 15 s) and re-read; if still loading, say so. Keep the verification-gate hand-off from `handleLookTool`. Screenshots follow plan 1's `decideAutoScreenshot` (step 5 of the order).
 - [ ] **Step 4: Live test** `test/observe.live.test.ts`: the three fixtures return `json`, `structure`, `seat_map` sources respectively.
 - [ ] **Step 5:** Run both (PASS).
 - [ ] **Step 6: Commit** `feat(observe): focus answers cheapest first`
@@ -532,6 +546,8 @@ it("waits for a seat map that appears 5 s after the click behind a spinner", ...
 - Modify: `src/runner/contextBuilder.ts`, `src/runner/taskRunner.ts` (`maybeSummarise` before the loop call; `observe {rest_of}`), `src/model/types.ts` (`Checkpoint.contextSummary?: { text: string; throughTurn: number }`)
 - Test: `test/contextLimits.test.ts`
 
+> Plan 1 changed `contextBuilder.ts` and keeps per-task `screenshotStamps` for `click_at`: dropping older screenshots from the context does not change which screenshot `click_at` points refer to (always the newest).
+
 **Interfaces:**
 - Produces: `MAX_TOOL_OUTPUT_CHARS = 12_000`; `cutToolOutput(text: string, toolCallId: string): string` (adds `[cut: N more characters stored; call observe {"rest_of":"<id>"} to read them]`); `selectScreenshotTurns(ids: string[]): Set<string>` (keep all while ≤ 3, drop to the newest 2 when a 4th arrives); `needsSummary(estimate: number, budget: number): boolean`; `summariseTurns(llm, model, turns, ownerMessages): Promise<string>` (purpose `context_summary`, effort low, headings Goal / Progress / Decisions / Next steps).
 
@@ -586,6 +602,8 @@ it("a review flag never changes the verdict", ...);          // promptInjection 
 - Modify: `src/adapters/engine/agentBrowser.ts` (`AgentBrowserEngineOptions.extensions?: string[]`, `baseArgs`), `src/config.ts` (`ubolPath`, env `UBOL_PATH`, default `vendor/ubol`), `src/main.ts`, `app/.gitignore` (`vendor/`), `RUNBOOK.md` (download step)
 - Test: `test/engine.test.ts` (args), `test/noiseBlocking.live.test.ts`, fixture `test/fixtures/primitives/ads.html`
 
+> Plan 1 changed `agentBrowser.ts` (view probe, click_at, scroll probe) but not `baseArgs`.
+
 **Interfaces:**
 - Produces: `baseArgs()` appends `--extension <abs path>` per entry when the folder holds a `manifest.json`; `main.ts` passes `[config.ubolPath]` when `config.noiseBlockingLead` is true (env `NOISE_BLOCKING_LEAD`, default `true`; it moves into `settings` with the control center) and logs one line when the folder is missing.
 
@@ -607,7 +625,7 @@ it("omits it and logs when the folder is missing", ...);
 ### Task 14: Screen recordings (§15)
 
 **Files:**
-- Create: `migrations/005_primitives.sql` (number per Task 0), `src/runner/recorder.ts`, `src/runner/recordingJanitor.ts`
+- Create: `migrations/005_primitives.sql` (Task 0: plan 1 added no migration), `src/runner/recorder.ts`, `src/runner/recordingJanitor.ts`
 - Modify: `src/model/store/Store.ts`, `src/model/store/pgStore.ts`, `test/fakes/store.ts`, `src/model/types.ts`, `src/adapters/engine/Engine.ts` + `agentBrowser.ts` + `test/fakes/engine.ts` (`recordStart(path)`, `recordStop()`), `src/runner/taskRunner.ts` (start at task start, pause in `performHandoffPause` and when page facts show money in play, resume after, stop in `finishTask`/`finalizeCancelledTask`), `src/main.ts` (start the janitor), `src/config.ts` (`recordingDir`, default `recordings`)
 - Test: `test/recorder.test.ts`, `test/store.test.ts` (recordings), `test/migrations.test.ts`
 
@@ -641,6 +659,8 @@ it("janitor keeps the newest 50 runs", ...);         // 52 tasks → 2 tasks' fi
 **Files:**
 - Modify: `src/runner/tools.ts` (`DEFAULT_SYSTEM_PROMPT`, tool descriptions)
 - Test: `test/primitivesRun.test.ts`
+
+> Plan 1 added prompt rule 9 (pop-ups first, trust the screenshot, `scroll` with `target`, `click_at` against the newest screenshot only) and the click_at/scroll tool text; the rewrite keeps rule 9 with tool names updated (`look` becomes `observe`).
 
 **Interfaces:**
 - Consumes: every earlier task.
