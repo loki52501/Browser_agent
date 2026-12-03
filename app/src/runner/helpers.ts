@@ -166,6 +166,12 @@ export function toHelperStep(raw: Record<string, unknown>): Step | null {
   }
 }
 
+/** agent-browser gave up waiting for the page's "load" event (the page itself is usually there). */
+export function isLoadStateTimeout(err: unknown): boolean {
+  const text = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  return /waiting for load state|timed out after \d+ ?ms/i.test(text);
+}
+
 function signatureFor(url: string): PageSignature {
   let site = "";
   try {
@@ -240,7 +246,14 @@ export class ParallelHelperRunner implements HelperRunner {
       // navigate on a fresh session took ~30 s on Fandango and timed out).
       const firstUrl = brief.startUrl && /^https?:\/\//i.test(brief.startUrl) ? brief.startUrl : "https://duckduckgo.com/";
       progress(`starting browser on ${firstUrl}`);
-      await engine.open(firstUrl);
+      try {
+        await engine.open(firstUrl);
+      } catch (err) {
+        // Ad-heavy sites (Fandango) often never fire "load" within 25 s on a fresh profile,
+        // though the page is usable; only a failure to reach the page at all is fatal.
+        if (!isLoadStateTimeout(err)) throw err;
+        progress("first page still loading after 25 s; continuing");
+      }
       const messages: LlmMessage[] = [
         {
           role: "user",
@@ -353,6 +366,10 @@ export class ParallelHelperRunner implements HelperRunner {
             return { content: lines.join("\n"), isError: true };
           }
           const [outcome] = await engine.act([step]);
+          if (!outcome?.ok && step.action === "navigate" && isLoadStateTimeout(outcome?.error)) {
+            lines.push(`ok ${stepText(step)} (page still loading after 25 s; observe to read what is there)`);
+            continue;
+          }
           lines.push(outcome?.line ?? `${outcome?.ok ? "ok" : "failed"} ${stepText(step)}${outcome?.error ? `: ${outcome.error}` : ""}`);
           if (!outcome?.ok) return { content: lines.join("\n"), isError: true };
         }
