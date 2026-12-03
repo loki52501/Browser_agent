@@ -4,19 +4,38 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
-import type { LoadingSign, PageFacts, PageStateRaw, ScreenshotReason, SettleResult, Snapshot, Step, StepOutcome, TargetFacts } from "../../model/types";
+import type {
+  Clickability,
+  InputKind,
+  LoadingSign,
+  PageFacts,
+  PageStateRaw,
+  ScreenshotReason,
+  SettleResult,
+  Snapshot,
+  Step,
+  StepOutcome,
+  TargetFacts,
+  TypeTextResult,
+} from "../../model/types";
 import type { Engine, ProbeOptions, ProbeResult, SnapshotOptions } from "./Engine";
 import { filterElementsByQuery, redactPageBlocks, redactSnapshot } from "./redaction";
 import {
   LOADING_SIGNS_PROBE,
   PAGE_FACTS_PROBE,
   PAGE_STATE_PROBE,
+  buildClickableProbe,
+  buildInputKindProbe,
+  buildInputMarkProbe,
+  buildInputStateProbe,
+  buildSetDateProbe,
   buildSettleScript,
   PAGE_SCROLL_AMOUNT,
   buildScrollTargetProbe,
   buildTargetProbe,
   buildViewProbe,
   type ScrollResolution,
+  type ViewportBox,
 } from "./probes";
 import {
   PageStateProbeSchema,
@@ -263,12 +282,68 @@ interface BatchEntry {
   success?: boolean;
   ok?: boolean;
   error?: string;
+  /** E.g. "A JavaScript confirm dialog is blocking the page: \"Are you sure?\" …". */
+  warning?: string;
   result?: {
     success?: boolean;
     ok?: boolean;
     error?: string;
+    /** A page dialog interrupted the action. */
+    dialogOpened?: boolean;
   };
 }
+
+/** A click checked before it runs; a checkbox goes through `check`, which runs its own checks. */
+function isCheckedClick(step: Step): step is Extract<Step, { action: "click" }> {
+  return step.action === "click" && step.role !== "checkbox";
+}
+
+/**
+ * Why a checked click must not run, or null. Covered and disabled refuse it; hidden and
+ * off-screen let it run, so agent-browser's own checks (and today's scroll retry) decide.
+ */
+function clickRefusal(step: Extract<Step, { action: "click" }>, check: Clickability): string | null {
+  if (check.ok) return null;
+  if (check.reason === "covered") return `covered by "${check.coveredBy}"`;
+  if (check.reason === "disabled") return `${step.role} "${step.name}" is disabled`;
+  return null;
+}
+
+/** The key to press for the last character typed, or null to type it as text. */
+function keyForChar(ch: string): string | null {
+  if (/^[A-Za-z0-9]$/.test(ch)) return ch;
+  if (ch === " ") return "Space";
+  return null;
+}
+
+/** The value `get value --json` printed, untrimmed, or null. */
+function readValue(stdout: string): string | null {
+  try {
+    const parsed = JSON.parse(stdout.trim()) as { data?: { value?: unknown } };
+    return typeof parsed?.data?.value === "string" ? parsed.data.value : null;
+  } catch {
+    return null;
+  }
+}
+
+const ClickableStateSchema = z.object({
+  state: z.enum(["ok", "covered", "disabled", "hidden", "offscreen", "unknown"]),
+  coveredBy: z.string().optional(),
+});
+
+const InputMarkSchema = z.object({ marked: z.boolean() });
+
+const InputStateSchema = z.object({
+  active: z
+    .object({ isTarget: z.boolean(), editable: z.boolean(), name: z.string(), value: z.string() })
+    .nullable(),
+});
+
+const SetDateSchema = z.object({ value: z.string().nullable() });
+
+const InputKindSchema = z.object({
+  kind: z.enum(["native_select", "native_date", "text", "combobox", "other"]),
+});
 
 function parseBatchResults(stdout: string): BatchEntry[] | null {
   const trimmed = stdout.trim();
@@ -427,6 +502,8 @@ export class AgentBrowserEngine implements Engine {
   private probeCache: { url: string; elements: ParsedPageElement[]; at: number } | null = null;
   /** Bumped on every clear so a snapshot or probe still running after the page was acted on cannot refill the cache. */
   private probeGeneration = 0;
+  /** Set by the first open(): only that one opens a blank tab first. */
+  private openedOnce = false;
 
   private clearProbeCache(): void {
     this.probeGeneration++;
@@ -518,6 +595,12 @@ export class AgentBrowserEngine implements Engine {
   async open(url: string): Promise<void> {
     this.clearProbeCache();
     this.assertUrlAllowed(url);
+    if (!this.openedOnce) {
+      // A new session opens a blank tab first, then the address (interaction know-how, idea 11):
+      // the first page then loads in a tab that has finished starting up.
+      this.openedOnce = true;
+      await this.run(["open", "about:blank"]);
+    }
     const res = await this.run(["open", url]);
     if (res.code !== 0) {
       throw new Error(`agent-browser open failed (${res.code}): ${res.stderr.trim() || res.stdout.trim()}`);
@@ -789,6 +872,58 @@ export class AgentBrowserEngine implements Engine {
         details.push(undefined);
       }
     }
+    const skipped = (from: number, error: string): StepOutcome[] =>
+      steps.slice(from).map((step) => ({ step, ok: false, status: "failed" as const, error, ms: 0 }));
+
+    // Each click is checked just before the batch that ends with it, so a batch never runs
+    // past a click: [fill, select, click] stays one batch, a later click starts the next.
+    const outcomes: StepOutcome[] = [];
+    let from = 0;
+    while (from < steps.length) {
+      let to = from;
+      while (to < steps.length - 1 && !isCheckedClick(steps[to])) to++;
+      const last = steps[to];
+      let refusal: string | null = null;
+      if (isCheckedClick(last) && resolvedRefs[to]) {
+        const check = await this.checkRef(resolvedRefs[to]!);
+        refusal = clickRefusal(last, check);
+      }
+      // A refused click: the steps before it in its batch still run, the click does not.
+      const runTo = refusal ? to - 1 : to;
+      if (runTo >= from) {
+        const part = await this.runBatch(
+          steps.slice(from, runTo + 1),
+          commands.slice(from, runTo + 1),
+          resolvedRefs.slice(from, runTo + 1),
+          details.slice(from, runTo + 1),
+        );
+        outcomes.push(...part);
+        const stop = part.find((o) => !o.ok || o.dialog);
+        if (stop) {
+          const error = stop.ok ? "skipped: a page dialog is open" : "skipped after earlier failure";
+          return [...outcomes, ...skipped(runTo + 1, error)];
+        }
+      }
+      if (refusal) {
+        outcomes.push({ step: last, ok: false, status: "failed", error: refusal, ms: 0 });
+        return [...outcomes, ...skipped(to + 1, "skipped after earlier failure")];
+      }
+      from = to + 1;
+    }
+    return outcomes;
+  }
+
+  /**
+   * Runs steps as one `batch --bail --json` and maps the results. A step whose result says a
+   * page dialog opened gets `dialog` (when one is still open: alerts are accepted by the CLI)
+   * and the steps after it are skipped.
+   */
+  private async runBatch(
+    steps: Step[],
+    commands: string[],
+    resolvedRefs: (string | null)[],
+    details: (string | undefined)[],
+  ): Promise<StepOutcome[]> {
     const withDetail = (o: StepOutcome, i: number): StepOutcome =>
       o.ok && details[i] !== undefined ? { ...o, detail: details[i] } : o;
 
@@ -822,24 +957,18 @@ export class AgentBrowserEngine implements Engine {
     }
 
     const outcomes: StepOutcome[] = [];
-    let bailed = false;
+    let bailed: string | null = null;
 
     for (let i = 0; i < steps.length; i++) {
       const step = steps[i];
       if (bailed) {
-        outcomes.push({
-          step,
-          ok: false,
-          status: "failed",
-          error: "skipped after earlier failure",
-          ms: 0,
-        });
+        outcomes.push({ step, ok: false, status: "failed", error: bailed, ms: 0 });
         continue;
       }
 
       const entry = entries[i];
       if (!entry) {
-        bailed = true;
+        bailed = "skipped after earlier failure";
         outcomes.push({
           step,
           ok: false,
@@ -856,9 +985,12 @@ export class AgentBrowserEngine implements Engine {
         (payload.success === undefined && payload.ok !== false && !payload.error);
 
       if (ok) {
-        outcomes.push(withDetail({ step, ok: true, status: "ok", ms: perStepMs }, i));
+        const opened = (payload as { dialogOpened?: unknown }).dialogOpened === true;
+        const dialog = opened ? await this.openDialog(entry) : null;
+        outcomes.push(withDetail({ step, ok: true, status: "ok", ms: perStepMs, ...(dialog ? { dialog } : {}) }, i));
+        if (dialog) bailed = "skipped: a page dialog is open";
       } else {
-        bailed = true;
+        bailed = "skipped after earlier failure";
         const errMsg =
           (typeof payload.error === "string" && payload.error) ||
           (typeof entry.error === "string" && entry.error) ||
@@ -868,6 +1000,215 @@ export class AgentBrowserEngine implements Engine {
     }
 
     return outcomes;
+  }
+
+  /**
+   * The dialog a step opened, if it is still open (`dialog status`); alerts the CLI accepted
+   * by itself give null. When the status cannot be read, the step's warning gives the message.
+   */
+  private async openDialog(entry: BatchEntry): Promise<{ message: string } | null> {
+    try {
+      const res = await this.run(["dialog", "status", "--json"]);
+      if (res.code === 0) {
+        const parsed = JSON.parse(res.stdout.trim()) as { data?: { hasDialog?: unknown; message?: unknown } };
+        const data = parsed?.data;
+        if (data && typeof data.hasDialog === "boolean") {
+          return data.hasDialog ? { message: typeof data.message === "string" ? data.message : "" } : null;
+        }
+      }
+    } catch {
+      // Fall back to the warning below.
+    }
+    const warning = typeof entry.warning === "string" ? entry.warning : "";
+    const m = /"([^"]*)"/.exec(warning);
+    return { message: m ? m[1] : "" };
+  }
+
+  /**
+   * The click check on a resolved ref: reads its box, runs the clickable probe, and when the
+   * target is off-screen or covered scrolls it into view and to the centre and checks again.
+   * Ok when it cannot tell (no box, probe failed): the click then runs as before.
+   */
+  private async checkRef(ref: string): Promise<Clickability> {
+    try {
+      let box = await this.boxOf(ref);
+      if (!box) return { ok: true };
+      let state = await this.clickableState(box, false);
+      if (state.state === "offscreen" || state.state === "covered") {
+        await this.run(["scrollintoview", ref]);
+        box = await this.boxOf(ref);
+        if (!box) return { ok: true };
+        state = await this.clickableState(box, true);
+      }
+      switch (state.state) {
+        case "covered":
+          return { ok: false, reason: "covered", coveredBy: state.coveredBy ?? "something" };
+        case "disabled":
+        case "hidden":
+        case "offscreen":
+          return { ok: false, reason: state.state };
+        default:
+          return { ok: true };
+      }
+    } catch {
+      return { ok: true };
+    }
+  }
+
+  private async clickableState(box: ViewportBox, centre: boolean): Promise<z.infer<typeof ClickableStateSchema>> {
+    const res = await this.run(["eval", "-b", Buffer.from(buildClickableProbe(box, centre), "utf8").toString("base64")]);
+    return parseProbeOutput(res, ClickableStateSchema).value ?? { state: "unknown" };
+  }
+
+  /** A ref's box in viewport CSS px, or null. */
+  private async boxOf(ref: string): Promise<ViewportBox | null> {
+    const res = await this.run(["get", "box", ref]);
+    if (res.code !== 0) return null;
+    return parseBox(res.stdout);
+  }
+
+  /** The ref of a step's target from the latest snapshot of this page (or a fresh one), or null. */
+  private async refFor(step: Step): Promise<string | null> {
+    if (!isDomStep(step)) return null;
+    let elements: ParsedPageElement[] | null = null;
+    const cached = this.probeCache;
+    if (cached && Date.now() - cached.at <= PROBE_CACHE_MAX_AGE_MS) {
+      try {
+        if ((await this.url()) === cached.url && this.probeCache === cached) elements = cached.elements;
+      } catch {
+        elements = null;
+      }
+    }
+    if (!elements) {
+      this.clearProbeCache();
+      const generation = this.probeGeneration;
+      elements = await this.snapshotElements();
+      if (generation === this.probeGeneration) {
+        try {
+          this.probeCache = { url: await this.url(), elements, at: Date.now() };
+        } catch {
+          // No cache without an address.
+        }
+      }
+    }
+    const resolved = resolveStep(elements, step);
+    return "ref" in resolved ? resolved.ref : null;
+  }
+
+  async checkClickable(step: Step): Promise<Clickability> {
+    if (step.action !== "click") return { ok: true };
+    try {
+      const ref = await this.refFor(step);
+      return ref ? await this.checkRef(ref) : { ok: true };
+    } catch {
+      return { ok: true };
+    }
+  }
+
+  /**
+   * Clears the field, types all but the last character, then presses the last one as a real
+   * key. If the focus moved into another input (an autocomplete overlay), types the text again
+   * there. Reads the value back from where the text went. The text never appears in an error.
+   */
+  async typeText(step: Step, value: string): Promise<TypeTextResult> {
+    const ref = await this.refFor(step).catch(() => null);
+    if (!ref) return { ok: false, readBack: null };
+    this.clearProbeCache();
+    const box = await this.boxOf(ref).catch(() => null);
+    const cleared = await this.run(["fill", ref, "--", ""]);
+    if (cleared.code !== 0) return { ok: false, readBack: null };
+    const token = randomUUID().replace(/-/g, "").slice(0, 12);
+    if (box) await this.evalJson(buildInputMarkProbe(box, token), InputMarkSchema);
+
+    const chars = Array.from(value);
+    const head = chars.slice(0, -1).join("");
+    const lastKey = chars.length > 0 ? keyForChar(chars[chars.length - 1]) : null;
+    if (lastKey) {
+      if (head) await this.run(["type", ref, "--", head]);
+      await this.run(["press", "--", lastKey]);
+    } else if (value) {
+      await this.run(["type", ref, "--", value]);
+    }
+
+    const state = (await this.evalJson(buildInputStateProbe(token, box), InputStateSchema))?.active ?? null;
+    if (state && !state.isTarget && state.editable) {
+      // The page moved the focus into another input while typing: type it there in full.
+      let readBack = state.value;
+      if (readBack !== value) {
+        await this.run(["press", "--", process.platform === "darwin" ? "Meta+a" : "Control+a"]);
+        if (lastKey) {
+          if (head) await this.run(["keyboard", "type", "--", head]);
+          await this.run(["press", "--", lastKey]);
+        } else if (value) {
+          await this.run(["keyboard", "type", "--", value]);
+        }
+        const again = (await this.evalJson(buildInputStateProbe(token, box), InputStateSchema))?.active ?? null;
+        readBack = again ? again.value : readBack;
+      }
+      return { ok: readBack === value, readBack, focusMovedTo: state.name || "another input" };
+    }
+    const got = await this.run(["get", "value", ref, "--json"]);
+    const readBack = got.code === 0 ? readValue(got.stdout) : null;
+    return { ok: readBack === value, readBack };
+  }
+
+  async setValueDirect(step: Step, value: string): Promise<boolean> {
+    const kind = await this.inputKind(step);
+    if (kind !== "native_select" && kind !== "native_date") return false;
+    const ref = await this.refFor(step).catch(() => null);
+    if (!ref) return false;
+    this.clearProbeCache();
+    if (kind === "native_select") {
+      // By the visible label first, then by option value.
+      const byLabel = await this.run(["select", ref, "--by", "label", "--", value]);
+      if (byLabel.code === 0) return true;
+      return (await this.run(["select", ref, "--", value])).code === 0;
+    }
+    const set = await this.run(["fill", ref, "--", value]);
+    if (set.code === 0) {
+      const got = await this.run(["get", "value", ref, "--json"]);
+      if (got.code === 0 && readValue(got.stdout) === value) return true;
+    }
+    // Chrome's tree shows a date input as Day, Month, Year spin buttons and a picker button,
+    // which fill refuses: set the input that part sits in through its own value setter.
+    const box = await this.boxOf(ref).catch(() => null);
+    if (!box) return false;
+    const res = await this.evalJson(buildSetDateProbe(box, value), SetDateSchema);
+    return res?.value === value;
+  }
+
+  async inputKind(step: Step): Promise<InputKind> {
+    try {
+      const ref = await this.refFor(step);
+      if (!ref) return "other";
+      await this.run(["scrollintoview", ref]);
+      const box = await this.boxOf(ref);
+      if (!box) return "other";
+      return (await this.evalJson(buildInputKindProbe(box), InputKindSchema))?.kind ?? "other";
+    } catch {
+      return "other";
+    }
+  }
+
+  async dialog(answer: { accept: boolean; text?: string }): Promise<void> {
+    this.clearProbeCache();
+    const args = answer.accept
+      ? ["dialog", "accept", ...(answer.text !== undefined ? ["--", answer.text] : [])]
+      : ["dialog", "dismiss"];
+    const res = await this.run(args);
+    if (res.code !== 0) {
+      throw new Error(`agent-browser dialog ${answer.accept ? "accept" : "dismiss"} failed (${res.code}): ${cliError(res)}`);
+    }
+  }
+
+  /** Runs a probe and parses its JSON, or null when it fails. */
+  private async evalJson<T>(probe: string, schema: z.ZodType<T>): Promise<T | null> {
+    try {
+      const res = await this.run(["eval", "-b", Buffer.from(probe, "utf8").toString("base64")]);
+      return parseProbeOutput(res, schema).value;
+    } catch {
+      return null;
+    }
   }
 
   /** Clicks a page point with the mouse; any action clears the probe cache. */

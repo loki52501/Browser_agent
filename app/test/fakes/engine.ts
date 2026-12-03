@@ -5,6 +5,8 @@ import type {
   SnapshotOptions,
 } from "../../src/adapters/engine/Engine";
 import type {
+  Clickability,
+  InputKind,
   LoadingSign,
   SettleResult,
   PageElement,
@@ -16,6 +18,7 @@ import type {
   Snapshot,
   Step,
   StepOutcome,
+  TypeTextResult,
 } from "../../src/model/types";
 
 /** Scripted page definition used by `FakeEngine`. */
@@ -56,6 +59,12 @@ export interface FakeEngineOptions {
   screenshotSize?: { width: number; height: number };
   /** What successive `settle()` calls return; once used up, a quiet settle with nothing started. */
   settleResults?: SettleResult[];
+  /** What `checkClickable` says per target name (absent: ok). */
+  clickability?: Record<string, Clickability>;
+  /** What `inputKind` says per target name (absent: "text"). */
+  inputKinds?: Record<string, InputKind>;
+  /** What `typeText` returns per target name (absent: ok, read back as typed). */
+  typeResults?: Record<string, TypeTextResult>;
 }
 
 const DEFAULT_PNG_BYTES = Buffer.from(
@@ -103,6 +112,13 @@ export class FakeEngine implements Engine {
   public readonly probePointCalls: Array<{ point: { x: number; y: number }; describe: string }> = [];
   public readonly settleCalls: Array<{ quietMs: number; maxMs: number; loadingMaxMs: number }> = [];
   public loadingSignsCalls = 0;
+  public readonly checkClickableCalls: Step[] = [];
+  public readonly typed: Array<{ step: Step; value: string }> = [];
+  public readonly setDirect: Array<{ step: Step; value: string }> = [];
+  public readonly dialogAnswers: Array<{ accept: boolean; text?: string }> = [];
+  private readonly clickabilityByName: Record<string, Clickability>;
+  private readonly inputKindsByName: Record<string, InputKind>;
+  private readonly typeResultsByName: Record<string, TypeTextResult>;
   private readonly settleResults: SettleResult[];
 
   private currentUrl: string;
@@ -130,6 +146,9 @@ export class FakeEngine implements Engine {
     this.pageFactsValue = options.pageFacts === undefined ? null : options.pageFacts;
     this.pointFactsValue = options.pointFacts ?? null;
     this.settleResults = options.settleResults ? structuredClone(options.settleResults) : [];
+    this.clickabilityByName = options.clickability ? structuredClone(options.clickability) : {};
+    this.inputKindsByName = options.inputKinds ? { ...options.inputKinds } : {};
+    this.typeResultsByName = options.typeResults ? structuredClone(options.typeResults) : {};
     this.screenshotSize = options.screenshotSize
       ? { ...options.screenshotSize }
       : { width: 1280, height: 800 };
@@ -233,6 +252,16 @@ export class FakeEngine implements Engine {
 
     for (const step of steps) {
       const clonedStep = structuredClone(step);
+      // As the real engine: a covered or disabled click is refused before it runs.
+      const check = clonedStep.action === "click" ? this.clickabilityByName[clonedStep.name] : undefined;
+      if (check && !check.ok && (check.reason === "covered" || check.reason === "disabled")) {
+        const error =
+          check.reason === "covered"
+            ? `covered by "${check.coveredBy}"`
+            : `${(clonedStep as { role: string }).role} "${(clonedStep as { name: string }).name}" is disabled`;
+        outcomes.push({ step: clonedStep, ok: false, status: "failed", error, ms: 0 });
+        break;
+      }
       this.ran.push(clonedStep);
 
       if (this.stepHandler) {
@@ -323,6 +352,34 @@ export class FakeEngine implements Engine {
   async loadingSigns(): Promise<LoadingSign[]> {
     this.loadingSignsCalls += 1;
     return structuredClone(this.resolvePage(this.currentUrl).loadingSigns ?? []);
+  }
+
+  async checkClickable(step: Step): Promise<Clickability> {
+    this.checkClickableCalls.push(structuredClone(step));
+    const name = "name" in step ? step.name : "";
+    return structuredClone(this.clickabilityByName[name] ?? { ok: true });
+  }
+
+  async typeText(step: Step, value: string): Promise<TypeTextResult> {
+    this.typed.push({ step: structuredClone(step), value });
+    const name = "name" in step ? step.name : "";
+    return structuredClone(this.typeResultsByName[name] ?? { ok: true, readBack: value });
+  }
+
+  async setValueDirect(step: Step, value: string): Promise<boolean> {
+    const kind = await this.inputKind(step);
+    if (kind !== "native_select" && kind !== "native_date") return false;
+    this.setDirect.push({ step: structuredClone(step), value });
+    return true;
+  }
+
+  async inputKind(step: Step): Promise<InputKind> {
+    const name = "name" in step ? step.name : "";
+    return this.inputKindsByName[name] ?? "text";
+  }
+
+  async dialog(answer: { accept: boolean; text?: string }): Promise<void> {
+    this.dialogAnswers.push({ ...answer });
   }
 
   async pageFacts(): Promise<PageFacts | null> {

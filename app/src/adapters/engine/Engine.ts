@@ -1,4 +1,16 @@
-import type { LoadingSign, PageFacts, PageStateRaw, SettleResult, Snapshot, Step, StepOutcome, TargetFacts } from "../../model/types";
+import type {
+  Clickability,
+  InputKind,
+  LoadingSign,
+  PageFacts,
+  PageStateRaw,
+  SettleResult,
+  Snapshot,
+  Step,
+  StepOutcome,
+  TargetFacts,
+  TypeTextResult,
+} from "../../model/types";
 import type { ViewFacts } from "./pageView";
 
 /** Options for capturing a browser page snapshot. */
@@ -75,4 +87,21 @@ export interface Engine {
   settle?(opts: { quietMs: number; maxMs: number; loadingMaxMs: number }): Promise<SettleResult>;
   /** Signs that main content or an open pop-up is still loading; header, footer, nav, aside and ads left out. */
   loadingSigns?(): Promise<LoadingSign[]>;
+  /**
+   * Would a click on the step's target land on it: shown, enabled, in the viewport, not covered.
+   * When off-screen or covered it scrolls the target to the centre and checks once more.
+   * Answers ok when it cannot tell, so the click runs as before. `act` runs it before every click.
+   */
+  checkClickable?(step: Step): Promise<Clickability>;
+  /**
+   * Types `value` into the step's field with real key events (the last character as a key
+   * press), follows the focus into an overlay input, and reads the value back.
+   */
+  typeText?(step: Step, value: string): Promise<TypeTextResult>;
+  /** Native select or date/time input: sets the value directly (input and change fire). False for other kinds. */
+  setValueDirect?(step: Step, value: string): Promise<boolean>;
+  /** The kind of input the step's target is ("other" when unknown). */
+  inputKind?(step: Step): Promise<InputKind>;
+  /** Answers the open page dialog with the browser's dialog command, never page script. */
+  dialog?(answer: { accept: boolean; text?: string }): Promise<void>;
 }

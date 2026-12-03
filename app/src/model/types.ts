@@ -173,6 +173,26 @@ export interface StepOutcome {
   changed?: boolean;
   /** How the wait after the step ended. */
   settle?: SettleRecord;
+  /** A page dialog (confirm, prompt) opened by the step and still waiting for an answer. */
+  dialog?: { message: string };
+}
+
+/** Whether a click would land on its target: checked before every click. */
+export type Clickability =
+  | { ok: true }
+  | { ok: false; reason: "covered"; coveredBy: string }
+  | { ok: false; reason: "disabled" | "hidden" | "offscreen" };
+
+/** What kind of input a step's target is, so it can be set the sturdiest way. */
+export type InputKind = "native_select" | "native_date" | "text" | "combobox" | "other";
+
+/** The result of typing text with key events and reading the value back. */
+export interface TypeTextResult {
+  ok: boolean;
+  /** The value read back (from the field the text went to); null when it could not be read. */
+  readBack: string | null;
+  /** Name of the overlay input the focus moved into while typing (an autocomplete box, say). */
+  focusMovedTo?: string;
 }
 
 /** Supported owner communication channels. */

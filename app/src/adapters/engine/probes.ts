@@ -1087,3 +1087,236 @@ export const LOADING_SIGNS_PROBE = `(function () {
   }
   return JSON.stringify(signs);
 })()`;
+
+/** A box in viewport CSS px, as `agent-browser get box` reports it. */
+export interface ViewportBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** How far (px) an element's box may differ from a ref's box and still be that element. */
+const SAME_BOX_SLACK = 2;
+
+/** Longest name a check reports for the thing covering a target or an overlay input. */
+const PROBE_NAME_CAP = 80;
+
+/**
+ * JS helper: `sameBox(e, B)` (e's box is B, within 2 px), `targetIn(stack, B)` (the first
+ * element of an elementsFromPoint stack whose box is B), `short(s)`, `nameOf(e)` and `isControl(e)`.
+ * agent-browser refs cannot be read in the page, so a ref's element is found by its box.
+ */
+const BOX_HELPER = `
+  var SLACK = ${SAME_BOX_SLACK}, NAME_CAP = ${PROBE_NAME_CAP};
+  var CONTROLS = ${JSON.stringify(CONTROL_SELECTOR)};
+  function sameBox(e, B) {
+    var r = e.getBoundingClientRect();
+    return Math.abs(r.left - B.x) <= SLACK && Math.abs(r.top - B.y) <= SLACK &&
+      Math.abs(r.width - B.width) <= SLACK && Math.abs(r.height - B.height) <= SLACK;
+  }
+  function targetIn(stack, B) {
+    for (var i = 0; i < stack.length; i++) if (sameBox(stack[i], B)) return stack[i];
+    return null;
+  }
+  function short(s) {
+    var t = String(s || "").replace(/\\s+/g, " ").trim();
+    return t.length > NAME_CAP ? t.slice(0, NAME_CAP - 3) + "..." : t;
+  }
+  function nameOf(e) {
+    var a = (e.getAttribute("aria-label") || "").trim();
+    if (a) return short(a);
+    var ids = (e.getAttribute("aria-labelledby") || "").trim();
+    if (ids) {
+      var parts = ids.split(/\\s+/).map(function (id) { var n = document.getElementById(id); return n ? short(n.innerText || n.textContent) : ""; }).filter(Boolean);
+      if (parts.length) return short(parts.join(" "));
+    }
+    if (e.labels && e.labels.length) { var l = short(e.labels[0].innerText || e.labels[0].textContent); if (l) return l; }
+    var p = e.getAttribute("placeholder") || e.getAttribute("title") || "";
+    if (p.trim()) return short(p);
+    if (e.tagName !== "INPUT" && e.tagName !== "TEXTAREA" && e.tagName !== "SELECT") {
+      var t = short(e.innerText || e.textContent);
+      if (t) return t;
+    }
+    return short(e.getAttribute("name") || "");
+  }
+  function isControl(e) { return !!(e.matches && e.matches(CONTROLS)); }
+  function fieldAt(B) {
+    var stack = document.elementsFromPoint(B.x + B.width / 2, B.y + B.height / 2);
+    var hit = targetIn(stack, B);
+    if (hit) return hit;
+    // A part drawn inside a native field (the Day, Month, Year spin buttons and the picker
+    // button of a date input) has its own box; the point then hits the field itself.
+    for (var i = 0; i < stack.length; i++) {
+      var e = stack[i];
+      if (!e.matches || !e.matches("input,select,textarea")) continue;
+      var r = e.getBoundingClientRect();
+      if (B.x >= r.left - SLACK && B.y >= r.top - SLACK && B.x + B.width <= r.right + SLACK && B.y + B.height <= r.bottom + SLACK) return e;
+    }
+    return null;
+  }
+`;
+
+/**
+ * The click check (marker CLICKABLE_PROBE): is the element whose box is `box` the one a click at
+ * its centre would hit, shown and enabled? With `centre` it first scrolls that element to the
+ * middle of the viewport. Returns JSON `{ state: "ok" | "covered" | "disabled" | "hidden" |
+ * "offscreen" | "unknown", coveredBy? }`; "unknown" when no element under the point has the box.
+ * coveredBy names what lies on top: a control's name, else the pop-up, banner or sticky bar it
+ * sits in (label, heading, first button), else its own short text, else its tag.
+ */
+export function buildClickableProbe(box: ViewportBox, centre: boolean): string {
+  return `(function () {
+  // CLICKABLE_PROBE
+  var B = ${JSON.stringify(box)};
+  var CENTRE = ${centre ? "true" : "false"};
+  ${BOX_HELPER}
+  function out(state, coveredBy) { return JSON.stringify(coveredBy ? { state: state, coveredBy: coveredBy } : { state: state }); }
+  var vw = window.innerWidth || document.documentElement.clientWidth;
+  var vh = window.innerHeight || document.documentElement.clientHeight;
+  if (!(B.width > 0 && B.height > 0)) return out("hidden");
+  function centreOf(b) { return { x: b.x + b.width / 2, y: b.y + b.height / 2 }; }
+  function onScreen(p) { return p.x >= 0 && p.y >= 0 && p.x < vw && p.y < vh; }
+  var c = centreOf(B);
+  if (CENTRE && onScreen(c)) {
+    var first = targetIn(document.elementsFromPoint(c.x, c.y), B);
+    if (first) {
+      first.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+      var r = first.getBoundingClientRect();
+      B = { x: r.left, y: r.top, width: r.width, height: r.height };
+      c = centreOf(B);
+    }
+  }
+  if (!onScreen(c)) return out("offscreen");
+  var stack = document.elementsFromPoint(c.x, c.y);
+  var target = targetIn(stack, B);
+  if (!target) return out("unknown");
+  var cs = getComputedStyle(target);
+  if (cs.visibility === "hidden" || cs.visibility === "collapse") return out("hidden");
+  var ctl = target.closest(CONTROLS) || target;
+  if ((ctl.matches && ctl.matches(":disabled")) || ctl.getAttribute("aria-disabled") === "true") return out("disabled");
+  var top = stack[0];
+  if (!top || top === target || target.contains(top) || top.contains(target)) return out("ok");
+  var lab = top.closest("label");
+  if (lab && (lab.control === target || lab.contains(target))) return out("ok");
+  function coverName(e) {
+    var own = e.closest(CONTROLS);
+    if (own) { var on = nameOf(own); if (on) return on; }
+    for (var n = e; n && n.nodeType === 1 && n !== document.body && n !== document.documentElement; n = n.parentElement) {
+      var role = (n.getAttribute("role") || "").toLowerCase();
+      var pos = getComputedStyle(n).position;
+      var layer = n.tagName === "DIALOG" || role === "dialog" || role === "alertdialog" ||
+        n.getAttribute("aria-modal") === "true" || pos === "fixed" || pos === "sticky";
+      if (!layer) continue;
+      var a = (n.getAttribute("aria-label") || "").trim() || (n.getAttribute("aria-labelledby") ? nameOf(n) : "");
+      if (a) return short(a);
+      var h = n.querySelector("h1,h2,h3,h4,h5,h6,[role=heading]");
+      if (h && short(h.innerText || h.textContent)) return short(h.innerText || h.textContent);
+      var btn = n.querySelector("button,[role=button],a[href]");
+      if (btn && nameOf(btn)) return nameOf(btn);
+      break;
+    }
+    var t = short(e.innerText || e.textContent);
+    if (t) return t;
+    var cls = typeof e.className === "string" ? e.className.trim().split(/\\s+/)[0] : "";
+    return e.tagName.toLowerCase() + (e.id ? "#" + e.id : "") + (cls ? "." + cls : "");
+  }
+  return out("covered", coverName(top));
+})()`;
+}
+
+/** Attribute the typing mark probe puts on the field being typed into. */
+export const INPUT_MARK_ATTR = "data-agent-typing";
+
+/**
+ * Marks the element whose box is `box` (the field about to be typed into) with
+ * data-agent-typing="<token>" (marker INPUT_MARK_PROBE). Returns JSON `{ marked }`.
+ */
+export function buildInputMarkProbe(box: ViewportBox, token: string): string {
+  return `(function () {
+  // INPUT_MARK_PROBE
+  var B = ${JSON.stringify(box)}, TOKEN = ${JSON.stringify(token)}, ATTR = ${JSON.stringify(INPUT_MARK_ATTR)};
+  ${BOX_HELPER}
+  var old = document.querySelectorAll("[" + ATTR + "]");
+  for (var o = 0; o < old.length; o++) old[o].removeAttribute(ATTR);
+  var el = targetIn(document.elementsFromPoint(B.x + B.width / 2, B.y + B.height / 2), B);
+  if (!el) {
+    var a = document.activeElement;
+    if (a && a !== document.body && sameBox(a, B)) el = a;
+  }
+  if (el) el.setAttribute(ATTR, TOKEN);
+  return JSON.stringify({ marked: !!el });
+})()`;
+}
+
+/**
+ * Where the focus is after typing (marker INPUT_STATE_PROBE). Returns JSON `{ active: null }`
+ * or `{ active: { isTarget, editable, name, value } }`; isTarget is true when the focused element
+ * is (inside) the field marked with `token`, or, with no mark, has the box `box`.
+ */
+export function buildInputStateProbe(token: string, box: ViewportBox | null): string {
+  return `(function () {
+  // INPUT_STATE_PROBE
+  var TOKEN = ${JSON.stringify(token)}, ATTR = ${JSON.stringify(INPUT_MARK_ATTR)}, B = ${JSON.stringify(box)};
+  ${BOX_HELPER}
+  var a = document.activeElement;
+  while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement;
+  if (!a || a === document.body || a === document.documentElement) return JSON.stringify({ active: null });
+  var mark = document.querySelector("[" + ATTR + '="' + TOKEN + '"]');
+  var isTarget = mark ? (mark === a || mark.contains(a)) : (B ? sameBox(a, B) : false);
+  if (mark) mark.removeAttribute(ATTR);
+  var NOT_TEXT = /^(button|submit|reset|checkbox|radio|file|image|range|color|hidden)$/;
+  var editable = a.isContentEditable || a.tagName === "TEXTAREA" ||
+    (a.tagName === "INPUT" && !NOT_TEXT.test(String(a.type || "").toLowerCase()));
+  var value = a.isContentEditable ? String(a.innerText || "") : (a.value === undefined ? "" : String(a.value));
+  return JSON.stringify({ active: { isTarget: isTarget, editable: !!editable, name: nameOf(a), value: value } });
+})()`;
+}
+
+/**
+ * The kind of input whose box is `box` (marker INPUT_KIND_PROBE): native select, native
+ * date/time input, combobox (role or autocomplete), plain text field, or other. JSON `{ kind }`.
+ */
+export function buildInputKindProbe(box: ViewportBox): string {
+  return `(function () {
+  // INPUT_KIND_PROBE
+  var B = ${JSON.stringify(box)};
+  ${BOX_HELPER}
+  var el = fieldAt(B);
+  if (!el) return JSON.stringify({ kind: "other" });
+  var field = el.matches("input,select,textarea,[contenteditable],[role=combobox],[role=textbox]") ? el
+    : (el.querySelector("input,select,textarea") || el.closest("label") && el.closest("label").control || el);
+  var tag = field.tagName, type = String(field.getAttribute("type") || "").toLowerCase();
+  var role = String(field.getAttribute("role") || "").toLowerCase();
+  var kind = "other";
+  if (tag === "SELECT") kind = "native_select";
+  else if (tag === "INPUT" && /^(date|time|datetime-local|month|week)$/.test(type)) kind = "native_date";
+  else if (role === "combobox" || field.hasAttribute("aria-autocomplete") || (tag === "INPUT" && field.hasAttribute("list"))) kind = "combobox";
+  else if (tag === "TEXTAREA" || field.isContentEditable || role === "textbox" ||
+    (tag === "INPUT" && /^(|text|search|email|tel|url|number|password)$/.test(type))) kind = "text";
+  return JSON.stringify({ kind: kind });
+})()`;
+}
+
+/**
+ * Sets a native date or time input to `value` (marker SET_DATE_PROBE): the field whose box is
+ * `box`, or the date input a part of it (a spin button, the picker button) sits in. Uses the
+ * input's own value setter, then fires input and change as a person's edit would. Returns JSON
+ * `{ value }` read back afterwards, or `{ value: null }` when no date input is there.
+ */
+export function buildSetDateProbe(box: ViewportBox, value: string): string {
+  return `(function () {
+  // SET_DATE_PROBE
+  var B = ${JSON.stringify(box)}, VALUE = ${JSON.stringify(value)};
+  ${BOX_HELPER}
+  var el = fieldAt(B);
+  var type = el ? String(el.getAttribute("type") || "").toLowerCase() : "";
+  if (!el || el.tagName !== "INPUT" || !/^(date|time|datetime-local|month|week)$/.test(type)) return JSON.stringify({ value: null });
+  var setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+  el.focus();
+  setter.call(el, VALUE);
+  el.dispatchEvent(new Event("input", { bubbles: true }));
+  el.dispatchEvent(new Event("change", { bubbles: true }));
+  return JSON.stringify({ value: String(el.value) });
+})()`;
+}
