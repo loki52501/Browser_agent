@@ -218,6 +218,35 @@ describe("runner: click_at against the newest screenshot only", () => {
     expect(json.gateDecisions[0].point).toEqual({ x: 640, y: 400, describe: "free seat C4" });
   });
 
+  it("a point scroll scales model-image pixels to page pixels", async () => {
+    const { engine, llm, runner } = setup({ screenshotSize: { width: 2560, height: 1600 } });
+    llm.queueJsonData({ scope: "lookup", confident: true });
+    llm.queueToolCall("look", { includeScreenshot: true });
+    llm.queueToolCall("act", { steps: [{ action: "scroll", direction: "down", target: { x: 1225, y: 765 } }] });
+    queueFinish(llm);
+
+    await startTask(runner, "Which seats are free at 4:45p?");
+    await runner.waitForIdle();
+
+    expect(engine.ran).toHaveLength(1);
+    expect((engine.ran[0] as { target?: unknown }).target).toEqual({ x: 640, y: 400 });
+  });
+
+  it("a point scroll without a screenshot is refused and nothing scrolls", async () => {
+    const { store, engine, llm, runner } = setup();
+    llm.queueJsonData({ scope: "lookup", confident: true });
+    llm.queueToolCall("act", { steps: [{ action: "scroll", direction: "down", target: { x: 10, y: 10 } }] });
+    queueFinish(llm);
+
+    const taskId = await startTask(runner, "Which seats are free at 4:45p?");
+    await runner.waitForIdle();
+
+    expect(engine.ran).toEqual([]);
+    const [actCall] = await toolCalls(store, taskId, "act");
+    expect(actCall.isError).toBe(true);
+    expect(actCall.resultText).toContain("Call look first");
+  });
+
   it("click_at on an unreadable spot runs in a look-up task", async () => {
     const { store, engine, llm, runner } = setup();
     llm.queueJsonData({ scope: "lookup", confident: true });

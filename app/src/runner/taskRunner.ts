@@ -2550,6 +2550,22 @@ export class TaskRunner implements Runner {
         }
         // From here on the step is in page pixels: the probe, the gate, the click and the record.
         step = { ...step, x: check.css.x, y: check.css.y };
+      } else if (step.action === "scroll" && step.target && "x" in step.target) {
+        // A point scroll follows the same rule: newest screenshot only, then page pixels.
+        const check = resolveClickPoint(
+          { x: step.target.x, y: step.target.y },
+          this.screenshotStamps.get(task.id),
+          { url: currentUrl, actSeq: this.actSeq.get(task.id) ?? 0 }
+        );
+        if (!check.ok) {
+          const error = check.error.replaceAll("click_at", "a point scroll");
+          outcomes.push({ step, ok: false, error, ms: 0, status: "failed" });
+          this.emitStep(task.id, turn, i, step, false, "failed", 0, error);
+          hadError = true;
+          stoppedReason = error;
+          break;
+        }
+        step = { ...step, target: { x: check.css.x, y: check.css.y } };
       }
 
       if (step.action === "navigate") {
@@ -3800,6 +3816,10 @@ export class TaskRunner implements Runner {
     task: TaskRecord,
     terminalStatus: TerminalTaskStatus
   ): Promise<void> {
+    // Per-task visual state ends with the task.
+    this.screenshotStamps.delete(task.id);
+    this.actSeq.delete(task.id);
+    this.lastClickCovered.delete(task.id);
     if (this.skills && task.mode === "replay" && task.skillId) {
       try {
         await this.skills.recordOutcome(
