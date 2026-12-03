@@ -39,6 +39,7 @@ import type {
   Snapshot,
   Step,
   StepOutcome,
+  TargetFacts,
   TaskEvent,
   TaskRecord,
   TaskScope,
@@ -58,6 +59,7 @@ import { verifyTaskCompletion } from "./completion";
 import { extractAmountFromText } from "./gate";
 import { classifyScope } from "./scope";
 import { formatSnapshotText } from "./snapshotText";
+import { clickWasCovered, resolveClickPoint, type ScreenshotStamp } from "./visualView";
 import {
   buildLlmContext,
   type ContextToolCall,
@@ -535,6 +537,12 @@ export class TaskRunner implements Runner {
   private readonly scopeWork = new Map<string, Promise<void>>();
   private readonly eventListeners = new Set<(event: TaskEvent) => void>();
   private readonly snapshotCache = new Map<string, Snapshot>();
+  /** Per task: the newest look's screenshot, the only one a click_at may point into. */
+  private readonly screenshotStamps = new Map<string, ScreenshotStamp>();
+  /** Per task: rises before every step sent to the engine and every navigate tool call. */
+  private readonly actSeq = new Map<string, number>();
+  /** Per task: the last click landed on something other than its target; the next look takes a screenshot. */
+  private readonly lastClickCovered = new Map<string, boolean>();
   private readonly taskApprovalIds = new Map<string, Set<string>>();
   private readonly pendingSteeringByTask = new Map<string, Array<{ id: string; content: string }>>();
   private readonly consumedSteeringIds = new Set<string>();
@@ -1058,19 +1066,29 @@ export class TaskRunner implements Runner {
   }
 
   /**
-   * Page and target facts for a click (probed on every click); undefined for other steps.
+   * Page and target facts for a click or click_at (probed on every one); undefined for other steps.
+   * A click_at's target is what lies under its point (page CSS px).
    * The probes share the browser session, so they run one after the other, target first.
    */
   private async collectGateFacts(step: Step): Promise<GateFacts | undefined> {
-    if (step.action !== "click") return undefined;
+    if (step.action !== "click" && step.action !== "click_at") return undefined;
     const engine = this.engine;
     const skipped = { value: null, status: "skipped" as const };
     const started = Date.now();
-    const target = engine.probeTarget
-      ? await probeWithStatus((opts) => engine.probeTarget!(step, opts), TARGET_FACTS_TIMEOUT_MS)
-      : engine.describeTarget
-        ? await probeWithStatus(() => asProbeResult(engine.describeTarget!(step)), TARGET_FACTS_TIMEOUT_MS)
+    let target: Awaited<ReturnType<typeof probeWithStatus<TargetFacts>>> | typeof skipped;
+    if (step.action === "click_at") {
+      const point = { x: step.x, y: step.y };
+      const describe = step.describe;
+      target = engine.probePoint
+        ? await probeWithStatus((opts) => engine.probePoint!(point, describe, opts), TARGET_FACTS_TIMEOUT_MS)
         : skipped;
+    } else {
+      target = engine.probeTarget
+        ? await probeWithStatus((opts) => engine.probeTarget!(step, opts), TARGET_FACTS_TIMEOUT_MS)
+        : engine.describeTarget
+          ? await probeWithStatus(() => asProbeResult(engine.describeTarget!(step)), TARGET_FACTS_TIMEOUT_MS)
+          : skipped;
+    }
     const page = engine.probePage
       ? await probeWithStatus((opts) => engine.probePage!(opts), PAGE_FACTS_TIMEOUT_MS)
       : engine.pageFacts
@@ -1419,7 +1437,10 @@ export class TaskRunner implements Runner {
 
     const promise = (async () => {
       try {
-        const snap = await this.takeLookSnapshot(current.id, current.turnCount + 1);
+        const snap = await this.takeLookSnapshot(current.id, current.turnCount + 1, {
+          screenshot: "never",
+        });
+        this.screenshotStamps.delete(current.id);
         const gateReason = this.detectVerificationGate(snap);
         if (gateReason) {
           const hoTurn = Math.max(1, current.turnCount);
@@ -2217,16 +2238,23 @@ export class TaskRunner implements Runner {
   private async takeLookSnapshot(
     taskId: string,
     turn: number,
-    opts: { query?: string; includeScreenshot?: boolean } = {}
+    opts: {
+      query?: string;
+      screenshot: "always" | "auto" | "never";
+      lastClickCovered?: boolean;
+    }
   ): Promise<Snapshot> {
-    const includeScreenshot = Boolean(opts.includeScreenshot);
+    // The engine writes the file only when it takes a screenshot ("auto" may take none).
     const screenshotPath =
-      includeScreenshot && this.screenshotDir
+      opts.screenshot !== "never" && this.screenshotDir
         ? path.join(this.screenshotDir, `${taskId}-t${turn}-${randomUUID()}.png`)
         : undefined;
     const snap = await this.engine.snapshot({
       query: opts.query,
-      includeScreenshot,
+      screenshot: opts.screenshot,
+      ...(opts.screenshot === "auto"
+        ? { lastClickCovered: opts.lastClickCovered === true }
+        : {}),
       screenshotPath,
     });
     if (snap.hasSensitiveValue) {
@@ -2234,6 +2262,28 @@ export class TaskRunner implements Runner {
       delete snap.screenshotPath;
     }
     return snap;
+  }
+
+  /**
+   * Records the look's screenshot as the only one a click_at may point into, or forgets
+   * the old one when this look attached none (only the newest screenshot is in context).
+   */
+  private async stampScreenshot(taskId: string, snap: Snapshot): Promise<void> {
+    if (snap.screenshotBase64 && snap.screenshotSize && snap.viewport) {
+      this.screenshotStamps.set(taskId, {
+        url: await this.safeEngineUrl(),
+        actSeq: this.actSeq.get(taskId) ?? 0,
+        image: { ...snap.screenshotSize },
+        viewport: { ...snap.viewport },
+      });
+    } else {
+      this.screenshotStamps.delete(taskId);
+    }
+  }
+
+  /** Called before anything is sent to the engine that may change the page. */
+  private bumpActSeq(taskId: string): void {
+    this.actSeq.set(taskId, (this.actSeq.get(taskId) ?? 0) + 1);
   }
 
   private async handleLookTool(
@@ -2246,11 +2296,15 @@ export class TaskRunner implements Runner {
     startMs: number
   ): Promise<{ isError: boolean; terminated: boolean; cancelled: boolean }> {
     const query = typeof args.query === "string" ? args.query : undefined;
-    const includeScreenshot = args.includeScreenshot === true;
+    const screenshot = args.includeScreenshot === true ? "always" : "auto";
+    // A covered click is answered by this look's screenshot, once.
+    const lastClickCovered = this.lastClickCovered.get(task.id) === true;
+    this.lastClickCovered.delete(task.id);
 
     let snap = await this.takeLookSnapshot(task.id, turn, {
       query,
-      includeScreenshot,
+      screenshot,
+      lastClickCovered,
     });
 
     const gateReason = this.detectVerificationGate(snap);
@@ -2284,9 +2338,12 @@ export class TaskRunner implements Runner {
       }
       snap = await this.takeLookSnapshot(task.id, turn, {
         query,
-        includeScreenshot,
+        screenshot,
+        lastClickCovered,
       });
     }
+
+    await this.stampScreenshot(task.id, snap);
 
     const resultText = formatSnapshotResultText(snap);
     const tc = await this.store.toolCalls.append({
@@ -2360,6 +2417,7 @@ export class TaskRunner implements Runner {
 
     let ok = true;
     let errorMsg: string | undefined;
+    this.bumpActSeq(task.id);
     try {
       await this.engine.open(url);
     } catch (err) {
@@ -2474,7 +2532,25 @@ export class TaskRunner implements Runner {
         return { isError: true, terminated: true, cancelled: true };
       }
 
-      const step = steps[i];
+      let step = steps[i];
+
+      if (step.action === "click_at") {
+        // A point is only good against the newest screenshot, on the page it showed.
+        const check = resolveClickPoint(
+          { x: step.x, y: step.y },
+          this.screenshotStamps.get(task.id),
+          { url: currentUrl, actSeq: this.actSeq.get(task.id) ?? 0 }
+        );
+        if (!check.ok) {
+          outcomes.push({ step, ok: false, error: check.error, ms: 0, status: "failed" });
+          this.emitStep(task.id, turn, i, step, false, "failed", 0, check.error);
+          hadError = true;
+          stoppedReason = check.error;
+          break;
+        }
+        // From here on the step is in page pixels: the probe, the gate, the click and the record.
+        step = { ...step, x: check.css.x, y: check.css.y };
+      }
 
       if (step.action === "navigate") {
         const originCheck = this.gate.checkOrigin(step.url, this.allowRealWeb);
@@ -2635,6 +2711,9 @@ export class TaskRunner implements Runner {
       );
       task = (await this.store.tasks.get(task.id)) ?? task;
       outcomes.push(stepOutcome);
+      if (step.action === "click" || step.action === "click_at") {
+        this.lastClickCovered.set(task.id, clickWasCovered(classification.record, stepOutcome));
+      }
 
       const statusTag = stepOutcome.ok ? "ok" : "failed";
       this.emitStep(
@@ -2724,6 +2803,7 @@ export class TaskRunner implements Runner {
 
     const stepStart = Date.now();
     let outcome: StepOutcome;
+    this.bumpActSeq(task.id);
     try {
       const results = await this.engine.act([step]);
       outcome = results[0] ?? {
@@ -2783,6 +2863,9 @@ export class TaskRunner implements Runner {
       toolCallId,
       true
     );
+    if (approval.step.action === "click" || approval.step.action === "click_at") {
+      this.lastClickCovered.set(task.id, clickWasCovered(approval.facts ?? undefined, outcome));
+    }
     this.emitStep(
       task.id,
       turn,
@@ -3303,7 +3386,9 @@ export class TaskRunner implements Runner {
       return { task: updated, isError: true, resultText: msg };
     }
 
-    const freshSnap = await this.takeLookSnapshot(task.id, turn);
+    const freshSnap = await this.takeLookSnapshot(task.id, turn, { screenshot: "never" });
+    // The owner worked the page during the hand-off: no older screenshot is valid now.
+    this.screenshotStamps.delete(task.id);
     const resultText = `Owner completed handoff and resumed.\n${formatSnapshotResultText(freshSnap)}`;
 
     const updated = await this.store.transaction(async (tx) => {

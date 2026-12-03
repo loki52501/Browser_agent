@@ -1,7 +1,14 @@
-import type { Engine, SnapshotOptions } from "../../src/adapters/engine/Engine";
+import type {
+  Engine,
+  ProbeOptions,
+  ProbeResult,
+  SnapshotOptions,
+} from "../../src/adapters/engine/Engine";
 import type {
   PageElement,
   PageFacts,
+  PopupSummary,
+  ScreenshotReason,
   TargetFacts,
   Snapshot,
   Step,
@@ -15,6 +22,9 @@ export interface ScriptedPage {
   pageText?: string;
   hasSensitiveValue?: boolean;
   redactedFields?: string[];
+  /** What a `screenshot: "auto"` snapshot finds on this page (empty or absent: no screenshot). */
+  autoScreenshotReasons?: ScreenshotReason[];
+  popups?: PopupSummary[];
 }
 
 /** Optional dynamic handler invoked for each step in `FakeEngine.act`. */
@@ -33,6 +43,10 @@ export interface FakeEngineOptions {
   screenshotBytes?: Buffer;
   targetFacts?: Record<string, TargetFacts | Error>;
   pageFacts?: PageFacts | null | Error;
+  /** What `probePoint` reads under any point (absent or null: no facts, reason "not-resolved"). */
+  pointFacts?: TargetFacts | Error | null;
+  /** PNG pixels of the screenshots this engine takes (default 1280 x 800). */
+  screenshotSize?: { width: number; height: number };
 }
 
 const DEFAULT_PNG_BYTES = Buffer.from(
@@ -75,6 +89,8 @@ export class FakeEngine implements Engine {
   public readonly pressedKeys: string[] = [];
   public readonly describeTargetCalls: Step[] = [];
   public pageFactsCalls = 0;
+  public readonly snapshotCalls: SnapshotOptions[] = [];
+  public readonly probePointCalls: Array<{ point: { x: number; y: number }; describe: string }> = [];
 
   private currentUrl: string;
   private readonly history: string[] = [];
@@ -85,6 +101,8 @@ export class FakeEngine implements Engine {
   private screenshotBytes: Buffer;
   private targetFactsByName: Record<string, TargetFacts | Error>;
   private pageFactsValue: PageFacts | null | Error;
+  private pointFactsValue: TargetFacts | Error | null;
+  private screenshotSize: { width: number; height: number };
 
   constructor(options: FakeEngineOptions = {}) {
     this.currentUrl = options.initialUrl ?? "about:blank";
@@ -97,6 +115,10 @@ export class FakeEngine implements Engine {
     this.screenshotBytes = options.screenshotBytes ?? DEFAULT_PNG_BYTES;
     this.targetFactsByName = options.targetFacts ?? {};
     this.pageFactsValue = options.pageFacts === undefined ? null : options.pageFacts;
+    this.pointFactsValue = options.pointFacts ?? null;
+    this.screenshotSize = options.screenshotSize
+      ? { ...options.screenshotSize }
+      : { width: 1280, height: 800 };
   }
 
   /** Adds or replaces a scripted page at `urlOrPath`. */
@@ -133,6 +155,7 @@ export class FakeEngine implements Engine {
   }
 
   async snapshot(opts: SnapshotOptions = {}): Promise<Snapshot> {
+    this.snapshotCalls.push({ ...opts });
     const page = this.resolvePage(this.currentUrl);
     let elements = page.elements.map((el) => ({ ...el }));
 
@@ -157,7 +180,29 @@ export class FakeEngine implements Engine {
       ...(page.redactedFields !== undefined
         ? { redactedFields: [...page.redactedFields] }
         : {}),
+      ...(page.popups && page.popups.length > 0
+        ? { popups: structuredClone(page.popups) }
+        : {}),
     };
+
+    if (opts.screenshot !== undefined) {
+      const reasons: ScreenshotReason[] =
+        opts.screenshot === "always"
+          ? ["asked"]
+          : opts.screenshot === "auto"
+            ? [
+                ...(page.autoScreenshotReasons ?? []),
+                ...(opts.lastClickCovered ? (["click-covered"] as const) : []),
+              ]
+            : [];
+      if (reasons.length === 0 || page.hasSensitiveValue) return snap;
+      snap.screenshotBase64 = this.screenshotBytes.toString("base64");
+      snap.screenshotReasons = reasons;
+      snap.screenshotSize = { ...this.screenshotSize };
+      snap.viewport = { ...this.viewportSize };
+      if (opts.screenshotPath) snap.screenshotPath = opts.screenshotPath;
+      return snap;
+    }
 
     if (opts.includeScreenshot) {
       snap.screenshotBase64 = this.screenshotBytes.toString("base64");
@@ -205,6 +250,18 @@ export class FakeEngine implements Engine {
     const facts = this.targetFactsByName[name];
     if (facts instanceof Error) throw facts;
     return facts ? structuredClone(facts) : null;
+  }
+
+  async probePoint(
+    point: { x: number; y: number },
+    describe: string,
+    _opts?: ProbeOptions
+  ): Promise<ProbeResult<TargetFacts>> {
+    this.probePointCalls.push({ point: { ...point }, describe });
+    if (this.pointFactsValue instanceof Error) throw this.pointFactsValue;
+    return this.pointFactsValue
+      ? { value: structuredClone(this.pointFactsValue) }
+      : { value: null, reason: "not-resolved" };
   }
 
   async pageFacts(): Promise<PageFacts | null> {
