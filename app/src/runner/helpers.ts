@@ -274,6 +274,7 @@ export class ParallelHelperRunner implements HelperRunner {
         },
       ];
       let lastText = "";
+      let searched = false;
       while (turns < this.maxTurns) {
         if (input.isCancelled?.()) return finish("cancelled", "Cancelled by the lead.");
         const left = this.budgetMs - (Date.now() - started);
@@ -287,10 +288,16 @@ export class ParallelHelperRunner implements HelperRunner {
           });
         }
         dropOldImages(messages);
+        // Web search first: a helper without a starting link searches before it browses.
+        const mustSearchFirst = !brief.startUrl && this.deps.webTools !== null && !searched;
         const res = await this.deps.llm.call({
           model: this.deps.model,
           systemBlocks: [{ text: HELPER_SYSTEM, cache: true }],
-          tools: lastTurn ? HELPER_TOOLS.filter((t) => t.name === "report") : HELPER_TOOLS,
+          tools: lastTurn
+            ? HELPER_TOOLS.filter((t) => t.name === "report")
+            : mustSearchFirst
+              ? HELPER_TOOLS.filter((t) => t.name === "web_search" || t.name === "report")
+              : HELPER_TOOLS,
           messages,
           effort: "medium",
           maxTokens: 2048,
@@ -302,6 +309,7 @@ export class ParallelHelperRunner implements HelperRunner {
           continue;
         }
         const results: LlmContentBlock[] = [];
+        if (res.toolUses.some((u) => u.name === "web_search")) searched = true;
         for (const use of res.toolUses) {
           if (use.name === "report") {
             const status = use.input.status === "done" ? "done" : "blocked";

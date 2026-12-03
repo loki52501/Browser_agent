@@ -95,3 +95,21 @@ function clip(text: string, max: number): string {
   const t = text.replace(/\s+/g, " ").trim();
   return t.length > max ? `${t.slice(0, max)}…` : t;
 }
+
+/** Tools that touch the live browser; withheld until the agent has searched the web once. */
+const BROWSER_TOOLS: ReadonlySet<string> = new Set(["observe", "look", "act", "navigate", "run_skill", "run_helpers", "hand_off"]);
+
+/**
+ * Web search first (owner rule): until the task has made a web_search call, the model is
+ * offered no browser tools, so it narrows the question on the web and opens pages only for
+ * what must be seen live. With web tools off, every tool is offered as before.
+ */
+export function toolsForTurn<T extends { name: string }>(
+  all: readonly T[],
+  turns: ReadonlyArray<{ toolCalls: ReadonlyArray<{ name: string }> }>,
+  webToolsEnabled: boolean,
+): T[] {
+  if (!webToolsEnabled) return [...all];
+  const searched = turns.some((t) => t.toolCalls.some((c) => c.name === "web_search"));
+  return searched ? [...all] : all.filter((t) => !BROWSER_TOOLS.has(t.name));
+}

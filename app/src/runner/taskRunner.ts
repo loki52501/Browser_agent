@@ -87,7 +87,8 @@ import { extractAmountFromText } from "./gate";
 import { classifyScope } from "./scope";
 import { formatDecision, formatSearchResults, type DecisionQuestion, type WebTools } from "../adapters/web/parallel";
 import type { HelperRunner } from "./helpers";
-import { MAX_HELPER_ROUNDS, orchestratorRoundNote, previousTaskContext } from "./orchestration";
+import { MAX_HELPER_ROUNDS, orchestratorRoundNote, previousTaskContext, toolsForTurn } from "./orchestration";
+import { RUNNER_TOOLS } from "./tools";
 import { formatSnapshotText } from "./snapshotText";
 import { clickWasCovered, resolveClickPoint, type ScreenshotStamp } from "./visualView";
 import {
@@ -2055,6 +2056,8 @@ export class TaskRunner implements Runner {
         goal: task.goal,
         checkpoint: task.checkpoint,
         previousTaskSummary: previousTaskSummary ?? undefined,
+        // Web search first: browser tools unlock after the task's first web_search.
+        tools: toolsForTurn(RUNNER_TOOLS, turns, this.webTools !== null),
         turns,
         stablePersonaText,
         retrievedMemoryText,

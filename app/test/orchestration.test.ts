@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { TaskRecord } from "../src/model/types";
-import { orchestratorRoundNote, previousTaskContext } from "../src/runner/orchestration";
+import { orchestratorRoundNote, previousTaskContext, toolsForTurn } from "../src/runner/orchestration";
 
 function task(o: Partial<TaskRecord>): TaskRecord {
   return {
@@ -82,5 +82,23 @@ describe("orchestratorRoundNote", () => {
     const note = orchestratorRoundNote(3, criteria, [{ status: "done", brief: "x", report: "y" }]);
     expect(note).toContain("last helper round");
     expect(note).not.toContain("call run_helpers again");
+  });
+});
+
+describe("toolsForTurn (web search first)", () => {
+  const all = ["observe", "act", "reason", "web_search", "web_decide", "run_helpers", "ask_user", "hand_off", "finish"].map((name) => ({ name }));
+
+  it("offers no browser tools before the first web_search", () => {
+    const names = toolsForTurn(all, [], true).map((t) => t.name);
+    expect(names).toEqual(["reason", "web_search", "web_decide", "ask_user", "finish"]);
+  });
+
+  it("offers every tool once the task has searched", () => {
+    const turns = [{ toolCalls: [{ name: "reason" }, { name: "web_search" }] }];
+    expect(toolsForTurn(all, turns, true)).toHaveLength(all.length);
+  });
+
+  it("offers every tool when web tools are not configured", () => {
+    expect(toolsForTurn(all, [], false)).toHaveLength(all.length);
   });
 });
