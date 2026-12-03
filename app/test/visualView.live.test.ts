@@ -166,6 +166,42 @@ describe.skipIf(!process.env.RUN_LIVE_BROWSER_TESTS)("visual view (live)", () =>
       expect(Number(await evalJs("document.querySelector('.smp__content').scrollTop"))).toBeGreaterThan(0);
       expect(Number(await evalJs("window.scrollY"))).toBe(0);
     }, 60_000);
+
+    it("lists the large preview before the small privacy banner and measures the preview", async () => {
+      await openLarge();
+      const v = (await engine.probeView()).value!;
+      expect(v.popups.map((p) => p.label)).toEqual(["AMC Metreon 16", "Privacy"]);
+      expect(v.popups[0].coverage).toBeGreaterThan(v.popups[1].coverage);
+      const b = v.popups[0].box;
+      expect(v.visual.focusArea).toBe(b.width * b.height);
+      // The preview holds the three Buy Tickets links; the banner has only two buttons.
+      expect(v.visual.controls).toBeGreaterThan(2);
+    }, 60_000);
+
+    it("look lists the preview's elements before the banner's", async () => {
+      await openLarge();
+      const snap = await engine.snapshot({ screenshot: "never" });
+      expect(snap.popups?.map((p) => p.label)).toEqual(["AMC Metreon 16", "Privacy"]);
+      expect(snap.elements[0]).toMatchObject({ name: "Close", scope: "popup" });
+      expect(snap.pageText!.startsWith('Pop-up "AMC Metreon 16":')).toBe(true);
+    }, 60_000);
+
+    it("the point probe does not read a large container's text as the label", async () => {
+      await openLarge();
+      // Right of the seat map, inside the 1:00p card: no control there, only the card itself.
+      const p = JSON.parse(await evalJs("(() => { const c = document.querySelector('.card[data-time=\"1:00p\"]').getBoundingClientRect(); return JSON.stringify({ x: c.right - 40, y: c.top + 250 }); })()")) as { x: number; y: number };
+      expect(await evalJs(`(() => { const e = document.elementFromPoint(${Math.round(p.x)}, ${Math.round(p.y)}); return e.className; })()`)).toBe("card");
+      const facts = (await engine.probePoint({ x: Math.round(p.x), y: Math.round(p.y) }, "empty part of the card")).value!;
+      expect(facts.label).toBe("");
+      expect(facts.matchedName).toBe(false);
+    }, 60_000);
+
+    it("the point probe still reads a small plain element's own text", async () => {
+      await openLarge();
+      const p = JSON.parse(await evalJs("(() => { const s = document.querySelector('.card[data-time=\"1:00p\"] > span').getBoundingClientRect(); return JSON.stringify({ x: s.x + s.width / 2, y: s.y + s.height / 2 }); })()")) as { x: number; y: number };
+      const facts = (await engine.probePoint({ x: Math.round(p.x), y: Math.round(p.y) }, "Preview")).value!;
+      expect(facts).toMatchObject({ label: "preview", matchedName: true });
+    }, 60_000);
   });
 
   it("the point probe reads a button's label", async () => {

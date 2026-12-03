@@ -52,6 +52,16 @@ export const POPUP_RULES = {
   textCap: 1500,
 } as const;
 
+/**
+ * When no control lies under a point, the target probe reads the plain element's own text only
+ * if it is about button-sized: at most this many characters and this share of the viewport.
+ * Larger containers give an empty label, so their text cannot reach the gate's word list.
+ */
+export const POINT_FALLBACK_RULES = {
+  maxChars: 80,
+  maxViewportShare: 0.05,
+} as const;
+
 /** How many elements of body the panel scan looks at. */
 const PANEL_SCAN_LIMIT = 4000;
 
@@ -59,9 +69,10 @@ const PANEL_SCAN_LIMIT = 4000;
 const PANEL_GRID = 6;
 
 /**
- * JS source: helpers plus `function openPopups() -> Element[]` (topmost first),
- * shared by the view and scroll probes. Also defines `visRect(e)` (the part of e's box
- * inside the viewport, or null) and `isShown(e)`.
+ * JS source: helpers plus `function openPopups() -> Element[]` (largest viewport coverage
+ * first; on equal coverage one that scrolls first, then the one drawn on top), shared by the
+ * view and scroll probes. Also defines `visRect(e)` (the part of e's box inside the viewport,
+ * or null), `isShown(e)` and `popupScrollable(e)`.
  */
 export const POPUP_HELPER = `
   var POPUP_RULES = ${JSON.stringify(POPUP_RULES)};
@@ -83,6 +94,17 @@ export const POPUP_HELPER = `
       if (Number(cs.opacity) === 0) return false;
     }
     return true;
+  }
+  function popupScrolls(e) {
+    if (e.scrollHeight <= e.clientHeight + 4) return false;
+    return /^(auto|scroll|overlay)$/.test(getComputedStyle(e).overflowY);
+  }
+  /** The pop-up or one of its first 4,000 descendants has its own scrollbar. */
+  function popupScrollable(e) {
+    if (popupScrolls(e)) return true;
+    var all = e.getElementsByTagName("*");
+    for (var i = 0; i < all.length && i < 4000; i++) if (popupScrolls(all[i])) return true;
+    return false;
   }
   function openPopups() {
     var vw = window.innerWidth || document.documentElement.clientWidth;
@@ -131,9 +153,19 @@ export const POPUP_HELPER = `
     var scored = outer.map(function (c) {
       var b = visRect(c);
       var hit = b ? document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2) : null;
-      return { el: c, top: hit && (hit === c || c.contains(hit)) ? 1 : 0 };
+      return {
+        el: c,
+        // Rounded as the view probe reports it, so equal reported coverage is a tie.
+        coverage: Math.round(share(c) * 1000) / 1000,
+        scrollable: popupScrollable(c) ? 1 : 0,
+        top: hit && (hit === c || c.contains(hit)) ? 1 : 0,
+      };
     });
+    // Largest first: a small cookie or privacy banner drawn on top must not outrank the
+    // panel the person opened (fandango.com's seat preview under its privacy banner).
     scored.sort(function (a, b) {
+      if (a.coverage !== b.coverage) return b.coverage - a.coverage;
+      if (a.scrollable !== b.scrollable) return b.scrollable - a.scrollable;
       if (a.top !== b.top) return b.top - a.top;
       // Ties: later in the document is drawn on top.
       return a.el.compareDocumentPosition(b.el) & Node.DOCUMENT_POSITION_FOLLOWING ? 1 : -1;
@@ -144,7 +176,8 @@ export const POPUP_HELPER = `
 
 /**
  * The view probe: marks each open pop-up with data-agent-popup="<token>-<i>" and returns
- * JSON ViewFacts (viewport, pop-ups topmost first, visual signals in the focus box).
+ * JSON ViewFacts (viewport, pop-ups in openPopups order, visual signals in the focus box,
+ * which is the first pop-up's box).
  */
 export function buildViewProbe(token: string): string {
   return `(function () {
@@ -181,16 +214,6 @@ export function buildViewProbe(token: string): string {
     if (h && nameOf(h)) return nameOf(h);
     return e.tagName.toLowerCase() + (e.id ? "#" + e.id : "");
   }
-  function scrolls(e) {
-    if (e.scrollHeight <= e.clientHeight + 4) return false;
-    return /^(auto|scroll|overlay)$/.test(getComputedStyle(e).overflowY);
-  }
-  function isScrollable(e) {
-    if (scrolls(e)) return true;
-    var all = e.getElementsByTagName("*");
-    for (var i = 0; i < all.length && i < 4000; i++) if (scrolls(all[i])) return true;
-    return false;
-  }
   var CLOSE_RE = /^(close|dismiss|x)\\b|^[\\u00d7\\u2715]|\\bclose\\b/i;
   function closeNameOf(e) {
     var btns = e.querySelectorAll("button,[role=button],a");
@@ -211,7 +234,7 @@ export function buildViewProbe(token: string): string {
     popups.push({
       label: labelOf(el).slice(0, 200),
       coverage: Math.round((b.width * b.height / vArea) * 1000) / 1000,
-      scrollable: isScrollable(el),
+      scrollable: popupScrollable(el),
       closeName: closeNameOf(el),
       marker: '[data-agent-popup="' + mark + '"]',
       box: { x: rnd(b.x), y: rnd(b.y), width: rnd(b.width), height: rnd(b.height) },
@@ -349,7 +372,7 @@ export function buildScrollTargetProbe(point: { x: number; y: number } | null, m
   if (POINT) {
     chosen = scrollingAncestor(document.elementFromPoint(POINT.x, POINT.y));
   } else {
-    // Topmost pop-up that scrolls: a banner that does not scroll must not send it to the page.
+    // First pop-up that scrolls: a banner that does not scroll must not send it to the page.
     for (var q = 0; q < popups.length && !chosen; q++) {
       chosen = scrollingAncestor(popups[q]) || largestScrollingDescendant(popups[q]);
     }
@@ -398,7 +421,10 @@ export function buildTargetProbe(x: number, y: number, name: string): string {
       if (rr && !SKIP.test(rr)) return n;
     }
     return null;
-  })() || el;
+  })();
+  // Nothing a person operates is there: the label can only come from the element itself.
+  var fallback = !control;
+  if (fallback) control = el;
   var tag = control.tagName;
   var type = (control.getAttribute("type") || "").toLowerCase();
   var role = (control.getAttribute("role") || "").toLowerCase();
@@ -457,6 +483,14 @@ export function buildTargetProbe(x: number, y: number, name: string): string {
   out.region = ad ? "ad" : (structural || "main");
   var text = norm(control.getAttribute("aria-label") || control.innerText || control.value || control.getAttribute("title") || control.getAttribute("alt") || "");
   if (!text) { var img = control.querySelector("img[alt]"); if (img) text = norm(img.getAttribute("alt")); }
+  if (fallback && text) {
+    // A plain container's text is the text of everything inside it (a card's "Buy Tickets"
+    // link, say), not what the point is. Keep it only for something button-sized.
+    var fb = control.getBoundingClientRect();
+    var fvw = window.innerWidth || document.documentElement.clientWidth;
+    var fvh = window.innerHeight || document.documentElement.clientHeight;
+    if (text.length > ${POINT_FALLBACK_RULES.maxChars} || fb.width * fb.height > ${POINT_FALLBACK_RULES.maxViewportShare} * fvw * fvh) text = "";
+  }
   out.label = text.slice(0, 300);
   var want = norm(STEP_NAME);
   out.matchedName = text.length > 0 && want.length > 0 && (text === want || containsWord(text, want) || (text.length >= 4 && containsWord(want, text)));
