@@ -68,13 +68,35 @@ export const NO_POPUP_VIEW = {
   visual: { viewportArea: 1024000, focusArea: 1024000, textChars: 900, controls: 12, canvasArea: 0, largeSvgs: 0, opaqueFrames: 0 },
 };
 
+export const POPUP_VIEW = {
+  viewport: { width: 1280, height: 800 },
+  popups: [
+    {
+      label: "AMC Example 16",
+      coverage: 0.7,
+      scrollable: true,
+      closeName: "Close",
+      marker: '[data-agent-popup="t-0"]',
+      box: { x: 160, y: 20, width: 960, height: 760 },
+      text: "4:45p Buy Tickets",
+    },
+  ],
+  visual: { viewportArea: 1024000, focusArea: 729600, textChars: 900, controls: 12, canvasArea: 0, largeSvgs: 0, opaqueFrames: 0 },
+};
+
 /**
  * Scripted engine that answers by decoded probe source (view probe contains
  * `data-agent-popup`, scroll probe contains `data-agent-scroll`) and by command.
  * Options are added as later tasks need them.
  */
-export function makeView(opts: { fullSnapshot?: string; view?: unknown; viewEvalCode?: number } = {}) {
+export function makeView(
+  opts: { popup?: boolean; fullSnapshot?: string; view?: unknown; viewEvalCode?: number } = {},
+) {
   const calls: string[][] = [];
+  const view = opts.view ?? (opts.popup ? POPUP_VIEW : NO_POPUP_VIEW);
+  const fullSnapshot =
+    opts.fullSnapshot ??
+    (opts.popup ? '- button "Check Seats" [ref=e1]\n- button "Buy Tickets" [ref=e40]' : '- button "Check Seats" [ref=e1]');
   const exec = async (args: string[]): Promise<Res> => {
     calls.push(args);
     const has = (w: string) => args.includes(w);
@@ -82,11 +104,14 @@ export function makeView(opts: { fullSnapshot?: string; view?: unknown; viewEval
       const i = args.indexOf("-b");
       const src = i >= 0 ? Buffer.from(args[i + 1], "base64").toString() : args[args.length - 1];
       if (src.includes("data-agent-popup")) {
-        return { code: opts.viewEvalCode ?? 0, stdout: encoded(opts.view ?? NO_POPUP_VIEW), stderr: "" };
+        return { code: opts.viewEvalCode ?? 0, stdout: encoded(view), stderr: "" };
       }
       return { code: 0, stdout: '"{}"', stderr: "" };
     }
-    if (has("snapshot")) return { code: 0, stdout: opts.fullSnapshot ?? '- button "Check Seats" [ref=e1]', stderr: "" };
+    if (has("snapshot") && has("-s")) {
+      return { code: 0, stdout: '- button "Buy Tickets" [ref=e40]\n- button "Close" [ref=e41]', stderr: "" };
+    }
+    if (has("snapshot")) return { code: 0, stdout: fullSnapshot, stderr: "" };
     if (has("text")) return { code: 0, stdout: "x".repeat(5000), stderr: "" };
     if (has("title")) return { code: 0, stdout: "Showtimes", stderr: "" };
     if (has("url")) return { code: 0, stdout: "https://x.test/p", stderr: "" };
@@ -122,5 +147,67 @@ describe("probeView", () => {
     await engine.probeView();
     const [a, b] = decodedEvals(calls);
     expect(a).not.toEqual(b);
+  });
+});
+
+describe("snapshot with pop-ups", () => {
+  it("snapshots the pop-up before the page and lists its elements first", async () => {
+    const { engine, calls } = makeView({ popup: true });
+    const snap = await engine.snapshot({ screenshot: "never" });
+    const order = calls.map((c) => (c.includes("-s") ? "scoped" : c.includes("snapshot") ? "full" : c.includes("eval") ? "eval" : "")).filter(Boolean);
+    expect(order.slice(0, 3)).toEqual(["eval", "scoped", "full"]);
+    expect(calls.find((c) => c.includes("-s"))).toContain('[data-agent-popup="t-0"]');
+    expect(snap.elements.map((e) => `${e.scope}:${e.name}`)).toEqual(["popup:Close", "popup:Buy Tickets", "behind:Check Seats"]);
+    expect(snap.popups).toEqual([{ label: "AMC Example 16", coverage: 0.7, scrollable: true, closeName: "Close" }]);
+    expect(snap.pageText!.startsWith('Pop-up "AMC Example 16":\n4:45p Buy Tickets')).toBe(true);
+  });
+
+  it("auto mode takes a screenshot for an open pop-up and says why", async () => {
+    const snap = await makeView({ popup: true }).engine.snapshot({ screenshot: "auto", screenshotPath: tmpPng() });
+    expect(snap.screenshotBase64).toBeDefined();
+    expect(snap.screenshotReasons).toEqual(["popup-open"]);
+    expect(snap.screenshotSize).toEqual({ width: 1, height: 1 });
+    expect(snap.viewport).toEqual({ width: 1280, height: 800 });
+  });
+
+  it("auto mode with nothing to see takes no screenshot", async () => {
+    const { engine, calls } = makeView({ popup: false });
+    const snap = await engine.snapshot({ screenshot: "auto", screenshotPath: tmpPng() });
+    expect(calls.some((c) => c.includes("screenshot"))).toBe(false);
+    expect(snap.screenshotReasons).toBeUndefined();
+  });
+
+  it("auto mode honours a covered last click", async () => {
+    const snap = await makeView({ popup: false }).engine.snapshot({ screenshot: "auto", lastClickCovered: true, screenshotPath: tmpPng() });
+    expect(snap.screenshotReasons).toEqual(["click-covered"]);
+  });
+
+  it("always mode gives the reason asked", async () => {
+    const snap = await makeView({ popup: false }).engine.snapshot({ screenshot: "always" });
+    expect(snap.screenshotBase64).toBeDefined();
+    expect(snap.screenshotReasons).toEqual(["asked"]);
+    expect(snap.screenshotSize).toEqual({ width: 1, height: 1 });
+  });
+
+  it("never takes a screenshot on a page with a sensitive value, even with a pop-up", async () => {
+    const snap = await makeView({ popup: true, fullSnapshot: '- textbox "Card number" [ref=e9]: 4242 4242 4242 4242' }).engine.snapshot({ screenshot: "auto", screenshotPath: tmpPng() });
+    expect(snap.hasSensitiveValue).toBe(true);
+    expect(snap.screenshotBase64).toBeUndefined();
+  });
+
+  it("a failed view probe leaves today's snapshot", async () => {
+    const snap = await makeView({ viewEvalCode: 1 }).engine.snapshot({ screenshot: "auto" });
+    expect(snap.popups).toBeUndefined();
+    expect(snap.elements.every((e) => e.scope === undefined)).toBe(true);
+    expect(snap.screenshotBase64).toBeUndefined();
+  });
+
+  it("act clicks a pop-up element from the merged snapshot without a new snapshot", async () => {
+    const { engine, calls } = makeView({ popup: true });
+    await engine.snapshot({ screenshot: "never" });
+    const before = calls.filter((c) => c.includes("snapshot")).length;
+    await engine.act([{ action: "click", role: "button", name: "Close" }]);
+    expect(calls.filter((c) => c.includes("snapshot")).length).toBe(before);
+    expect(calls.at(-1)!.join(" ")).toContain("click @e41");
   });
 });

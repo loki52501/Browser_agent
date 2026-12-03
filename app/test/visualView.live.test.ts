@@ -87,4 +87,25 @@ describe.skipIf(!process.env.RUN_LIVE_BROWSER_TESTS)("visual view (live)", () =>
     await engine.open(`${base}/seat-preview.html`);
     expect((await engine.probeView()).value!.visual.opaqueFrames).toBe(0);
   }, 60_000);
+
+  it("look after Check Seats shows the preview first, with a screenshot", async () => {
+    await openPreview();
+    const snap = await engine.snapshot({ screenshot: "auto" });
+    expect(snap.elements[0]).toMatchObject({ role: "button", name: "Close", scope: "popup" });
+    expect(snap.elements.filter((e) => e.name === "Buy Tickets" && e.scope === "popup")).toHaveLength(3);
+    expect(snap.elements.filter((e) => e.name === "Buy Tickets")).toHaveLength(3);
+    expect(snap.elements.some((e) => e.name === "Preview" && e.scope === "popup")).toBe(true);
+    expect(snap.pageText!.startsWith('Pop-up "AMC Example 16":')).toBe(true);
+    expect(snap.pageText).toContain("4:45p");
+    expect(snap.screenshotReasons).toEqual(expect.arrayContaining(["popup-open", "drawn-content"]));
+    expect(snap.screenshotBase64).toBeDefined();
+  }, 60_000);
+
+  it("refs from the merged snapshot click inside the pop-up", async () => {
+    await openPreview();
+    await engine.snapshot({ screenshot: "never" });
+    const [o] = await engine.act([{ action: "click", role: "button", name: "Buy Tickets", nth: 2 }]);
+    expect(o.ok).toBe(true);
+    expect(await engine.url()).toMatch(/#buy-4-45p$/);
+  }, 60_000);
 });

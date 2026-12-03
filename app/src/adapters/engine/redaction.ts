@@ -180,6 +180,7 @@ function redactElement(
     role: el.role,
     name: nextName,
     ...(nextValue !== undefined ? { value: nextValue } : {}),
+    ...(el.scope !== undefined ? { scope: el.scope } : {}),
   };
 
   return { element, hasSensitiveValue: hasSensitive };

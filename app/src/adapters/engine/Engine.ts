@@ -6,6 +6,14 @@ export type SnapshotOptions = {
   query?: string;
   includeScreenshot?: boolean;
   screenshotPath?: string;
+  /**
+   * "always": take a screenshot (reason "asked"); "auto": take one only when the text view
+   * cannot show the page; "never": none. When absent, `includeScreenshot` decides as before.
+   * A page with a sensitive value never gets a screenshot, whatever the mode.
+   */
+  screenshot?: "always" | "auto" | "never";
+  /** The last click landed on something other than its target; "auto" then adds a screenshot. */
+  lastClickCovered?: boolean;
 };
 
 /** A gate probe's answer: `value` is null when unknown, and `reason` then says why. */

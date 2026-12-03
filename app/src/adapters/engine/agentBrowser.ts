@@ -4,11 +4,18 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
-import type { PageFacts, Snapshot, Step, StepOutcome, TargetFacts } from "../../model/types";
+import type { PageFacts, ScreenshotReason, Snapshot, Step, StepOutcome, TargetFacts } from "../../model/types";
 import type { Engine, ProbeOptions, ProbeResult, SnapshotOptions } from "./Engine";
 import { filterElementsByQuery, redactSnapshot } from "./redaction";
 import { PAGE_FACTS_PROBE, buildTargetProbe, buildViewProbe } from "./probes";
-import { ViewFactsSchema, type ViewFacts } from "./pageView";
+import {
+  ViewFactsSchema,
+  composePageText,
+  decideAutoScreenshot,
+  mergePopupElements,
+  pngSize,
+  type ViewFacts,
+} from "./pageView";
 import { parseSnapshot, resolveStep, type ParsedPageElement } from "./snapshotParser";
 
 export type Exec = (args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>;
@@ -445,10 +452,45 @@ export class AgentBrowserEngine implements Engine {
     return unwrapTextOutput(res.stdout, "url");
   }
 
+  /** Elements inside one open pop-up; a failed scoped snapshot gives an empty list. */
+  private async popupElements(marker: string): Promise<ParsedPageElement[]> {
+    try {
+      const res = await this.run(["snapshot", "-i", "-s", marker]);
+      if (res.code !== 0) return [];
+      return parseSnapshot(unwrapTextOutput(res.stdout, "snapshot"));
+    } catch {
+      return [];
+    }
+  }
+
+  /** Takes one screenshot (to `screenshotPath` when given) and returns its bytes, or null on failure. */
+  private async captureScreenshot(screenshotPath?: string): Promise<{ buf: Buffer; path?: string } | null> {
+    try {
+      if (screenshotPath) {
+        await this.screenshot(screenshotPath);
+        return { buf: fs.readFileSync(screenshotPath), path: screenshotPath };
+      }
+      return { buf: await this.screenshotBuffer() };
+    } catch {
+      return null;
+    }
+  }
+
   async snapshot(opts: SnapshotOptions = {}): Promise<Snapshot> {
     this.clearProbeCache();
     const generation = this.probeGeneration;
-    const rawElements = await this.snapshotElements();
+    // Open pop-ups first; a failed probe leaves today's snapshot.
+    const view = (await this.probeView()).value;
+    const popups = view?.popups ?? [];
+    const popupLists: ParsedPageElement[][] = [];
+    for (const p of popups) popupLists.push(await this.popupElements(p.marker));
+    // The full snapshot last, so its refs are the newest.
+    const pageElements = await this.snapshotElements();
+    const rawElements = mergePopupElements(
+      popupLists,
+      pageElements,
+      popups.map((p) => p.closeName),
+    );
     const url = await this.url();
     // The newest refs: describeTarget() and act() may reuse them on this page until something acts.
     if (generation === this.probeGeneration) {
@@ -469,15 +511,66 @@ export class AgentBrowserEngine implements Engine {
       elements: rawElements,
       ...(rawPageText !== undefined ? { pageText: rawPageText } : {}),
     });
+    // Pop-up text is redacted on its own, so the body is redacted whole before it is cut (as today).
+    let hasSensitiveValue = redacted.hasSensitiveValue;
+    const redactedFields = [...redacted.redactedFields];
+    const safePopups = popups.map((p) => {
+      const r = redactSnapshot({ url, title, elements: [], pageText: p.text });
+      if (r.hasSensitiveValue) hasSensitiveValue = true;
+      for (const f of r.redactedFields) {
+        if (!redactedFields.some((g) => g.toLowerCase() === f.toLowerCase())) redactedFields.push(f);
+      }
+      return { ...p, text: r.pageText ?? "" };
+    });
 
-    const pageText =
-      redacted.pageText !== undefined && redacted.pageText.length > 0
-        ? redacted.pageText.slice(0, MAX_PAGE_TEXT_CHARS)
-        : undefined;
+    const body = redacted.pageText !== undefined && redacted.pageText.length > 0 ? redacted.pageText : undefined;
+    const pageText = composePageText(safePopups, body, MAX_PAGE_TEXT_CHARS);
 
     const elements = opts.query?.trim()
       ? filterElementsByQuery(redacted.elements, opts.query)
       : redacted.elements;
+
+    const shared = {
+      url: redacted.url,
+      title: redacted.title,
+      elements,
+      ...(pageText !== undefined ? { pageText } : {}),
+      ...(popups.length > 0
+        ? {
+            popups: popups.map(({ label, coverage, scrollable, closeName }) => ({
+              label,
+              coverage,
+              scrollable,
+              closeName,
+            })),
+          }
+        : {}),
+      ...(view ? { viewport: view.viewport } : {}),
+      ...(hasSensitiveValue ? { hasSensitiveValue: true } : {}),
+      ...(redactedFields.length > 0 ? { redactedFields } : {}),
+    };
+
+    if (opts.screenshot !== undefined) {
+      const reasons: ScreenshotReason[] =
+        opts.screenshot === "always"
+          ? ["asked"]
+          : opts.screenshot === "auto"
+            ? decideAutoScreenshot(view, { lastClickCovered: opts.lastClickCovered })
+            : [];
+      // The sensitive-value rule wins over every mode.
+      if (reasons.length === 0 || hasSensitiveValue) return shared;
+      const shot = await this.captureScreenshot(opts.screenshotPath);
+      if (!shot || shot.buf.length === 0) return shared;
+      const size = pngSize(shot.buf);
+      const fitsModel = shot.buf.length <= MAX_SCREENSHOT_BYTES;
+      return {
+        ...shared,
+        ...(shot.path !== undefined ? { screenshotPath: shot.path } : {}),
+        ...(fitsModel ? { screenshotBase64: shot.buf.toString("base64"), screenshotReasons: reasons } : {}),
+        ...(fitsModel && size ? { screenshotSize: size } : {}),
+        viewport: view?.viewport ?? (await this.viewport()),
+      };
+    }
 
     let screenshotPath: string | undefined;
     let screenshotBase64: string | undefined;
@@ -485,7 +578,7 @@ export class AgentBrowserEngine implements Engine {
       opts.includeScreenshot === true ||
       (opts.includeScreenshot !== false && this.allowedOrigin === null);
 
-    if (!redacted.hasSensitiveValue) {
+    if (!hasSensitiveValue) {
       if (opts.screenshotPath) {
         try {
           await this.screenshot(opts.screenshotPath);
@@ -514,14 +607,9 @@ export class AgentBrowserEngine implements Engine {
     }
 
     return {
-      url: redacted.url,
-      title: redacted.title,
-      elements,
-      ...(pageText !== undefined ? { pageText } : {}),
+      ...shared,
       ...(screenshotPath !== undefined ? { screenshotPath } : {}),
       ...(screenshotBase64 !== undefined ? { screenshotBase64 } : {}),
-      ...(redacted.hasSensitiveValue ? { hasSensitiveValue: true } : {}),
-      ...(redacted.redactedFields.length > 0 ? { redactedFields: redacted.redactedFields } : {}),
     };
   }
 
