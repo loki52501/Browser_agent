@@ -1226,6 +1226,19 @@ export class AgentBrowserEngine implements Engine {
     }
   }
 
+  async dialogStatus(): Promise<{ open: boolean; message: string } | null> {
+    try {
+      const res = await this.run(["dialog", "status", "--json"]);
+      if (res.code !== 0) return null;
+      const parsed = JSON.parse(res.stdout.trim()) as { data?: { hasDialog?: unknown; message?: unknown } };
+      const data = parsed?.data;
+      if (!data || typeof data.hasDialog !== "boolean") return null;
+      return { open: data.hasDialog, message: data.hasDialog && typeof data.message === "string" ? data.message : "" };
+    } catch {
+      return null;
+    }
+  }
+
   async dialog(answer: { accept: boolean; text?: string }): Promise<void> {
     this.clearProbeCache();
     const args = answer.accept

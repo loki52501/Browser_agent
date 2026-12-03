@@ -104,4 +104,9 @@ export interface Engine {
   inputKind?(step: Step): Promise<InputKind>;
   /** Answers the open page dialog with the browser's dialog command, never page script. */
   dialog?(answer: { accept: boolean; text?: string }): Promise<void>;
+  /**
+   * The page dialog open now, read from the browser (not page script): `open` false when
+   * none is; null when the status cannot be read.
+   */
+  dialogStatus?(): Promise<{ open: boolean; message: string } | null>;
 }

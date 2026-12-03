@@ -296,6 +296,143 @@ describe("act primitive: step lists", () => {
     expect(result.outcomes.map((o) => o.ok)).toEqual([true]);
   });
 
+  it("banner rule with the real gate: failed probes on a money page do not relax the click", async () => {
+    const banner = state(`${shopUrl}/checkout`, [
+      { region: "popup", kind: "text", text: "We use cookies to improve your visit." },
+      { region: "popup", kind: "control", ref: "e5", role: "button", name: "Accept all" },
+      { region: "main", kind: "control", ref: "e6", role: "textbox", name: "Card number" },
+      { region: "main", kind: "control", ref: "e7", role: "button", name: "Place order" },
+    ], { moneyInPlay: true });
+    for (const pageFacts of [new Error("probe failed"), null] as const) {
+      const ctx = setup({
+        pages: {
+          "/": { title: "Home", elements: [] },
+          "/checkout": {
+            title: "Checkout",
+            elements: [
+              { ref: "e5", role: "button", name: "Accept all", scope: "popup" },
+              { ref: "e7", role: "button", name: "Place order" },
+            ],
+            pageState: banner,
+          },
+        },
+        pageFacts,
+        targetFacts: { "Accept all": new Error("probe failed") },
+      });
+      const classify = vi.spyOn(ctx.gate, "classifyStep");
+      const { taskId, result } = await runOneAct(ctx, [{ action: "navigate", url: `${shopUrl}/checkout` }]);
+      expect(ctx.store.snapshotState().approvals.filter((a) => a.taskId === taskId)).toHaveLength(0);
+      expect(result.outcomes.map((o) => o.ok)).toEqual([true]);
+      // The banner click ran only when the real gate, on the same page, allowed it outright.
+      const verdicts = classify.mock.results
+        .map((r, i) => ({ step: classify.mock.calls[i][0], res: r.value as { needsApproval: boolean; refused?: boolean } }))
+        .filter((v) => v.step.action === "click" && v.step.name === "Accept all");
+      expect(verdicts).toHaveLength(1);
+      const allowed = !verdicts[0].res.needsApproval && !verdicts[0].res.refused;
+      const clicked = ctx.engine.ran.some((s) => "name" in s && s.name === "Accept all");
+      expect(clicked).toBe(allowed);
+    }
+  });
+
+  it("a dialog opened by a banner click stops the act and is remembered", async () => {
+    const ctx = setup({
+      pages: {
+        "/": { title: "Home", elements: [] },
+        "/films": {
+          title: "Films",
+          elements: [{ ref: "e5", role: "button", name: "Accept all" }],
+          pageState: state(`${shopUrl}/films`, [
+            { region: "popup", kind: "text", text: "This site uses cookies." },
+            { region: "popup", kind: "control", ref: "e5", role: "button", name: "Accept all" },
+          ]),
+        },
+      },
+      stepHandler: (step) => {
+        if (step.action === "click" && step.name === "Accept all") {
+          return { step, ok: true, status: "ok", ms: 1, dialog: { message: "Reload to apply cookie settings?" } };
+        }
+      },
+    });
+    const { result } = await runOneAct(ctx, [
+      { action: "navigate", url: `${shopUrl}/films` },
+      { action: "click", role: "link", name: "Showtimes" },
+    ]);
+    expect(result.stoppedReason).toContain('"Reload to apply cookie settings?"');
+    expect(ctx.engine.ran.map((s) => ("name" in s ? s.name : s.action))).toEqual(["navigate", "Accept all"]);
+  });
+
+  it("accepting a dialog the runner never stored is gated by its live text", async () => {
+    const ctx = setup();
+    // E.g. opened by an approved step run again after a restart: only the browser knows it.
+    ctx.engine.openDialog = "Confirm payment of $120?";
+    const classify = vi.spyOn(ctx.gate, "classifyStep");
+    ctx.llm.queueToolCall("act", { steps: [{ action: "dialog", accept: true }] });
+    const started = await ctx.runner.submitMessage({ channel: "terminal", text: "Buy tickets" });
+    const taskId = (started as { taskId: string }).taskId;
+    const deadline = Date.now() + 3000;
+    while ((await ctx.runner.status()).status !== "waiting_approval" && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect((await ctx.runner.status()).status).toBe("waiting_approval");
+    const asked = classify.mock.calls.map((c) => c[0]).find((s) => s.action === "click");
+    expect(asked).toMatchObject({ name: "Confirm payment of $120?" });
+    expect(ctx.store.snapshotState().approvals.filter((a) => a.taskId === taskId)).toHaveLength(1);
+    expect(ctx.engine.dialogAnswers).toEqual([]);
+    await ctx.runner.cancelActive();
+    await ctx.runner.waitForIdle();
+  });
+
+  it("accepting a dialog whose text cannot be read asks full approval, never a plain OK", async () => {
+    const ctx = setup({ dialogStatusFails: true });
+    ctx.engine.openDialog = "Confirm payment of $120?";
+    ctx.llm.queueToolCall("act", { steps: [{ action: "dialog", accept: true }] });
+    const started = await ctx.runner.submitMessage({ channel: "terminal", text: "Buy tickets" });
+    const taskId = (started as { taskId: string }).taskId;
+    const deadline = Date.now() + 3000;
+    while ((await ctx.runner.status()).status !== "waiting_approval" && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect((await ctx.runner.status()).status).toBe("waiting_approval");
+    const approvals = ctx.store.snapshotState().approvals.filter((a) => a.taskId === taskId);
+    expect(approvals).toHaveLength(1);
+    expect(approvals[0].level).toBe("full");
+    expect(ctx.engine.dialogAnswers).toEqual([]);
+    await ctx.runner.cancelActive();
+    await ctx.runner.waitForIdle();
+  });
+
+  it("accepting when no dialog is open fails without answering", async () => {
+    const ctx = setup();
+    const { result } = await runOneAct(ctx, [{ action: "dialog", accept: true }]);
+    expect(result.outcomes[0].ok).toBe(false);
+    expect(result.stoppedReason).toContain("no page dialog is open");
+    expect(ctx.engine.dialogAnswers).toEqual([]);
+  });
+
+  it("wait_for stops promptly when the task is cancelled", async () => {
+    const ctx = setup();
+    ctx.llm.queueToolCall("act", {
+      steps: [{ action: "wait_for", appears: { role: "button", name: "Never" }, seconds: 30 }],
+    });
+    await ctx.runner.submitMessage({ channel: "terminal", text: "Find showtimes" });
+    await new Promise((r) => setTimeout(r, 300));
+    const t0 = Date.now();
+    await ctx.runner.cancelActive();
+    await ctx.runner.waitForIdle();
+    expect(Date.now() - t0).toBeLessThan(3000);
+  });
+
+  it("pick_date on a native date field says plainly when the browser cannot set it", async () => {
+    const ctx = setup({
+      pages: { "/": { title: "Dates", elements: [{ ref: "e1", role: "textbox", name: "Date" }] } },
+      inputKinds: { Date: "native_date" },
+    });
+    (ctx.engine as { setValueDirect?: unknown }).setValueDirect = undefined;
+    const { result } = await runOneAct(ctx, [{ action: "pick_date", role: "textbox", name: "Date", date: "2026-12-24" }]);
+    expect(result.stoppedReason).toContain("native date field");
+    expect(ctx.engine.ran).toEqual([]);
+  });
+
   it("dismisses a cookie banner after a page load without a model call", async () => {
     const ctx = setup({
       pages: {

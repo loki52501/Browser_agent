@@ -65,6 +65,8 @@ export interface FakeEngineOptions {
   inputKinds?: Record<string, InputKind>;
   /** What `typeText` returns per target name (absent: ok, read back as typed). */
   typeResults?: Record<string, TypeTextResult>;
+  /** `dialogStatus()` cannot read the browser's dialog state (returns null). */
+  dialogStatusFails?: boolean;
 }
 
 const DEFAULT_PNG_BYTES = Buffer.from(
@@ -116,6 +118,9 @@ export class FakeEngine implements Engine {
   public readonly typed: Array<{ step: Step; value: string }> = [];
   public readonly setDirect: Array<{ step: Step; value: string }> = [];
   public readonly dialogAnswers: Array<{ accept: boolean; text?: string }> = [];
+  /** The native page dialog open now (set by a step outcome's `dialog`, or by a test); null: none. */
+  public openDialog: string | null = null;
+  private readonly dialogStatusFails: boolean;
   private readonly clickabilityByName: Record<string, Clickability>;
   private readonly inputKindsByName: Record<string, InputKind>;
   private readonly typeResultsByName: Record<string, TypeTextResult>;
@@ -149,6 +154,7 @@ export class FakeEngine implements Engine {
     this.clickabilityByName = options.clickability ? structuredClone(options.clickability) : {};
     this.inputKindsByName = options.inputKinds ? { ...options.inputKinds } : {};
     this.typeResultsByName = options.typeResults ? structuredClone(options.typeResults) : {};
+    this.dialogStatusFails = options.dialogStatusFails === true;
     this.screenshotSize = options.screenshotSize
       ? { ...options.screenshotSize }
       : { width: 1280, height: 800 };
@@ -271,6 +277,7 @@ export class FakeEngine implements Engine {
         const custom = await this.stepHandler(clonedStep, this.currentUrl);
         if (custom) {
           outcomes.push(custom);
+          if (custom.dialog) this.openDialog = custom.dialog.message;
           if (custom.ok) {
             this.applyBuiltInStepEffects(clonedStep);
           }
@@ -383,6 +390,12 @@ export class FakeEngine implements Engine {
 
   async dialog(answer: { accept: boolean; text?: string }): Promise<void> {
     this.dialogAnswers.push({ ...answer });
+    this.openDialog = null;
+  }
+
+  async dialogStatus(): Promise<{ open: boolean; message: string } | null> {
+    if (this.dialogStatusFails) return null;
+    return { open: this.openDialog !== null, message: this.openDialog ?? "" };
   }
 
   async pageFacts(): Promise<PageFacts | null> {

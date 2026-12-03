@@ -2736,16 +2736,31 @@ export class TaskRunner implements Runner {
       case "wait_for":
         return this.runWaitForStep(run, step);
       case "dialog": {
-        const message = this.openDialogs.get(run.task.id) ?? "";
         const answer = { accept: step.accept, ...(step.text !== undefined ? { text: step.text } : {}) };
         // Dismissing changes nothing; accepting is a click on the dialog's button named by
         // its message, with no target facts (today's word list: "Confirm payment?" is full).
-        const gateAs: Step | null = step.accept
-          ? { action: "click", role: "button", name: message || "OK" }
-          : null;
+        // The message is read live from the browser: a stored one may be stale or missing
+        // (a banner click, an approved step re-run after a restart). Unknown text never
+        // passes as a plain "OK": it needs full approval.
+        let gateAs: Step | null = null;
+        let forceApproval: string | undefined;
+        if (step.accept) {
+          const live = await this.liveDialog(run.task.id);
+          if (live.kind === "none") {
+            this.openDialogs.delete(run.task.id);
+            return this.failActStep(run, step, "no page dialog is open; observe the page first");
+          }
+          if (live.kind === "known" && live.message.trim()) {
+            gateAs = { action: "click", role: "button", name: live.message };
+          } else {
+            gateAs = { action: "click", role: "button", name: "Accept page dialog (text unknown)" };
+            forceApproval = "A page dialog is open but its text could not be read; accepting it needs full approval";
+          }
+        }
         const flow = await this.runPlainActStep(run, step, {
           gateAs,
           noFacts: true,
+          ...(forceApproval ? { forceApproval } : {}),
           exec: async () => {
             if (!this.engine.dialog) {
               return { step, ok: false, status: "failed", error: "this browser cannot answer page dialogs", ms: 0 };
@@ -2832,6 +2847,10 @@ export class TaskRunner implements Runner {
     );
     const started = Date.now();
     for (;;) {
+      if (run.control.cancelRequested) {
+        await this.finalizeCancelledTask(run.task, "Task cancelled by owner.");
+        return { kind: "exit", result: { isError: true, terminated: true, cancelled: true } };
+      }
       await this.readActPage(run);
       const res = checkExpectation(cond, this.actPageState(run));
       const ms = Date.now() - started;
@@ -2872,6 +2891,13 @@ export class TaskRunner implements Runner {
     };
     const kind = await this.safeInputKind(step);
     const parts = expandComposite(step, { inputKind: kind, elements: run.page?.controls ?? [] });
+    if (parts === "engine" && kind === "native_date" && !this.engine.setValueDirect) {
+      return this.failActStep(
+        run,
+        step,
+        `${step.role} "${step.name}" is a native date field and this browser cannot set it directly; fill it with the date in the field's own format instead`
+      );
+    }
     if (parts === "engine" && this.engine.setValueDirect) {
       return this.runPlainActStep(run, step, {
         gateAs: asFill,
@@ -2907,7 +2933,7 @@ export class TaskRunner implements Runner {
   private async runPlainActStep(
     run: ActRun,
     step: Step,
-    opts: { gateAs?: Step | null; noFacts?: boolean; exec?: () => Promise<StepOutcome> } = {}
+    opts: { gateAs?: Step | null; noFacts?: boolean; forceApproval?: string; exec?: () => Promise<StepOutcome> } = {}
   ): Promise<ActFlow> {
     const before = run.currentUrl;
     const gated = await this.gateAndRunActStep(run, step, opts);
@@ -2922,16 +2948,7 @@ export class TaskRunner implements Runner {
     if (!outcome.ok) {
       return { kind: "stop", reason: outcome.error ?? "Step failed", error: true };
     }
-    if (outcome.dialog) {
-      this.openDialogs.set(run.task.id, outcome.dialog.message);
-      const msg = outcome.dialog.message;
-      return {
-        kind: "stop",
-        reason: `A page dialog is open: "${msg}". Answer it with an act step {"action":"dialog","accept":true} or {"action":"dialog","accept":false}; nothing else on the page works until then.`,
-        error: false,
-        dialog: true,
-      };
-    }
+    if (outcome.dialog) return this.stopForDialog(run, outcome.dialog.message);
     if (step.expect) {
       if (!run.pageFresh) await this.readActPage(run);
       const res = checkExpectation(step.expect, this.actPageState(run));
@@ -2940,28 +2957,67 @@ export class TaskRunner implements Runner {
       }
     }
     if (outcome.changed && before !== run.currentUrl) {
-      await this.dismissNoiseBanner(run);
+      const bannerFlow = await this.dismissNoiseBanner(run);
+      if (bannerFlow) return bannerFlow;
     }
     return { kind: "continue" };
   }
 
   /** After a page load: clicks a noise banner's button when the gate allows it outright. */
-  private async dismissNoiseBanner(run: ActRun): Promise<void> {
+  private async dismissNoiseBanner(run: ActRun): Promise<ActFlow | null> {
     if (!run.pageFresh) await this.readActPage(run);
     const raw = run.page?.raw;
-    if (!raw) return;
+    if (!raw) return null;
     const button = findNoiseDismissal(raw);
-    if (!button) return;
+    if (!button) return null;
     const click: Step = { action: "click", role: button.role, name: button.name };
     const before = run.currentUrl;
     const gated = await this.gateAndRunActStep(run, click, { silent: true });
-    if (gated.kind !== "ran") return;
+    if (gated.kind !== "ran") return null;
     await this.finishActStep(run, click, gated.outcome, before);
     if (gated.outcome.ok) {
       run.lines.push(`dismissed banner: clicked ${button.role} "${button.name}"`);
+      // A dialog the click opened blocks the page: the act stops for it like any other.
+      if (gated.outcome.dialog) return this.stopForDialog(run, gated.outcome.dialog.message);
       // The page under the banner, as the next step will find it.
       await this.readActPage(run);
     }
+    return null;
+  }
+
+  /** A page dialog is open: remembers its message and stops the act so the agent answers it. */
+  private stopForDialog(run: ActRun, message: string): ActFlow {
+    this.openDialogs.set(run.task.id, message);
+    return {
+      kind: "stop",
+      reason: `A page dialog is open: "${message}". Answer it with an act step {"action":"dialog","accept":true} or {"action":"dialog","accept":false}; nothing else on the page works until then.`,
+      error: false,
+      dialog: true,
+    };
+  }
+
+  /**
+   * The page dialog open now. From the browser when the engine can tell ("none" or the live
+   * message; "unknown" when the read fails); an engine with no status falls back to the
+   * message this runner stored.
+   */
+  private async liveDialog(
+    taskId: string
+  ): Promise<{ kind: "none" } | { kind: "known"; message: string } | { kind: "unknown" }> {
+    if (!this.engine.dialogStatus) {
+      const stored = this.openDialogs.get(taskId);
+      return stored !== undefined ? { kind: "known", message: stored } : { kind: "unknown" };
+    }
+    let status: { open: boolean; message: string } | null = null;
+    try {
+      status = await this.engine.dialogStatus();
+    } catch {
+      status = null;
+    }
+    if (!status) return { kind: "unknown" };
+    if (!status.open) return { kind: "none" };
+    this.openDialogs.set(taskId, status.message);
+    return { kind: "known", message: status.message };
   }
 
   /** The wait after a step, its outcome line, and a fresh page read when the page changed. */
@@ -3023,7 +3079,14 @@ export class TaskRunner implements Runner {
   private async gateAndRunActStep(
     run: ActRun,
     step: Step,
-    opts: { gateAs?: Step | null; noFacts?: boolean; silent?: boolean; exec?: () => Promise<StepOutcome> }
+    opts: {
+      gateAs?: Step | null;
+      noFacts?: boolean;
+      silent?: boolean;
+      /** Asks full approval even when the gate would allow the step (the reason shown). */
+      forceApproval?: string;
+      exec?: () => Promise<StepOutcome>;
+    }
   ): Promise<
     | { kind: "ran"; outcome: StepOutcome }
     | { kind: "blocked"; error: string }
@@ -3046,7 +3109,11 @@ export class TaskRunner implements Runner {
         1
       );
       const gateFacts = opts.noFacts ? undefined : await this.collectGateFacts(gateStep);
-      const classification = this.gate.classifyStep(gateStep, signature, run.currentUrl, gateFacts);
+      const judged = this.gate.classifyStep(gateStep, signature, run.currentUrl, gateFacts);
+      const classification =
+        opts.forceApproval && !judged.refused && !(judged.needsApproval && judged.level === "full")
+          ? { ...judged, needsApproval: true, level: "full" as const, reason: opts.forceApproval }
+          : judged;
       record = classification.record;
       if (classification.record) run.gateDecisions.push(classification.record);
 
@@ -3322,6 +3389,27 @@ export class TaskRunner implements Runner {
     llmCallId: string | null,
     toolCallId: string
   ): Promise<{ task: TaskRecord; failed: boolean }> {
+    const composite = approval.step.action;
+    if (composite === "pick_date" || composite === "dialog" || composite === "route" || composite === "wait_for") {
+      // These run as several checked parts inside an act call, never as one engine step;
+      // after a restart the page they were judged on is not known to be the same.
+      const updated = await this.store.transaction(async (tx) => {
+        await tx.toolCalls.append({
+          id: toolCallId,
+          taskId: task.id,
+          llmCallId,
+          turn,
+          toolName: "act",
+          args: { steps: [approval.step] },
+          resultText: `Approved step (${formatStepText(approval.step)}) was not executed: a ${composite} step cannot be resumed after the app restarted. Observe the page, then send it again in an act call (it will ask for approval again).`,
+          resultJson: { approvalId: approval.id, status: "not_resumable" },
+          isError: true,
+          durationMs: 0,
+        });
+        return (await tx.tasks.updateStatus(task.id, "running")) ?? task;
+      });
+      return { task: updated, failed: true };
+    }
     if (approval.step.action === "click_at" && !(await this.hasFreshScreenshot(task.id))) {
       // Spec §8a: a point is only good against the screenshot it came from. After a
       // restart nothing shows the page is still the one shown, so it is not run blind.
@@ -3375,6 +3463,7 @@ export class TaskRunner implements Runner {
     if (approval.step.action === "click" || approval.step.action === "click_at") {
       this.lastClickCovered.set(task.id, clickWasCovered(approval.facts ?? undefined, outcome));
     }
+    if (outcome.ok && outcome.dialog) this.openDialogs.set(task.id, outcome.dialog.message);
     this.emitStep(
       task.id,
       turn,
@@ -3398,7 +3487,9 @@ export class TaskRunner implements Runner {
         toolName: "act",
         args: { steps: [approval.step] },
         resultText: outcome.ok
-          ? `Approved step (${formatStepText(approval.step)}): ok`
+          ? outcome.dialog
+            ? `Approved step (${formatStepText(approval.step)}): ok; a page dialog is open: "${outcome.dialog.message}". Answer it with an act step {"action":"dialog","accept":true} or {"action":"dialog","accept":false}.`
+            : `Approved step (${formatStepText(approval.step)}): ok`
           : `Approved step (${formatStepText(approval.step)}) failed: ${outcome.error ?? "error"}`,
         resultJson: {
           approvalId: approval.id,
