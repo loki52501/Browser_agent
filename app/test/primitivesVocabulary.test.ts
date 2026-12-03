@@ -73,6 +73,7 @@ describe("primitive-era tool vocabulary", () => {
       "web_search",
       "web_decide",
       "run_helpers",
+      "send_message",
       "finish",
     ]);
   });

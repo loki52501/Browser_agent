@@ -2208,7 +2208,8 @@ export class TaskRunner implements Runner {
           canonical === "recall" ||
           canonical === "web_search" ||
           canonical === "web_decide" ||
-          canonical === "run_helpers"
+          canonical === "run_helpers" ||
+          canonical === "send_message"
         ) {
           anyBrowserProgress = true;
         }
@@ -2338,6 +2339,8 @@ export class TaskRunner implements Runner {
         return this.handleWebTool(task, turn, llmCallId, toolCallId, toolUse.name, args, startMs);
       case "run_helpers":
         return this.handleRunHelpersTool(task, control, turn, llmCallId, toolCallId, args, startMs);
+      case "send_message":
+        return this.handleSendMessageTool(task, turn, llmCallId, toolCallId, args, startMs);
       case "finish":
         return this.handleFinishTool(
           task,
@@ -3667,6 +3670,54 @@ export class TaskRunner implements Runner {
     } catch (err) {
       return record(`${toolName} failed: ${errorText(err)}`, { error: "web_tool_failed" }, true);
     }
+  }
+
+  /** send_message: a message to the owner on telegram, panel or phone, through the outbox. */
+  private async handleSendMessageTool(
+    task: TaskRecord,
+    turn: number,
+    llmCallId: string,
+    toolCallId: string,
+    args: Record<string, unknown>,
+    startMs: number
+  ): Promise<{ isError: boolean; terminated: boolean; cancelled: boolean }> {
+    const channel = args.channel === "telegram" || args.channel === "panel" || args.channel === "phone" ? args.channel : null;
+    const text = typeof args.text === "string" ? args.text.trim() : "";
+    let resultText: string;
+    let isError = false;
+    if (!channel || !text) {
+      resultText = "Invalid send_message arguments: give channel (telegram, panel or phone) and text.";
+      isError = true;
+    } else if (this.auth?.looksLikePasscode(text)) {
+      resultText = "Not sent: the message looks like it contains a secret.";
+      isError = true;
+    } else if (channel === "telegram" && this.telegramConfigured?.() === false) {
+      resultText = "Not sent: Telegram is not configured in this app.";
+      isError = true;
+    } else {
+      await this.store.outbox.enqueue({
+        taskId: task.id,
+        conversationId: task.conversationId,
+        channel,
+        kind: "text",
+        payload: { text },
+        nextAttemptAt: this.now(),
+      });
+      resultText = `Queued for the owner on ${channel}.`;
+    }
+    await this.store.toolCalls.append({
+      id: toolCallId,
+      taskId: task.id,
+      llmCallId,
+      turn,
+      toolName: "send_message",
+      args,
+      resultText,
+      resultJson: isError ? { error: resultText } : { channel, queued: true },
+      isError,
+      durationMs: Date.now() - startMs,
+    });
+    return { isError, terminated: false, cancelled: false };
   }
 
   /** Helper rounds this task has already run (refused calls do not count). */
