@@ -97,6 +97,45 @@ export function labelNeedsFacts(
   );
 }
 
+/** A checkout, pay-phase or risky-address page: where a plain "buy" no longer just starts the flow. */
+function isCheckoutish(signature: PageSignature, url: string): boolean {
+  return (
+    signature.pageType === "checkout" ||
+    signature.phase === "pay" ||
+    RISKY_URL_PATTERN.test(url) ||
+    RISKY_URL_PATTERN.test(signature.url)
+  );
+}
+
+/** The decision record for a step with (possibly empty) gate facts. */
+function recordFromFacts(
+  facts: GateFacts | undefined,
+  rule: GateRule
+): GateDecisionRecord {
+  const target = facts?.target ?? null;
+  const probes = facts?.probes;
+  return {
+    session: facts?.session ?? "lead",
+    elementKind: target?.kind ?? "unknown",
+    href: target?.href ?? null,
+    formMethod: target?.formMethod ?? null,
+    region: target?.region ?? null,
+    moneyInPlay: facts?.page?.moneyInPlay ?? null,
+    moneySignals: facts?.page?.moneySignals ?? [],
+    rule,
+    ...(target ? { matchedName: target.matchedName } : {}),
+    ...(probes
+      ? {
+          targetProbe: probes.target,
+          pageProbe: probes.page,
+          probeMs: probes.ms,
+          ...(probes.targetReason ? { targetProbeReason: probes.targetReason } : {}),
+          ...(probes.pageReason ? { pageProbeReason: probes.pageReason } : {}),
+        }
+      : {}),
+  };
+}
+
 function safeOrigin(urlStr: string | undefined): string | null {
   if (!urlStr) return null;
   try {
@@ -205,13 +244,8 @@ export class DeterministicGate implements Gate {
     url: string,
     facts?: GateFacts
   ): StepClassification {
-    // Fail closed: Task 7 replaces this with the point gate (spec §5.3).
     if (step.action === "click_at") {
-      return {
-        needsApproval: true,
-        level: "full",
-        reason: "Point clicks need full approval until the point gate exists",
-      };
+      return this.classifyPointClick(step, signature, url, facts);
     }
     if (step.action !== "click") {
       return {
@@ -238,31 +272,12 @@ export class DeterministicGate implements Gate {
 
     const label = step.name.trim();
     const target = facts.target;
-    const money = facts.page?.moneyInPlay ?? null;
     const decide = (
       rule: GateRule,
       base: StepClassification
     ): StepClassification => ({
       ...base,
-      record: {
-        session: facts.session,
-        elementKind: target?.kind ?? "unknown",
-        href: target?.href ?? null,
-        formMethod: target?.formMethod ?? null,
-        region: target?.region ?? null,
-        moneyInPlay: money,
-        moneySignals: facts.page?.moneySignals ?? [],
-        rule,
-        ...(facts.probes
-          ? {
-              targetProbe: facts.probes.target,
-              pageProbe: facts.probes.page,
-              probeMs: facts.probes.ms,
-              ...(facts.probes.targetReason ? { targetProbeReason: facts.probes.targetReason } : {}),
-              ...(facts.probes.pageReason ? { pageProbeReason: facts.probes.pageReason } : {}),
-            }
-          : {}),
-      } satisfies GateDecisionRecord,
+      record: recordFromFacts(facts, rule),
     });
     const none = (reason: string): StepClassification => ({
       needsApproval: false,
@@ -361,12 +376,7 @@ export class DeterministicGate implements Gate {
     // Owner rule: a plain "Buy tickets" on a page with no money in play only
     // opens showtimes or a seat map. The real purchase page has card fields, a
     // saved card or a checkout address, and still needs approval.
-    const checkoutish =
-      signature.pageType === "checkout" ||
-      signature.phase === "pay" ||
-      RISKY_URL_PATTERN.test(url) ||
-      RISKY_URL_PATTERN.test(signature.url);
-    if (!checkoutish && isPlainBuyLabel(label)) {
+    if (!isCheckoutish(signature, url) && isPlainBuyLabel(label)) {
       return decide(
         "buy-starts-flow",
         none(`"${label}" starts the ticket flow; no money is in play on this page`)
@@ -375,6 +385,123 @@ export class DeterministicGate implements Gate {
     return decide(
       "lead-word-list",
       this.classifyByWordList(label, leadSignature, url)
+    );
+  }
+
+  /**
+   * Spec §5.3: a point click is judged by what lies under the point and the
+   * page facts; without facts it asks for full approval, never "Non-gated".
+   */
+  private classifyPointClick(
+    step: Extract<Step, { action: "click_at" }>,
+    signature: PageSignature,
+    url: string,
+    facts?: GateFacts
+  ): StepClassification {
+    const point = { x: step.x, y: step.y, describe: step.describe };
+    const target = facts?.target ?? null;
+    const annotate = (
+      res: StepClassification,
+      rule: GateRule
+    ): StepClassification => ({
+      ...res,
+      record: {
+        ...(res.record ?? recordFromFacts(facts, rule)),
+        rule,
+        ...(target
+          ? { matchedName: target.matchedName, label: target.label ?? "" }
+          : {}),
+        point,
+      },
+    });
+    const none = (reason: string): StepClassification => ({
+      needsApproval: false,
+      level: null,
+      reason,
+    });
+    const full = (reason: string): StepClassification => ({
+      needsApproval: true,
+      level: "full",
+      reason,
+    });
+
+    const probeFailed =
+      facts?.probes !== undefined &&
+      facts.probes.target !== "ok" &&
+      facts.probes.target !== "skipped";
+    if (!facts || !target || probeFailed) {
+      return annotate(
+        full("Nothing is known about what lies under the point; full approval needed"),
+        "point-no-facts"
+      );
+    }
+    if (target.region === "ad") {
+      return annotate(
+        { ...none("Clicking inside an ad is not allowed"), refused: true },
+        "ad-refused"
+      );
+    }
+
+    const checkoutish = isCheckoutish(signature, url);
+    const describe = step.describe.trim();
+    // The model's own description of the point can only raise the level.
+    const describeLevel = (): StepClassification | null => {
+      if (!checkoutish && isPlainBuyLabel(describe)) return null;
+      const words =
+        facts.page !== null
+          ? { ...signature, tags: signature.tags.filter((t) => t !== "payment_fields") }
+          : signature;
+      const res = this.classifyByWordList(describe, words, url);
+      return res.level === null
+        ? null
+        : { ...res, reason: `Point described as "${describe}": ${res.reason}` };
+    };
+
+    const label = (target.label ?? "").trim();
+    const readable =
+      target.kind !== "frame" && target.kind !== "unknown" && label !== "";
+    if (readable) {
+      // Whatever is under the point is what gets clicked: judge it by its own label.
+      const asClick: Step = {
+        action: "click",
+        role: target.kind === "link" ? "link" : "button",
+        name: label,
+      };
+      const res = this.classifyStep(asClick, signature, url, {
+        ...facts,
+        target: { ...target, matchedName: true },
+      });
+      const rule = res.record?.rule ?? "lead-word-list";
+      const raised = describeLevel();
+      if (raised && levelRank(raised.level) > levelRank(res.level)) {
+        return annotate({ ...res, ...raised, record: res.record }, "point-describe-word-list");
+      }
+      return annotate(res, rule);
+    }
+
+    if (facts.page === null) {
+      return annotate(
+        full("The page could not be checked for money; a point click on an unreadable spot needs full approval"),
+        "point-unreadable-no-page-facts"
+      );
+    }
+    if (facts.page.moneyInPlay) {
+      return annotate(
+        full("Money is in play on this page; a point click on an unreadable spot needs full approval"),
+        "money-in-play"
+      );
+    }
+    if (checkoutish) {
+      return annotate(
+        full("A point click on an unreadable spot of a checkout page needs full approval"),
+        "point-on-checkout"
+      );
+    }
+    const raised = describeLevel();
+    if (raised) return annotate(raised, "point-describe-word-list");
+    return annotate(
+      none(`Point click on "${describe}": nothing readable there and no money in play`),
+      "point-unreadable-no-money"
     );
   }
 
@@ -506,6 +633,20 @@ export class DeterministicGate implements Gate {
     facts?: GateFacts
   ): string {
     const host = safeHostname(snapshot.url);
+    if (step.action === "click_at") {
+      const there = facts?.target?.label?.trim() || step.describe;
+      const amount = facts
+        ? facts.target?.containerText
+          ? extractAmountFromText(facts.target.containerText)
+          : null
+        : extractReadableAmount(snapshot);
+      const suffix = amount
+        ? ` for ${amount}`
+        : facts
+          ? " (amount not shown)"
+          : "";
+      return `About to click "${there}" at (${step.x}, ${step.y}) on ${host}${suffix}`;
+    }
     const label =
       "name" in step
         ? step.name

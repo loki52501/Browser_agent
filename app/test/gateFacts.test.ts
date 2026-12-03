@@ -7,6 +7,7 @@ import type {
   TargetFacts,
 } from "../src/model/types";
 import { DeterministicGate, extractAmountFromText, labelNeedsFacts } from "../src/runner/gate";
+import { createDefaultGate } from "../src/runner/taskRunner";
 
 const gate = new DeterministicGate({});
 const PLAIN = "https://cinema.example/films/avengers";
@@ -107,4 +108,54 @@ it("labelNeedsFacts", () => {
   expect(labelNeedsFacts(click("Sign up"), sig(), PLAIN)).toBe(true);
   expect(labelNeedsFacts(click("Edit address"), sig({ pageType: "checkout" }), "https://shop.example/checkout")).toBe(true);
 });
+});
+
+describe("point clicks", () => {
+  const at = (describe: string, x = 412, y = 300): Step => ({ action: "click_at", x, y, describe });
+  const probed = (f: GateFacts): GateFacts => ({ ...f, probes: { target: "ok", page: f.page ? "ok" : "error", ms: 5 } });
+  const canvas = target({ kind: "script", label: "", matchedName: false, region: "aside" });
+  it.each([
+    ["on a link", at("Preview for 4:45p"), probed(facts("lead", target({ kind: "link", href: "/preview", label: "preview" }))), false, null, false, "link-opens-page"],
+    ["on a script Buy Tickets button", at("Buy Tickets for 4:45p"), probed(facts("lead", target({ label: "buy tickets", region: "aside" }))), false, null, false, "buy-starts-flow"],
+    ["on a canvas seat", at("free seat C4"), probed(facts("lead", canvas)), false, null, false, "point-unreadable-no-money"],
+    ["inside an embedded frame", at("Select seat"), probed(facts("lead", target({ kind: "frame", label: "" }))), false, null, false, "point-unreadable-no-money"],
+    ["covered by a cookie banner", at("Preview for 4:45p"), probed(facts("lead", target({ label: "accept cookies", matchedName: false }))), false, null, false, "lead-word-list"],
+    ["covered by Place order", at("Preview for 4:45p"), probed(facts("lead", target({ label: "place order", matchedName: false }))), true, "full", false, "lead-word-list"],
+    ["canvas, page probe failed", at("free seat C4"), probed({ session: "lead", target: canvas, page: null }), true, "full", false, "point-unreadable-no-page-facts"],
+    ["canvas, money in play", at("free seat C4"), probed(facts("lead", canvas, true)), true, "full", false, "money-in-play"],
+    ["readable, money in play", at("Continue"), probed(facts("lead", target({ label: "continue" }), true)), true, "full", false, "money-in-play"],
+    ["canvas, describe commits", at("Place order"), probed(facts("lead", canvas)), true, "full", false, "point-describe-word-list"],
+    ["canvas, describe is a plain buy", at("Buy tickets"), probed(facts("lead", canvas)), false, null, false, "point-unreadable-no-money"],
+    ["target probe failed", at("free seat C4"), { session: "lead", target: null, page: { moneyInPlay: false, moneySignals: [] }, probes: { target: "timeout", page: "ok", ms: 2500 } }, true, "full", false, "point-no-facts"],
+    ["no facts", at("free seat C4"), undefined, true, "full", false, "point-no-facts"],
+    ["inside an ad", at("Watch trailer"), probed(facts("lead", target({ region: "ad", label: "watch trailer" }))), false, null, true, "ad-refused"],
+  ])("%s", (_l, step, f, needsApproval, level, refused, rule) => {
+    const res = gate.classifyStep(step as Step, sig(), PLAIN, f as GateFacts | undefined);
+    expect([res.needsApproval, res.level, res.refused ?? false, res.record?.rule]).toEqual([needsApproval, level, refused, rule]);
+    expect(res.record?.point).toEqual({ x: 412, y: 300, describe: (step as { describe: string }).describe });
+  });
+
+  it("canvas on a checkout page needs full approval", () => {
+    const res = gate.classifyStep(at("free seat C4"), sig({ pageType: "checkout" }), "https://cinema.example/checkout", probed(facts("lead", canvas)));
+    expect([res.level, res.record?.rule]).toEqual(["full", "point-on-checkout"]);
+  });
+
+  it("records matchedName and label for a covered point", () => {
+    const res = gate.classifyStep(at("Preview for 4:45p"), sig(), PLAIN, probed(facts("lead", target({ label: "accept cookies", matchedName: false }))));
+    expect(res.record).toMatchObject({ matchedName: false, label: "accept cookies" });
+  });
+
+  it("records matchedName for a plain click too", () => {
+    expect(gate.classifyStep(click("Check Seats"), sig(), PLAIN, facts("lead", target({ matchedName: false }))).record?.matchedName).toBe(false);
+  });
+
+  it("approval summary names the point and what is there", () => {
+    const f = probed(facts("lead", target({ label: "place order" })));
+    expect(gate.buildApprovalSummary(at("Place order"), { url: PLAIN, title: "", elements: [] }, f)).toBe('About to click "place order" at (412, 300) on cinema.example (amount not shown)');
+  });
+
+  it("basic gate asks full approval for click_at", () => {
+    const res = createDefaultGate("https://cinema.example").classifyStep(at("free seat C4"), sig(), PLAIN);
+    expect([res.needsApproval, res.level]).toEqual([true, "full"]);
+  });
 });

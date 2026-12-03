@@ -773,7 +773,12 @@ export type GateRule =
   | "helper-destructive"
   | "helper-moves-through-site"
   | "buy-starts-flow"
-  | "lead-word-list";
+  | "lead-word-list"
+  | "point-no-facts"
+  | "point-unreadable-no-money"
+  | "point-unreadable-no-page-facts"
+  | "point-on-checkout"
+  | "point-describe-word-list";
 export interface GateDecisionRecord {
   session: SessionKind;
   elementKind: TargetKind;
@@ -790,4 +795,10 @@ export interface GateDecisionRecord {
   targetProbeReason?: string;
   /** Why the page probe gave no facts, e.g. "eval-failed", "schema", "timeout". */
   pageProbeReason?: string;
+  /** Whether the text under the target matched the step's name (click) or describe (click_at); set whenever target facts existed. */
+  matchedName?: boolean;
+  /** click_at only: the text of the control under the point, as the probe read it. */
+  label?: string;
+  /** click_at only: the page point (CSS px) and the model's description of it. */
+  point?: { x: number; y: number; describe: string };
 }

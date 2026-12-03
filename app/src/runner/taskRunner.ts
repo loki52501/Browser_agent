@@ -391,12 +391,27 @@ export function createDefaultGate(shopUrl: string): Gate {
       _url: string,
       facts?: GateFacts
     ): StepClassification {
-      // Fail closed: Task 7 replaces this with the point gate (spec §5.3).
+      // The basic gate cannot judge what lies under a point: always full approval (spec §5.3).
       if (step.action === "click_at") {
+        const inAd = facts?.target?.region === "ad";
         return {
-          needsApproval: true,
-          level: "full",
-          reason: "Point clicks need full approval until the point gate exists",
+          needsApproval: !inAd,
+          level: inAd ? null : "full",
+          reason: inAd
+            ? "Clicking inside an ad is not allowed"
+            : "Point clicks need full approval with the basic gate",
+          ...(inAd ? { refused: true } : {}),
+          record: {
+            session: facts?.session ?? "lead",
+            elementKind: facts?.target?.kind ?? "unknown",
+            href: facts?.target?.href ?? null,
+            formMethod: facts?.target?.formMethod ?? null,
+            region: facts?.target?.region ?? null,
+            moneyInPlay: facts?.page?.moneyInPlay ?? null,
+            moneySignals: facts?.page?.moneySignals ?? [],
+            rule: inAd ? "ad-refused" : "point-no-facts",
+            point: { x: step.x, y: step.y, describe: step.describe },
+          },
         };
       }
       const record = (rule: GateDecisionRecord["rule"]): GateDecisionRecord | undefined =>
