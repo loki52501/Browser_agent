@@ -1,5 +1,8 @@
 import type { PageBlock, PageRegion, PageStateRaw, PageViewMemory } from "../../model/types";
 
+/** Where an act's result text starts its page view; the context keeps only the newest one. */
+export const ACT_PAGE_VIEW_MARKER = "\n\nPage now:\n";
+
 /** Most characters of a page view (spec §6 idea 4). */
 export const PAGE_VIEW_MAX_CHARS = 3000;
 /** Share of the limit kept from the start when a view is cut; the rest comes from the end. */

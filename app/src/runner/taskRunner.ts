@@ -45,18 +45,43 @@ import type {
   TaskScope,
   TerminalTaskStatus,
   ToolCallRecord,
+  InputKind,
+  PageElement,
+  PageStateRaw,
+  PageViewMemory,
+  StepExpect,
 } from "../model/types";
+import { WAIT_FOR_MAX_SECONDS } from "../model/types";
 import {
   addCheckedItem,
   addCriterion,
   clearInflightStep,
   createInitialCheckpoint,
+  formatStepSummary,
   formatWaitForText,
   incrementFinishRejections,
   setInflightStep,
   setNextIntention,
 } from "./checkpoint";
 import { canonicalToolName, isObserveTool } from "./primitives/toolNames";
+import {
+  expandComposite,
+  hasTarget,
+  MAX_MONTH_STEPS,
+  nameMatchesDate,
+  nextDatePickerStep,
+  stepTarget,
+} from "./primitives/composite";
+import { checkExpectation } from "./primitives/expectations";
+import { findNoiseDismissal } from "./primitives/noiseRules";
+import { describeOutcome } from "./primitives/outcome";
+import { ACT_PAGE_VIEW_MARKER, renderPageView } from "./primitives/pageView";
+import {
+  DEFAULT_WAIT_LIMIT_MS,
+  POLL_MS,
+  SETTLE_OPTIONS,
+  waitAfterStep,
+} from "./primitives/waitAfterStep";
 import { verifyTaskCompletion } from "./completion";
 import { extractAmountFromText } from "./gate";
 import { classifyScope } from "./scope";
@@ -103,6 +128,49 @@ const WAITER_POLL_MS = 50;
 const TARGET_FACTS_TIMEOUT_MS = 2_500;
 const PAGE_FACTS_TIMEOUT_MS = 1_500;
 const SCOPE_WAIT_MS = 5_000;
+
+/** Seconds a `wait_for` step waits when it gives none. */
+const WAIT_FOR_DEFAULT_SECONDS = 10;
+/** Most characters of page text kept in an act's snapshot. */
+const ACT_PAGE_TEXT_MAX = 6_000;
+
+/** One act call in progress: what ran, what the gate said, and the newest page read. */
+interface ActRun {
+  task: TaskRecord;
+  control: ActiveRunControl;
+  turn: number;
+  llmCallId: string | null;
+  toolCallId: string;
+  toolName: string;
+  args: Record<string, unknown>;
+  settings: AppSettings;
+  startMs: number;
+  currentUrl: string;
+  outcomes: StepOutcome[];
+  /** Outcome lines and notes (a dismissed banner), in order. */
+  lines: string[];
+  approvalIds: string[];
+  gateDecisions: GateDecisionRecord[];
+  /** The newest page read in this act; `controls` includes controls with no ref. */
+  page: { raw: PageStateRaw | null; snap: Snapshot; controls: PageElement[]; complete: boolean } | null;
+  /** No step has run since `page` was read. */
+  pageFresh: boolean;
+  anyChanged: boolean;
+  stepIndex: number;
+}
+
+/** What the act does after one step: go on, stop (with why), or leave the task. */
+type ActFlow =
+  | { kind: "continue" }
+  | {
+      kind: "stop";
+      reason: string;
+      error: boolean;
+      needsReinforce?: boolean;
+      missing?: string;
+      dialog?: boolean;
+    }
+  | { kind: "exit"; result: { isError: boolean; terminated: boolean; cancelled: boolean } };
 
 function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -553,6 +621,10 @@ export class TaskRunner implements Runner {
   private readonly actSeq = new Map<string, number>();
   /** Per task: the last click landed on something other than its target; the next look takes a screenshot. */
   private readonly lastClickCovered = new Map<string, boolean>();
+  /** Per task: the controls of the last page view, so the next one marks new controls with `*`. */
+  private readonly pageViewMemory = new Map<string, PageViewMemory>();
+  /** Per task: the message of a page dialog a step opened and nobody answered yet. */
+  private readonly openDialogs = new Map<string, string>();
   private readonly taskApprovalIds = new Map<string, Set<string>>();
   private readonly pendingSteeringByTask = new Map<string, Array<{ id: string; content: string }>>();
   private readonly consumedSteeringIds = new Set<string>();
@@ -2158,11 +2230,13 @@ export class TaskRunner implements Runner {
         if (toolUse.name === "navigate") {
           return this.handleNavigateTool(
             task,
+            control,
             turn,
             llmCallId,
             toolCallId,
             args,
-            startMs
+            startMs,
+            settings
           );
         }
         if (toolUse.name === "run_skill") {
@@ -2407,13 +2481,16 @@ export class TaskRunner implements Runner {
     return { isError: false, terminated: false, cancelled: false };
   }
 
+  /** Legacy `navigate {url}`: an act with one navigate step (origin check, gate, wait, page view). */
   private async handleNavigateTool(
     task: TaskRecord,
+    control: ActiveRunControl,
     turn: number,
     llmCallId: string,
     toolCallId: string,
     args: Record<string, unknown>,
-    startMs: number
+    startMs: number,
+    settings: AppSettings
   ): Promise<{ isError: boolean; terminated: boolean; cancelled: boolean }> {
     const url = typeof args.url === "string" ? args.url.trim() : "";
     if (!url) {
@@ -2431,79 +2508,17 @@ export class TaskRunner implements Runner {
       });
       return { isError: true, terminated: false, cancelled: false };
     }
-
-    const originCheck = this.gate.checkOrigin(url, this.allowRealWeb);
-    if (!originCheck.allowed) {
-      await this.store.toolCalls.append({
-        id: toolCallId,
-        taskId: task.id,
-        llmCallId,
-        turn,
-        toolName: "navigate",
-        args,
-        resultText: originCheck.reason ?? `Navigation to "${url}" blocked.`,
-        resultJson: { blocked: true, origin: originCheck.origin },
-        isError: true,
-        durationMs: Date.now() - startMs,
-      });
-      return { isError: true, terminated: false, cancelled: false };
-    }
-
-    const step: Step = { action: "navigate", url };
-    const inflightCp = setInflightStep(
-      task.checkpoint,
-      step,
-      toolCallId,
-      this.now()
-    );
-    await this.store.tasks.updateCheckpoint(task.id, inflightCp);
-
-    let ok = true;
-    let errorMsg: string | undefined;
-    this.bumpActSeq(task.id);
-    try {
-      await this.engine.open(url);
-    } catch (err) {
-      ok = false;
-      errorMsg = err instanceof Error ? err.message : String(err);
-    }
-
-    const durationMs = Date.now() - startMs;
-    const clearedCp = clearInflightStep(inflightCp);
-    const resultText = ok
-      ? `Navigated to ${url}`
-      : `Failed to navigate to ${url}: ${errorMsg}`;
-
-    await this.store.transaction(async (tx) => {
-      await tx.tasks.updateCheckpoint(task.id, clearedCp);
-      await tx.toolCalls.append({
-        id: toolCallId,
-        taskId: task.id,
-        llmCallId,
-        turn,
-        toolName: "navigate",
-        args,
-        resultText,
-        resultJson: { url, ok, ...(errorMsg ? { error: errorMsg } : {}) },
-        isError: !ok,
-        durationMs,
-      });
-    });
-
-    this.emit({
-      type: "step",
-      taskId: task.id,
+    return this.runActSteps(
+      task,
+      control,
       turn,
-      index: 0,
-      step,
-      ok,
-      status: ok ? "ok" : "failed",
-      ms: durationMs,
-      ...(errorMsg ? { error: errorMsg } : {}),
-      at: this.now().getTime(),
-    });
-
-    return { isError: !ok, terminated: false, cancelled: false };
+      llmCallId,
+      toolCallId,
+      "navigate",
+      args,
+      [{ action: "navigate", url }],
+      settings
+    );
   }
 
   private async handleActTool(
@@ -2533,7 +2548,7 @@ export class TaskRunner implements Runner {
     }
 
     const steps = rawSteps as Step[];
-    const res = await this.executeStepSequence(
+    return this.runActSteps(
       task,
       control,
       turn,
@@ -2542,162 +2557,550 @@ export class TaskRunner implements Runner {
       "act",
       args,
       steps,
-      settings,
-      true
+      settings
     );
-    return res;
   }
 
-  private async executeStepSequence(
+  /**
+   * The act primitive (spec §6 idea 2, §5.4): runs the agent's steps in order, across page
+   * loads, while their targets exist. Each step (and each click a composite step is made of)
+   * passes today's gate path first; after it runs the runner waits for the page to settle,
+   * writes one outcome line, and checks the step's `expect`. It stops on a failed step, a
+   * missing target, an unmet expectation (asking for reinforce), an open page dialog, or a
+   * gate stop. After a page load a noise banner is dismissed without a model call when the
+   * gate allows its button outright. The result ends with the compact page view when a step
+   * changed the page.
+   */
+  private async runActSteps(
     initialTask: TaskRecord,
     control: ActiveRunControl,
     turn: number,
     llmCallId: string | null,
     toolCallId: string,
-    toolName: "act" | "run_skill",
+    toolName: string,
     args: Record<string, unknown>,
     steps: Step[],
-    settings: AppSettings,
-    stopOnUrlChange: boolean
+    settings: AppSettings
   ): Promise<{ isError: boolean; terminated: boolean; cancelled: boolean }> {
-    const startMs = Date.now();
-    let task = initialTask;
-    let currentUrl = await this.safeEngineUrl();
-    const outcomes: StepOutcome[] = [];
-    const approvalIds: string[] = [];
-    const gateDecisions: GateDecisionRecord[] = [];
-    let stoppedReason: string | null = null;
-    let hadError = false;
+    const run: ActRun = {
+      task: initialTask,
+      control,
+      turn,
+      llmCallId,
+      toolCallId,
+      toolName,
+      args,
+      settings,
+      startMs: Date.now(),
+      currentUrl: await this.safeEngineUrl(),
+      outcomes: [],
+      lines: [],
+      approvalIds: [],
+      gateDecisions: [],
+      page: null,
+      pageFresh: false,
+      anyChanged: false,
+      stepIndex: 0,
+    };
 
+    let stop: Extract<ActFlow, { kind: "stop" }> | null = null;
+    let stoppedAt = steps.length;
     for (let i = 0; i < steps.length; i += 1) {
-      if (control.cancelRequested) {
-        await this.finalizeCancelledTask(task, "Task cancelled by owner.");
-        return { isError: true, terminated: true, cancelled: true };
+      const flow = await this.runActStep(run, steps[i], 0);
+      if (flow.kind === "exit") return flow.result;
+      if (flow.kind === "stop") {
+        stop = flow;
+        stoppedAt = i;
+        break;
       }
+    }
+    const task = run.task;
 
-      let step = steps[i];
+    // The page view follows any step that changed the page, unless a dialog holds the page.
+    const dialogOpen = run.outcomes.some((o) => o.dialog) && stop?.dialog === true;
+    let pageView: string | undefined;
+    if (run.anyChanged && !dialogOpen) {
+      if (!run.pageFresh) await this.readActPage(run);
+      if (run.page?.raw) {
+        const view = renderPageView(run.page.raw, this.pageViewMemory.get(task.id) ?? null);
+        this.pageViewMemory.set(task.id, view.memory);
+        pageView = view.text;
+      }
+    }
 
-      if (step.action === "click_at") {
-        // A point is only good against the newest screenshot, on the page it showed.
-        const check = resolveClickPoint(
-          { x: step.x, y: step.y },
-          this.screenshotStamps.get(task.id),
-          { url: currentUrl, actSeq: this.actSeq.get(task.id) ?? 0 }
+    const lines = [...run.lines];
+    if (stop) {
+      if (stop.needsReinforce) {
+        lines.push(
+          `Expected result not met: ${stop.missing ?? stop.reason}. Stopped here: call reinforce with what you expected and what happened, or observe to look again.`
         );
-        if (!check.ok) {
-          outcomes.push({ step, ok: false, error: check.error, ms: 0, status: "failed" });
-          this.emitStep(task.id, turn, i, step, false, "failed", 0, check.error);
-          hadError = true;
-          stoppedReason = check.error;
-          break;
-        }
-        // From here on the step is in page pixels: the probe, the gate, the click and the record.
-        step = { ...step, x: check.css.x, y: check.css.y };
-      } else if (step.action === "scroll" && step.target && "x" in step.target) {
-        // A point scroll follows the same rule: newest screenshot only, then page pixels.
-        const check = resolveClickPoint(
-          { x: step.target.x, y: step.target.y },
-          this.screenshotStamps.get(task.id),
-          { url: currentUrl, actSeq: this.actSeq.get(task.id) ?? 0 }
+      } else if (stop.dialog) {
+        lines.push(stop.reason);
+      } else if (lines[lines.length - 1] !== `failed: ${stop.reason}`) {
+        lines.push(`Stopped: ${stop.reason}`);
+      }
+      const notRun = steps.length - stoppedAt - 1;
+      if (notRun > 0) lines.push(`${notRun} later step${notRun === 1 ? "" : "s"} not run.`);
+    }
+    const body = lines.length > 0 ? lines.join("\n") : "No steps executed.";
+    const resultText = pageView ? `${body}${ACT_PAGE_VIEW_MARKER}${pageView}` : body;
+
+    const hadError = stop?.error === true;
+    const stoppedReason = stop ? stop.reason : null;
+    const snapshot = run.anyChanged && !dialogOpen && run.page ? run.page.snap : null;
+    const clearedCp = clearInflightStep(task.checkpoint);
+
+    const tc = await this.store.transaction(async (tx) => {
+      await tx.tasks.updateCheckpoint(task.id, clearedCp);
+      return tx.toolCalls.append({
+        id: toolCallId,
+        taskId: task.id,
+        llmCallId,
+        turn,
+        toolName,
+        args,
+        resultText,
+        resultJson: {
+          outcomes: run.outcomes,
+          approvalIds: run.approvalIds,
+          ...(run.approvalIds.length > 0 ? { approvalId: run.approvalIds[0] } : {}),
+          stoppedReason,
+          needsReinforce: stop?.needsReinforce === true,
+          urlAfter: run.currentUrl,
+          gateDecisions: run.gateDecisions,
+          ...(snapshot ? { snapshot: stripSnapshotBase64(snapshot) } : {}),
+          ...(pageView !== undefined ? { pageView } : {}),
+        },
+        isError: hadError,
+        durationMs: Date.now() - run.startMs,
+      });
+    });
+    // The newest page read is what the next gate check and look-up use.
+    if (snapshot) this.snapshotCache.set(tc.id, snapshot);
+
+    return { isError: hadError, terminated: false, cancelled: false };
+  }
+
+  /** One of the agent's steps (or a route's), with its checks, expansion, gate and wait. */
+  private async runActStep(run: ActRun, rawStep: Step, depth: number): Promise<ActFlow> {
+    if (run.control.cancelRequested) {
+      await this.finalizeCancelledTask(run.task, "Task cancelled by owner.");
+      return { kind: "exit", result: { isError: true, terminated: true, cancelled: true } };
+    }
+    let step = rawStep;
+
+    if (step.action === "click_at") {
+      // A point is only good against the newest screenshot, on the page it showed.
+      const check = resolveClickPoint(
+        { x: step.x, y: step.y },
+        this.screenshotStamps.get(run.task.id),
+        { url: run.currentUrl, actSeq: this.actSeq.get(run.task.id) ?? 0 }
+      );
+      if (!check.ok) return this.failActStep(run, step, check.error);
+      // From here on the step is in page pixels: the probe, the gate, the click and the record.
+      step = { ...step, x: check.css.x, y: check.css.y };
+    } else if (step.action === "scroll" && step.target && "x" in step.target) {
+      // A point scroll follows the same rule: newest screenshot only, then page pixels.
+      const check = resolveClickPoint(
+        { x: step.target.x, y: step.target.y },
+        this.screenshotStamps.get(run.task.id),
+        { url: run.currentUrl, actSeq: this.actSeq.get(run.task.id) ?? 0 }
+      );
+      if (!check.ok) {
+        return this.failActStep(run, step, check.error.replaceAll("click_at", "a point scroll"));
+      }
+      step = { ...step, target: { x: check.css.x, y: check.css.y } };
+    }
+
+    if (step.action === "navigate") {
+      const originCheck = this.gate.checkOrigin(step.url, this.allowRealWeb);
+      if (!originCheck.allowed) {
+        return this.failActStep(
+          run,
+          step,
+          originCheck.reason ?? `Navigation to "${step.url}" blocked.`
         );
-        if (!check.ok) {
-          const error = check.error.replaceAll("click_at", "a point scroll");
-          outcomes.push({ step, ok: false, error, ms: 0, status: "failed" });
-          this.emitStep(task.id, turn, i, step, false, "failed", 0, error);
-          hadError = true;
-          stoppedReason = error;
-          break;
-        }
-        step = { ...step, target: { x: check.css.x, y: check.css.y } };
       }
+    }
 
-      if (step.action === "navigate") {
-        const originCheck = this.gate.checkOrigin(step.url, this.allowRealWeb);
-        if (!originCheck.allowed) {
-          const reason =
-            originCheck.reason ?? `Navigation to "${step.url}" blocked.`;
-          outcomes.push({ step, ok: false, error: reason, ms: 0, status: "failed" });
-          this.emitStep(task.id, turn, i, step, false, "failed", 0, reason);
-          hadError = true;
-          stoppedReason = reason;
-          break;
-        }
+    // After a page change in this act the runner has read the new page: a target the agent
+    // wrote before seeing it must be there.
+    const target = stepTarget(step);
+    if (target && run.pageFresh && run.page?.complete && !hasTarget(run.page.controls, target.role, target.name)) {
+      return this.failActStep(run, step, `not found: ${target.role} "${target.name}"`);
+    }
+
+    switch (step.action) {
+      case "route":
+        return this.runRouteStep(run, step, depth);
+      case "wait_for":
+        return this.runWaitForStep(run, step);
+      case "dialog": {
+        const message = this.openDialogs.get(run.task.id) ?? "";
+        const answer = { accept: step.accept, ...(step.text !== undefined ? { text: step.text } : {}) };
+        // Dismissing changes nothing; accepting is a click on the dialog's button named by
+        // its message, with no target facts (today's word list: "Confirm payment?" is full).
+        const gateAs: Step | null = step.accept
+          ? { action: "click", role: "button", name: message || "OK" }
+          : null;
+        const flow = await this.runPlainActStep(run, step, {
+          gateAs,
+          noFacts: true,
+          exec: async () => {
+            if (!this.engine.dialog) {
+              return { step, ok: false, status: "failed", error: "this browser cannot answer page dialogs", ms: 0 };
+            }
+            const started = Date.now();
+            await this.engine.dialog(answer);
+            return { step, ok: true, status: "ok", ms: Date.now() - started };
+          },
+        });
+        if (flow.kind === "continue") this.openDialogs.delete(run.task.id);
+        return flow;
       }
+      case "select": {
+        const kind = await this.safeInputKind(step);
+        const parts = expandComposite(step, { inputKind: kind, elements: run.page?.controls ?? [] });
+        if (parts === "engine") return this.runPlainActStep(run, step);
+        return this.runActParts(run, parts, step.expect);
+      }
+      case "pick_date":
+        return this.runPickDateStep(run, step);
+      default:
+        return this.runPlainActStep(run, step);
+    }
+  }
 
-      const snapForGate = await this.getCurrentSnapshotForGate(currentUrl);
+  /** Runs code-made steps one by one, each through the gate; the last carries the original expect. */
+  private async runActParts(run: ActRun, parts: Step[], expect: StepExpect | undefined): Promise<ActFlow> {
+    for (let k = 0; k < parts.length; k += 1) {
+      const part = k === parts.length - 1 && expect ? { ...parts[k], expect } : parts[k];
+      const flow = await this.runPlainActStep(run, part);
+      if (flow.kind !== "continue") return flow;
+    }
+    return { kind: "continue" };
+  }
+
+  /** `route`: a stored skill's steps, each one checked and gated as if the agent wrote it. */
+  private async runRouteStep(
+    run: ActRun,
+    step: Extract<Step, { action: "route" }>,
+    depth: number
+  ): Promise<ActFlow> {
+    if (depth > 0) return this.failActStep(run, step, "a route cannot run another route");
+    const skill = step.skillId
+      ? this.skills
+        ? await this.skills.get(step.skillId)
+        : await this.store.skills.get(step.skillId)
+      : null;
+    if (!skill || !skill.active) {
+      return this.failActStep(run, step, `route "${step.skillId}" not found or inactive`);
+    }
+    let parts: Step[];
+    try {
+      const params = step.params && typeof step.params === "object" ? step.params : {};
+      parts = this.skills
+        ? this.skills.instantiateSteps(skill, params)
+        : instantiateSkillStepsFallback(skill, params);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return this.failActStep(run, step, `route "${skill.name}" could not start: ${msg}`);
+    }
+    for (const part of parts) {
+      const flow = await this.runActStep(run, part, depth + 1);
+      if (flow.kind !== "continue") return flow;
+    }
+    return { kind: "continue" };
+  }
+
+  /** `wait_for`: changes nothing, so no gate; looks until the condition holds or `seconds` pass. */
+  private async runWaitForStep(
+    run: ActRun,
+    step: Extract<Step, { action: "wait_for" }>
+  ): Promise<ActFlow> {
+    const cond: StepExpect = {
+      ...(step.url !== undefined ? { url: step.url } : {}),
+      ...(step.appears !== undefined ? { appears: step.appears } : {}),
+      ...(step.text !== undefined ? { text: step.text } : {}),
+    };
+    if (cond.url === undefined && cond.appears === undefined && cond.text === undefined) {
+      return this.failActStep(run, step, "wait_for needs appears, text or url");
+    }
+    const seconds = Math.min(
+      Math.max(typeof step.seconds === "number" ? step.seconds : WAIT_FOR_DEFAULT_SECONDS, 0),
+      WAIT_FOR_MAX_SECONDS
+    );
+    const started = Date.now();
+    for (;;) {
+      await this.readActPage(run);
+      const res = checkExpectation(cond, this.actPageState(run));
+      const ms = Date.now() - started;
+      if (res.met) {
+        const outcome: StepOutcome = {
+          step,
+          ok: true,
+          status: "ok",
+          ms,
+          line: `ok ${formatStepSummary(step)} → met after ${(ms / 1000).toFixed(1)} s`,
+          changed: false,
+        };
+        this.recordActOutcome(run, outcome);
+        return { kind: "continue" };
+      }
+      if (ms >= seconds * 1000) {
+        return this.failActStep(run, step, `wait_for: ${res.missing} after ${seconds} s`);
+      }
+      await new Promise((r) => setTimeout(r, Math.min(POLL_MS, seconds * 1000 - ms)));
+    }
+  }
+
+  /**
+   * `pick_date`: a native date input is set directly (gated as a fill); any other field is
+   * clicked open and the calendar walked: the day when shown, else "Next month", at most
+   * 12 months. Every click passes the gate.
+   */
+  private async runPickDateStep(
+    run: ActRun,
+    step: Extract<Step, { action: "pick_date" }>
+  ): Promise<ActFlow> {
+    const asFill: Step = {
+      action: "fill",
+      role: step.role,
+      name: step.name,
+      value: step.date,
+      ...(step.nth !== undefined ? { nth: step.nth } : {}),
+    };
+    const kind = await this.safeInputKind(step);
+    const parts = expandComposite(step, { inputKind: kind, elements: run.page?.controls ?? [] });
+    if (parts === "engine" && this.engine.setValueDirect) {
+      return this.runPlainActStep(run, step, {
+        gateAs: asFill,
+        exec: async () => {
+          const started = Date.now();
+          const ok = await this.engine.setValueDirect!(asFill, step.date);
+          return ok
+            ? { step, ok: true, status: "ok", ms: Date.now() - started }
+            : { step, ok: false, status: "failed", error: `could not set ${step.role} "${step.name}" to ${step.date}`, ms: Date.now() - started };
+        },
+      });
+    }
+    const opening = parts === "engine" ? [{ action: "click", role: step.role, name: step.name } as Step] : parts;
+    const opened = await this.runActParts(run, opening, undefined);
+    if (opened.kind !== "continue") return opened;
+    for (let k = 0; k <= MAX_MONTH_STEPS; k += 1) {
+      await this.readActPage(run);
+      const next = nextDatePickerStep(step.date, run.page?.controls ?? []);
+      if (!next || next.action !== "click") {
+        return this.failActStep(run, step, `date picker: no day ${step.date} and no "Next month" button`);
+      }
+      const isDay = nameMatchesDate(next.name, step.date);
+      const flow = await this.runPlainActStep(run, isDay && step.expect ? { ...next, expect: step.expect } : next);
+      if (flow.kind !== "continue" || isDay) return flow;
+    }
+    return this.failActStep(run, step, `date picker: ${step.date} not reached after ${MAX_MONTH_STEPS} months`);
+  }
+
+  /**
+   * One engine step: gate, run with the inflight marker, wait, outcome line, expectation,
+   * and after a page load the noise-banner rule.
+   */
+  private async runPlainActStep(
+    run: ActRun,
+    step: Step,
+    opts: { gateAs?: Step | null; noFacts?: boolean; exec?: () => Promise<StepOutcome> } = {}
+  ): Promise<ActFlow> {
+    const before = run.currentUrl;
+    const gated = await this.gateAndRunActStep(run, step, opts);
+    if (gated.kind === "exit") return gated;
+    if (gated.kind === "blocked") return this.failActStep(run, step, gated.error);
+    if (gated.kind === "skipped") return { kind: "continue" };
+    const outcome = gated.outcome;
+
+    await this.finishActStep(run, step, outcome, before);
+    this.recordActOutcome(run, outcome);
+
+    if (!outcome.ok) {
+      return { kind: "stop", reason: outcome.error ?? "Step failed", error: true };
+    }
+    if (outcome.dialog) {
+      this.openDialogs.set(run.task.id, outcome.dialog.message);
+      const msg = outcome.dialog.message;
+      return {
+        kind: "stop",
+        reason: `A page dialog is open: "${msg}". Answer it with an act step {"action":"dialog","accept":true} or {"action":"dialog","accept":false}; nothing else on the page works until then.`,
+        error: false,
+        dialog: true,
+      };
+    }
+    if (step.expect) {
+      if (!run.pageFresh) await this.readActPage(run);
+      const res = checkExpectation(step.expect, this.actPageState(run));
+      if (!res.met) {
+        return { kind: "stop", reason: `expected: ${res.missing}`, missing: res.missing, error: true, needsReinforce: true };
+      }
+    }
+    if (outcome.changed && before !== run.currentUrl) {
+      await this.dismissNoiseBanner(run);
+    }
+    return { kind: "continue" };
+  }
+
+  /** After a page load: clicks a noise banner's button when the gate allows it outright. */
+  private async dismissNoiseBanner(run: ActRun): Promise<void> {
+    if (!run.pageFresh) await this.readActPage(run);
+    const raw = run.page?.raw;
+    if (!raw) return;
+    const button = findNoiseDismissal(raw);
+    if (!button) return;
+    const click: Step = { action: "click", role: button.role, name: button.name };
+    const before = run.currentUrl;
+    const gated = await this.gateAndRunActStep(run, click, { silent: true });
+    if (gated.kind !== "ran") return;
+    await this.finishActStep(run, click, gated.outcome, before);
+    if (gated.outcome.ok) {
+      run.lines.push(`dismissed banner: clicked ${button.role} "${button.name}"`);
+      // The page under the banner, as the next step will find it.
+      await this.readActPage(run);
+    }
+  }
+
+  /** The wait after a step, its outcome line, and a fresh page read when the page changed. */
+  private async finishActStep(run: ActRun, step: Step, outcome: StepOutcome, before: string): Promise<void> {
+    let mutations = 0;
+    if (outcome.ok && !outcome.dialog && this.engine.settle) {
+      const engine = this.engine;
+      const expect = step.expect;
+      outcome.settle = await waitAfterStep(
+        {
+          settle: async () => {
+            const r = await engine.settle!({ ...SETTLE_OPTIONS });
+            mutations += r.mutations;
+            return r;
+          },
+          loadingSigns: async () => (engine.loadingSigns ? engine.loadingSigns() : []),
+          ...(expect
+            ? {
+                doneSignal: async () => {
+                  await this.readActPage(run);
+                  return checkExpectation(expect, this.actPageState(run)).met;
+                },
+              }
+            : {}),
+          now: () => Date.now(),
+          sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+        },
+        DEFAULT_WAIT_LIMIT_MS
+      );
+    }
+    const after = (await this.safeEngineUrl()) || before;
+    const described = describeOutcome(step, { url: before }, { url: after, mutations }, outcome);
+    outcome.line = described.line;
+    outcome.changed = described.changed;
+    const target = stepTarget(step);
+    if (!outcome.ok && target && !(outcome.error ?? "").includes(target.name)) {
+      // The engine's error may not say which step failed ("Not found").
+      outcome.line += ` (${formatStepText(step)})`;
+    }
+    if (outcome.settle?.endedBy === "limit") {
+      const loading = outcome.settle.stillLoading.map((s) => s.detail || s.kind).join(", ");
+      outcome.line += ` (slow: still loading${loading ? ` ${loading}` : ""} after ${Math.round(outcome.settle.ms / 1000)} s)`;
+    }
+    run.currentUrl = after;
+    run.pageFresh = false;
+    if (described.changed) {
+      run.anyChanged = true;
+      if (outcome.ok && !outcome.dialog) await this.readActPage(run);
+    }
+  }
+
+  /**
+   * Today's gate path for one engine step: classify (with target facts unless `noFacts`),
+   * refuse ad clicks, block approval-needing steps in a look-up task, ask for and consume
+   * approval; then run it with the inflight marker. `gateAs`: what the gate judges (null:
+   * nothing to judge). `silent`: a step the gate would not allow outright is skipped, with
+   * no approval asked.
+   */
+  private async gateAndRunActStep(
+    run: ActRun,
+    step: Step,
+    opts: { gateAs?: Step | null; noFacts?: boolean; silent?: boolean; exec?: () => Promise<StepOutcome> }
+  ): Promise<
+    | { kind: "ran"; outcome: StepOutcome }
+    | { kind: "blocked"; error: string }
+    | { kind: "skipped" }
+    | { kind: "exit"; result: { isError: boolean; terminated: boolean; cancelled: boolean } }
+  > {
+    const gateStep = opts.gateAs === undefined ? step : opts.gateAs;
+    let needsApproval = false;
+    let record: GateDecisionRecord | undefined;
+    if (gateStep) {
+      const snapForGate =
+        run.page && run.page.snap.url === run.currentUrl
+          ? run.page.snap
+          : await this.getCurrentSnapshotForGate(run.currentUrl);
       const signature = await this.buildSignatureForState(
-        task,
+        run.task,
         snapForGate,
-        currentUrl,
-        task.consecutiveFailedTurns > 0,
+        run.currentUrl,
+        run.task.consecutiveFailedTurns > 0,
         1
       );
-      const gateFacts = await this.collectGateFacts(step);
-      const classification = this.gate.classifyStep(
-        step,
-        signature,
-        currentUrl,
-        gateFacts
-      );
-      if (classification.record) {
-        gateDecisions.push(classification.record);
-      }
+      const gateFacts = opts.noFacts ? undefined : await this.collectGateFacts(gateStep);
+      const classification = this.gate.classifyStep(gateStep, signature, run.currentUrl, gateFacts);
+      record = classification.record;
+      if (classification.record) run.gateDecisions.push(classification.record);
 
+      if (opts.silent && (classification.refused || classification.needsApproval)) {
+        return { kind: "skipped" };
+      }
       if (classification.refused) {
-        const errMsg = `Refused: "${formatStepText(step)}" is inside an ad. Clicking inside an ad is not allowed.`;
-        outcomes.push({ step, ok: false, error: errMsg, ms: 0, status: "failed" });
-        this.emitStep(task.id, turn, i, step, false, "failed", 0, errMsg);
-        hadError = true;
-        stoppedReason = errMsg;
-        break;
+        return {
+          kind: "blocked",
+          error: `Refused: "${formatStepText(step)}" is inside an ad. Clicking inside an ad is not allowed.`,
+        };
       }
-
-      if (
-        classification.needsApproval &&
-        (await this.currentScope(task.id)) === "lookup"
-      ) {
-        const errMsg = `Blocked in a look-up task: "${formatStepText(step)}" would need the owner's approval (${classification.reason}). Report what you found, or ask the owner whether to go ahead.`;
-        outcomes.push({ step, ok: false, error: errMsg, ms: 0, status: "failed" });
-        this.emitStep(task.id, turn, i, step, false, "failed", 0, errMsg);
-        hadError = true;
-        stoppedReason = errMsg;
-        break;
+      if (classification.needsApproval && (await this.currentScope(run.task.id)) === "lookup") {
+        return {
+          kind: "blocked",
+          error: `Blocked in a look-up task: "${formatStepText(step)}" would need the owner's approval (${classification.reason}). Report what you found, or ask the owner whether to go ahead.`,
+        };
       }
-
       if (classification.needsApproval) {
+        needsApproval = true;
+        const task = run.task;
         if (task.channel === "phone" && this.telegramConfigured?.() === false) {
           await this.store.toolCalls.append({
-            id: toolCallId,
+            id: run.toolCallId,
             taskId: task.id,
-            llmCallId,
-            turn,
-            toolName,
-            args,
+            llmCallId: run.llmCallId,
+            turn: run.turn,
+            toolName: run.toolName,
+            args: run.args,
             resultText: TELEGRAM_MISSING_REASON,
             resultJson: { error: "telegram_not_configured" },
             isError: true,
-            durationMs: Date.now() - startMs,
+            durationMs: Date.now() - run.startMs,
           });
           await this.finalizeCancelledTask(task, TELEGRAM_MISSING_REASON);
-          return { isError: true, terminated: true, cancelled: true };
+          return { kind: "exit", result: { isError: true, terminated: true, cancelled: true } };
         }
 
         const level: ApprovalLevel = classification.level ?? "full";
         // Clicks always pass facts: the amount may only come from the target's own
         // section, so an undescribed target gets "(amount not shown)".
-        const summary = this.gate.buildApprovalSummary(step, snapForGate, gateFacts);
-        const site = safeHostname(currentUrl || this.shopUrl);
+        const summary = this.gate.buildApprovalSummary(gateStep, snapForGate, gateFacts);
+        const site = safeHostname(run.currentUrl || this.shopUrl);
         const approvalResult = await this.createPendingApproval(
           task,
-          toolCallId,
+          run.toolCallId,
           level,
           step,
           site,
           summary,
-          settings.approvalTimeoutSeconds,
+          run.settings.approvalTimeoutSeconds,
           classification.record ?? null
         );
-        approvalIds.push(approvalResult.approval.id);
+        run.approvalIds.push(approvalResult.approval.id);
         this.recordTaskApprovalId(task.id, approvalResult.approval.id);
 
         this.emit({
@@ -2712,7 +3115,7 @@ export class TaskRunner implements Runner {
         });
 
         const decisionStatus = await this.waitForApproval(
-          control,
+          run.control,
           approvalResult.approval.id,
           approvalResult.approval.expiresAt
         );
@@ -2721,28 +3124,21 @@ export class TaskRunner implements Runner {
           type: "approval-resolved",
           taskId: task.id,
           approvalId: approvalResult.approval.id,
-          status:
-            decisionStatus === "cancelled" ? "denied" : decisionStatus,
+          status: decisionStatus === "cancelled" ? "denied" : decisionStatus,
           at: this.now().getTime(),
         });
 
-        if (decisionStatus === "cancelled" || control.cancelRequested) {
-          await this.finalizeCancelledTask(
-            task,
-            "Task cancelled while waiting for approval."
-          );
-          return { isError: true, terminated: true, cancelled: true };
+        if (decisionStatus === "cancelled" || run.control.cancelRequested) {
+          await this.finalizeCancelledTask(task, "Task cancelled while waiting for approval.");
+          return { kind: "exit", result: { isError: true, terminated: true, cancelled: true } };
         }
 
         if (decisionStatus !== "approved") {
-          task =
-            (await this.store.tasks.updateStatus(task.id, "running")) ?? task;
-          const errMsg = `Approval ${decisionStatus}; step "${formatStepText(step)}" was not executed.`;
-          outcomes.push({ step, ok: false, error: errMsg, ms: 0, status: "failed" });
-          this.emitStep(task.id, turn, i, step, false, "failed", 0, errMsg);
-          hadError = true;
-          stoppedReason = errMsg;
-          break;
+          run.task = (await this.store.tasks.updateStatus(task.id, "running")) ?? task;
+          return {
+            kind: "blocked",
+            error: `Approval ${decisionStatus}; step "${formatStepText(step)}" was not executed.`,
+          };
         }
 
         const consumed = this.auth
@@ -2750,102 +3146,131 @@ export class TaskRunner implements Runner {
           : await this.store.approvals.consumeApproved(approvalResult.approval.id);
 
         if (!consumed) {
-          task =
-            (await this.store.tasks.updateStatus(task.id, "running")) ?? task;
-          const errMsg =
-            "Approval could not be consumed (already used or invalid); step was not executed.";
-          outcomes.push({ step, ok: false, error: errMsg, ms: 0, status: "failed" });
-          this.emitStep(task.id, turn, i, step, false, "failed", 0, errMsg);
-          hadError = true;
-          stoppedReason = errMsg;
-          break;
+          run.task = (await this.store.tasks.updateStatus(task.id, "running")) ?? task;
+          return {
+            kind: "blocked",
+            error: "Approval could not be consumed (already used or invalid); step was not executed.",
+          };
         }
       }
-
-      const stepOutcome = await this.runSingleStepWithInflight(
-        task,
-        step,
-        toolCallId,
-        classification.needsApproval
-      );
-      task = (await this.store.tasks.get(task.id)) ?? task;
-      outcomes.push(stepOutcome);
-      if (step.action === "click" || step.action === "click_at") {
-        this.lastClickCovered.set(task.id, clickWasCovered(classification.record, stepOutcome));
-      }
-
-      const statusTag = stepOutcome.ok ? "ok" : "failed";
-      this.emitStep(
-        task.id,
-        turn,
-        i,
-        step,
-        stepOutcome.ok,
-        statusTag,
-        stepOutcome.ms,
-        stepOutcome.error
-      );
-
-      if (!stepOutcome.ok) {
-        hadError = true;
-        stoppedReason = stepOutcome.error ?? "Step failed";
-        break;
-      }
-
-      const urlAfter = await this.safeEngineUrl();
-      if (stopOnUrlChange && urlAfter && currentUrl && urlAfter !== currentUrl) {
-        currentUrl = urlAfter;
-        if (i < steps.length - 1) {
-          stoppedReason = `Page URL changed to ${urlAfter}; stopped remaining steps.`;
-        }
-        break;
-      }
-      currentUrl = urlAfter || currentUrl;
     }
 
-    const lines = outcomes.map(
-      (o, idx) =>
-        `Step ${idx + 1} (${formatStepText(o.step)}): ${o.ok ? `ok${o.detail ? ` (${o.detail})` : ""}` : `failed (${o.error ?? "error"})`}`
+    const outcome = await this.runSingleStepWithInflight(
+      run.task,
+      step,
+      run.toolCallId,
+      needsApproval,
+      opts.exec
     );
-    if (stoppedReason && !hadError) {
-      lines.push(stoppedReason);
+    run.task = (await this.store.tasks.get(run.task.id)) ?? run.task;
+    if (step.action === "click" || step.action === "click_at") {
+      this.lastClickCovered.set(run.task.id, clickWasCovered(record, outcome));
     }
+    return { kind: "ran", outcome };
+  }
 
-    const resultText =
-      lines.length > 0 ? lines.join("\n") : "No steps executed.";
-    const clearedCp = clearInflightStep(task.checkpoint);
-
-    await this.store.transaction(async (tx) => {
-      await tx.tasks.updateCheckpoint(task.id, clearedCp);
-      await tx.toolCalls.append({
-        id: toolCallId,
-        taskId: task.id,
-        llmCallId,
-        turn,
-        toolName,
-        args,
-        resultText,
-        resultJson: {
-          outcomes,
-          approvalIds,
-          ...(approvalIds.length > 0 ? { approvalId: approvalIds[0] } : {}),
-          stoppedReason,
-          urlAfter: currentUrl,
-          gateDecisions,
-        },
-        isError: hadError,
-        durationMs: Date.now() - startMs,
-      });
+  /** Records a step that did not run (or failed before the engine) and stops the act. */
+  private failActStep(run: ActRun, step: Step, error: string): ActFlow {
+    this.recordActOutcome(run, {
+      step,
+      ok: false,
+      error,
+      ms: 0,
+      status: "failed",
+      line: `failed: ${error}`,
+      changed: false,
     });
+    return { kind: "stop", reason: error, error: true };
+  }
 
-    return { isError: hadError, terminated: false, cancelled: false };
+  private recordActOutcome(run: ActRun, outcome: StepOutcome): void {
+    run.outcomes.push(outcome);
+    run.lines.push(outcome.line ?? (outcome.ok ? `ok ${formatStepText(outcome.step)}` : `failed: ${outcome.error ?? "error"}`));
+    this.emitStep(
+      run.task.id,
+      run.turn,
+      run.stepIndex,
+      outcome.step,
+      outcome.ok,
+      outcome.ok ? "ok" : "failed",
+      outcome.ms,
+      outcome.error
+    );
+    run.stepIndex += 1;
+  }
+
+  /**
+   * Reads the page as it is now: the page-state probe when the engine has it (its controls,
+   * text and sensitive flag make the snapshot), else a snapshot with no screenshot.
+   */
+  private async readActPage(run: ActRun): Promise<void> {
+    let raw: PageStateRaw | null = null;
+    if (this.engine.pageState) {
+      try {
+        raw = (await this.engine.pageState()).value;
+      } catch {
+        raw = null;
+      }
+    }
+    if (raw) {
+      const controls: PageElement[] = raw.blocks
+        .filter((b) => b.kind === "control" && (b.role || b.name))
+        .map((b) => ({
+          ref: (b.ref ?? "").replace(/^@/, ""),
+          role: b.role ?? "generic",
+          name: b.name ?? "",
+          ...(b.region === "popup" ? { scope: "popup" as const } : {}),
+        }));
+      const pageText = raw.blocks
+        .filter((b) => b.kind !== "control" && b.region !== "ad" && b.text)
+        .map((b) => b.text!.replace(/\s+/g, " ").trim())
+        .join("\n")
+        .slice(0, ACT_PAGE_TEXT_MAX);
+      const snap: Snapshot = {
+        url: raw.url,
+        title: raw.title,
+        elements: controls.filter((c) => c.ref !== ""),
+        ...(pageText ? { pageText } : {}),
+        ...(raw.hasSensitiveValue ? { hasSensitiveValue: true } : {}),
+      };
+      run.page = { raw, snap, controls, complete: raw.truncated !== true };
+    } else {
+      let snap: Snapshot;
+      let complete = true;
+      try {
+        snap = await this.engine.snapshot({ screenshot: "never" });
+      } catch {
+        snap = { url: run.currentUrl, title: "", elements: [] };
+        complete = false;
+      }
+      run.page = { raw: null, snap, controls: snap.elements, complete };
+    }
+    run.pageFresh = true;
+  }
+
+  private actPageState(run: ActRun): { url: string; elements: PageElement[]; text: string } {
+    return {
+      url: run.page?.snap.url || run.currentUrl,
+      elements: run.page?.controls ?? [],
+      text: run.page?.snap.pageText ?? "",
+    };
+  }
+
+  private async safeInputKind(step: Step): Promise<InputKind | null> {
+    if (!this.engine.inputKind) return null;
+    try {
+      return await this.engine.inputKind(step);
+    } catch {
+      return null;
+    }
   }
 
   private async runSingleStepWithInflight(
     task: TaskRecord,
     step: Step,
     toolCallId: string,
-    restoreRunningStatus: boolean
+    restoreRunningStatus: boolean,
+    exec?: () => Promise<StepOutcome>
   ): Promise<StepOutcome> {
     const inflightCp = setInflightStep(
       task.checkpoint,
@@ -2864,14 +3289,18 @@ export class TaskRunner implements Runner {
     let outcome: StepOutcome;
     this.bumpActSeq(task.id);
     try {
-      const results = await this.engine.act([step]);
-      outcome = results[0] ?? {
-        step,
-        ok: false,
-        error: "Engine returned no outcome",
-        ms: Date.now() - stepStart,
-        status: "failed",
-      };
+      if (exec) {
+        outcome = await exec();
+      } else {
+        const results = await this.engine.act([step]);
+        outcome = results[0] ?? {
+          step,
+          ok: false,
+          error: "Engine returned no outcome",
+          ms: Date.now() - stepStart,
+          status: "failed",
+        };
+      }
     } catch (err) {
       outcome = {
         step,
@@ -3576,7 +4005,7 @@ export class TaskRunner implements Runner {
     }
 
     const settings = await this.store.settings.get();
-    const res = await this.executeStepSequence(
+    const res = await this.runActSteps(
       task,
       control,
       turn,
@@ -3585,8 +4014,7 @@ export class TaskRunner implements Runner {
       "run_skill",
       { skillId: skill.id, params },
       steps,
-      settings,
-      false
+      settings
     );
 
     if (!res.isError && !res.cancelled) {
@@ -4182,7 +4610,8 @@ export class TaskRunner implements Runner {
       const cachedSnap = this.snapshotCache.get(tc.id);
       const storedSnap = tc.resultJson?.snapshot as Snapshot | undefined;
       const snap = cachedSnap ?? storedSnap;
-      if (isObserveTool(tc.toolName) && snap) {
+      // An act that ends with a page view is as new a look at the page as an observe.
+      if ((isObserveTool(tc.toolName) || tc.resultJson?.pageView !== undefined) && snap) {
         latestSnapshot = snap;
       }
       return {

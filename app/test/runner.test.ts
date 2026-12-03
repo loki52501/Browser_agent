@@ -160,7 +160,7 @@ describe("TaskRunner tool loop, waiting states, and controls", () => {
     expect(events.some((e) => e.type === "task-finished" && e.status === "done")).toBe(true);
   });
 
-  it("stops act batch on first failure and on page URL change, and enforces origin check", async () => {
+  it("stops act batch on first failure and on a missing target after a page change, and enforces origin check", async () => {
     const store = new FakeStore();
     const shopUrl = "http://127.0.0.1:4100";
     const engine = new FakeEngine({
@@ -189,7 +189,7 @@ describe("TaskRunner tool loop, waiting states, and controls", () => {
 
     // Disallowed external navigate
     llm.queueToolCall("navigate", { url: "https://evil.example/steal" });
-    // Batch that stops on URL change (second step must NOT run)
+    // A URL change no longer stops the batch; the second step's target is not on page 2, so it does not run
     llm.queueToolCall("act", {
       steps: [
         { action: "click", role: "button", name: "Go Page 2" },
@@ -243,6 +243,9 @@ describe("TaskRunner tool loop, waiting states, and controls", () => {
 
     const ranNames = engine.ran.map((s) => ("name" in s ? s.name : s.action));
     expect(ranNames).toEqual(["Go Page 2", "Broken"]);
+    const acts = tcs.filter((t) => t.toolName === "act");
+    expect((acts[0].resultJson as { stoppedReason: string }).stoppedReason).toBe('not found: button "Should Not Run"');
+    expect((acts[1].resultJson as { stoppedReason: string }).stoppedReason).toBe("Element missing");
   });
 
   it("pauses on ask_user and resumes when owner answers", async () => {

@@ -8,6 +8,7 @@ import type { Checkpoint, Snapshot, ToolName } from "../model/types";
 import { renderCheckpointText } from "./checkpoint";
 import { formatSnapshotText } from "./snapshotText";
 import { isObserveTool } from "./primitives/toolNames";
+import { ACT_PAGE_VIEW_MARKER } from "./primitives/pageView";
 import { DEFAULT_SYSTEM_PROMPT, RUNNER_TOOLS } from "./tools";
 
 const DEFAULT_FULL_TURNS_KEPT = 4;
@@ -204,7 +205,13 @@ function formatToolStub(
     return formatLookStub(result);
   }
   const errorPrefix = result.isError ? "error: " : "";
-  const summary = truncateLine(result.resultText || "ok", 100);
+  // An act's stub keeps its outcome lines, not its page view, with addresses as paths.
+  const cut = result.resultText.indexOf(ACT_PAGE_VIEW_MARKER);
+  const outcomeText = (cut >= 0 ? result.resultText.slice(0, cut) : result.resultText).replace(
+    /\bhttps?:\/\/[^\s/"]+(?=\/)/g,
+    "",
+  );
+  const summary = truncateLine(outcomeText || "ok", 100);
   return `${call.name}: ${errorPrefix}${summary}`;
 }
 
@@ -246,7 +253,8 @@ function findNewestLookLocation(
     const turn = turns[t];
     for (let i = turn.toolCalls.length - 1; i >= 0; i -= 1) {
       const call = turn.toolCalls[i];
-      if (isObserveTool(call.name)) {
+      const result = turn.toolResults.find((r) => r.toolCallId === call.id);
+      if (isObserveTool(call.name) || (result?.resultText.includes(ACT_PAGE_VIEW_MARKER) ?? false)) {
         return { turnIndex: t, toolCallId: call.id };
       }
     }
@@ -322,10 +330,16 @@ function buildFullToolResultBlock(
     };
   }
 
+  // An act's page view stays only while no later look or act shows the page.
+  const cut = result.resultText.indexOf(ACT_PAGE_VIEW_MARKER);
+  const text =
+    cut >= 0 && !isNewestLook
+      ? `${result.resultText.slice(0, cut)}\n(page view left out: a newer one shows the page)`
+      : result.resultText;
   return {
     type: "tool_result",
     toolUseId: call.id,
-    content: result.resultText.length > 0 ? result.resultText : "ok",
+    content: text.length > 0 ? text : "ok",
     ...(result.isError !== undefined ? { isError: result.isError } : {}),
   };
 }

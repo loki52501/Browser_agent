@@ -194,7 +194,8 @@ describe("runner: click_at against the newest screenshot only", () => {
     const taskId = await startTask(runner, "Which seats are free at 4:45p?");
     await runner.waitForIdle();
 
-    expect(engine.ran).toEqual([]);
+    // The legacy navigate now runs as an act step; the point click never reaches the engine.
+    expect(engine.ran).toEqual([{ action: "navigate", url: `${shopUrl}/` }]);
     const lastAct = (await toolCalls(store, taskId, "act")).at(-1)!;
     expect(lastAct.resultText).toContain("Call look again before click_at");
   });
