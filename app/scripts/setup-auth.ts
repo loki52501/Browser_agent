@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import QRCode from "qrcode";
 import { decryptSecret, verifyTotpCode } from "../src/auth/crypto";
 import { AuthServiceImpl } from "../src/auth/service";
+import { runMigrations } from "../src/model/store/migrator";
 import { createPgStore } from "../src/model/store/pgStore";
 import type { Store } from "../src/model/store/Store";
 
@@ -169,6 +170,12 @@ async function main(): Promise<void> {
     process.stdin.isTTY && typeof process.stdin.setRawMode === "function";
 
   const store = createPgStore(databaseUrl);
+  // On a new server the database is empty: create the tables first, as the app does on start.
+  const pool = (store as unknown as { pool?: Parameters<typeof runMigrations>[0] }).pool;
+  if (pool) {
+    const applied = await runMigrations(pool);
+    if (applied.length > 0) console.log(`Created database tables (${applied.length} migration(s)).`);
+  }
   const auth = new AuthServiceImpl({
     store,
     encryptionKey,

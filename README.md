@@ -120,10 +120,11 @@ Your own details can be preloaded from `app/profile.json` (a flat JSON object, i
 ### 6. Passcode and authenticator (for approvals with money)
 
 ```bash
+npm run migrate        # creates the database tables (safe to run again)
 npm run setup-auth
 ```
 
-Set a passcode and scan the authenticator QR code. Purchases and payments ask for both.
+Set a passcode and scan the authenticator QR code. Purchases and payments ask for both. If `setup-auth` says `password authentication failed`, the password in `DATABASE_URL` does not match the container's `POSTGRES_PASSWORD` (use letters and digits only, or URL-encode it).
 
 ### 7. Public HTTPS address
 
