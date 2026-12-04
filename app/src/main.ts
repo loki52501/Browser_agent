@@ -104,10 +104,9 @@ async function seedProfileIfEmpty(persona: PersonaManager): Promise<void> {
     return;
   }
 
-  const candidates = [
-    path.resolve(APP_ROOT, "../demo/profile.json"),
-    path.resolve(APP_ROOT, "profile.json"),
-  ];
+  // Only the owner's own app/profile.json is imported; demo/profile.json is sample data
+  // (it once filled in a Bengaluru address and a fake phone number).
+  const candidates = [path.resolve(APP_ROOT, "profile.json")];
   for (const candidate of candidates) {
     if (!fs.existsSync(candidate)) {
       continue;

@@ -29,8 +29,12 @@ export interface AppConfig {
   smtpPass?: string;
 }
 
+/**
+ * Windows: the usual Chrome install. Elsewhere (Linux servers, macOS): empty, so agent-browser
+ * uses its own Chromium (install it with `agent-browser install`).
+ */
 const DEFAULT_CHROME_PATH =
-  "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
+  process.platform === "win32" ? "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" : "";
 
 function optionalString(
   env: Record<string, string | undefined>,

@@ -1,0 +1,230 @@
+# Agentic Browser
+
+A personal browser agent you can call on the phone, message on Telegram, or drive from a web panel. One Claude orchestrator takes every request, searches the web first, sends parallel helper agents to the pages that matter, reads them (including seat maps and other drawn content from screenshots), and reports back on the channel you asked for. It never buys, books or pays without your approval, and when a site shows a CAPTCHA or login it hands the live screen to you.
+
+The app lives in [`app/`](app/). (`demo/` is an older prototype; `docs/superpowers/` holds the design documents and build plans.)
+
+## What it does
+
+| Feature | How |
+|---|---|
+| **One orchestrator for every channel** | Phone (Vapi), Telegram, the web panel and the terminal all send requests to the same Claude orchestrator (`PLANNER_MODEL`, default `claude-opus-5-5` at low effort), which has every tool. |
+| **Web search first** | Every task starts with `web_search` ([Parallel](https://parallel.ai) Search API); browser tools unlock only after it. `web_decide` (Parallel Decisions API) makes web-grounded judgements (yes/no, pick one, score). |
+| **Parallel helpers (subagents)** | `run_helpers` starts 1-4 helpers at once, each in its own clean Chromium with a link the orchestrator chose from the search results. Helpers only look things up. After each round the orchestrator checks your criteria and sends helpers again for what is missing (at most 3 rounds). |
+| **Fast screen moves** | `seek` lets a small vision model (`claude-haiku-5-5`) scroll and click towards a concrete goal ("open the seat preview for 4:45p") one move at a time, without a full orchestrator turn per scroll. |
+| **Reads what text cannot show** | Pop-ups are listed first, a screenshot is attached automatically for canvases, seat maps and embedded frames, and findings seen only in a screenshot can be cited as evidence. |
+| **Safety gate** | Every click, including those made by helpers and `seek`, passes a deterministic gate. Real purchases, payments, account changes and messages need your approval (one tap, or passcode + authenticator for money). Plain "Buy tickets" links that only open showtimes, and cookie/privacy banners, are allowed. Helpers can never pass an approval. |
+| **Screen takeover** | When a CAPTCHA, login or 2FA appears, the agent pauses and sends you a one-time portal link: you see the live browser and click, type and scroll in it, then press Resume. |
+| **Memory and state** | Your goal and criteria are pinned in every model call; follow-ups in the same conversation start from the previous answer; a summary of each run is kept as advisory memory; your details (name, area, preferences) are saved when you mention them on a call. |
+| **Phone calls** | The Vapi voice assistant loads your details and recent results at the start of each call, asks for missing details, and calls you back when a long task finishes. |
+| **Done check** | `finish` must cite real evidence for every criterion, and an independent model checks the claim against your goal. |
+
+## How a request flows
+
+```
+phone / Telegram / panel
+        │
+        ▼
+  Claude orchestrator ── web_search / web_decide (Parallel)
+        │
+        ├── run_helpers ──► helper 1 (own Chromium) ─┐
+        │                   helper 2 (own Chromium) ─┼─► reports
+        │                   helper 3 (own Chromium) ─┘
+        ├── observe / act / seek on its own browser
+        │        every click ──► safety gate ──► approval (you) when needed
+        │        CAPTCHA/login ──► portal link (you take over the screen)
+        └── finish (evidence checked) ──► reply + send_message (Telegram / phone / panel)
+```
+
+## Requirements
+
+- A Linux server (Ubuntu 22.04/24.04 tested in this guide) with **4 vCPU and 8 GB RAM** or more: each helper runs its own Chromium.
+- Node.js 22+, Docker (for Postgres), Xvfb (a virtual display for the browser).
+- API keys: **Anthropic** (required), **Parallel** (web search and decisions), and optionally **Telegram** (bot), **Vapi** (phone), SMTP (email fallback for approvals).
+- A public HTTPS address for Vapi webhooks, approval pages and the takeover portal (Tailscale Funnel or your own domain).
+
+## Setup on a Linux cloud server
+
+All commands run as a normal user with `sudo`.
+
+### 1. System packages
+
+```bash
+sudo apt-get update
+sudo apt-get install -y git curl ca-certificates xvfb fonts-liberation fonts-noto-color-emoji
+# Node.js 22
+curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+sudo apt-get install -y nodejs
+# Docker
+curl -fsSL https://get.docker.com | sudo sh
+sudo usermod -aG docker "$USER" && newgrp docker
+```
+
+### 2. Code and dependencies
+
+```bash
+git clone https://github.com/loki52501/Browser_agent.git
+cd Browser_agent
+cd app
+npm ci
+```
+
+### 3. The browser driver (agent-browser + Chromium)
+
+```bash
+sudo npm install -g agent-browser
+agent-browser install                 # downloads its Chromium
+# If Chromium fails to start because system libraries are missing, install them:
+npx -y playwright install-deps chromium
+```
+
+Leave `CHROME_PATH` empty in `.env` on Linux: the app then uses agent-browser's Chromium.
+
+### 4. Postgres
+
+```bash
+docker run -d --name agent-app-pg --restart unless-stopped \
+  -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD='choose-a-password' -e POSTGRES_DB=agent_app \
+  -p 127.0.0.1:55432:5432 postgres:16
+```
+
+The app creates and migrates its tables on start.
+
+### 5. Configuration (`app/.env`)
+
+```bash
+cp .env.example .env
+node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"   # for AUTH_ENCRYPTION_KEY
+nano .env
+```
+
+| Variable | Required | What it is |
+|---|---|---|
+| `DATABASE_URL` | yes | `postgres://postgres:choose-a-password@127.0.0.1:55432/agent_app` |
+| `AUTH_ENCRYPTION_KEY` | yes | 64 hex characters from the command above; encrypts the authenticator secret |
+| `ANTHROPIC_API_KEY` | yes | Claude API key |
+| `PLANNER_MODEL` | no | Orchestrator model (default `claude-opus-5-5`) |
+| `HELPER_MODEL` / `SEEK_MODEL` | no | Helper and screen-move models (default `claude-haiku-5-5`) |
+| `PARALLEL_API_KEY` | strongly recommended | Parallel Search and Decisions; without it there is no web-search-first step |
+| `CHROME_PATH` | no | Leave empty on Linux |
+| `PROFILE_DIR` | no | The orchestrator's browser profile folder (default `.profile`); sites you sign into stay signed in |
+| `ALLOW_REAL_WEB` | no | `true` to browse the real web (default) |
+| `PANEL_PORT` / `VAPI_PORT` | no | 4200 (panel) and 4300 (Vapi webhook, approvals, portal) |
+| `PORTAL_BASE_URL` | yes for remote use | Your public HTTPS address, e.g. `https://agent.example.com`; used in approval and portal links |
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | optional | Telegram bot (create with @BotFather) and your chat id |
+| `VAPI_API_KEY`, `VAPI_ASSISTANT_ID`, `VAPI_WEBHOOK_SECRET`, `VAPI_PHONE_NUMBER_ID`, `OWNER_PHONE_NUMBER` | optional | Phone calls and call-backs |
+| `MAIL_FROM`, `OWNER_EMAIL`, `SMTP_*` | optional | Email fallback for approval links |
+
+Your own details can be preloaded from `app/profile.json` (a flat JSON object, imported once when none are saved); otherwise the phone assistant saves them as you mention them.
+
+### 6. Passcode and authenticator (for approvals with money)
+
+```bash
+npm run setup-auth
+```
+
+Set a passcode and scan the authenticator QR code. Purchases and payments ask for both.
+
+### 7. Public HTTPS address
+
+Vapi, the approval pages and the takeover portal need to reach port **4300** over HTTPS. Keep the panel (port 4200) **private**: it has no login.
+
+**Option A: Tailscale Funnel** (no domain needed)
+
+```bash
+curl -fsSL https://tailscale.com/install.sh | sh
+sudo tailscale up
+sudo tailscale funnel --bg 4300
+tailscale funnel status          # shows https://<machine>.<tailnet>.ts.net
+```
+
+Set `PORTAL_BASE_URL=https://<machine>.<tailnet>.ts.net`. Reach the panel privately over your tailnet at `http://<machine>:4200`, or with `ssh -L 4200:127.0.0.1:4200 user@server` and then `http://localhost:4200`.
+
+**Option B: your domain with Caddy**
+
+```bash
+sudo apt-get install -y caddy
+echo 'agent.example.com {
+  reverse_proxy 127.0.0.1:4300
+}' | sudo tee /etc/caddy/Caddyfile
+sudo systemctl reload caddy
+```
+
+Point the domain's DNS at the server, open ports 80 and 443, and set `PORTAL_BASE_URL=https://agent.example.com`. Do not proxy port 4200 publicly.
+
+### 8. Phone assistant
+
+```bash
+npm run vapi:sync        # pushes the voice prompt and tools; the webhook is PORTAL_BASE_URL + /vapi
+```
+
+Run it again whenever the voice prompt or tools change.
+
+### 9. Run it as a service (with a virtual display)
+
+The browser runs headed so screenshots and the takeover portal show a real screen; on a server it draws into Xvfb.
+
+```bash
+sudo tee /etc/systemd/system/agentic-browser.service >/dev/null <<EOF
+[Unit]
+Description=Agentic Browser
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+User=$USER
+WorkingDirectory=$HOME/Browser_agent/app
+ExecStart=/usr/bin/xvfb-run -a --server-args="-screen 0 1366x900x24" /usr/bin/npm start
+Restart=always
+RestartSec=5
+Environment=NODE_ENV=production
+
+[Install]
+WantedBy=multi-user.target
+EOF
+sudo systemctl daemon-reload
+sudo systemctl enable --now agentic-browser
+journalctl -u agentic-browser -f        # logs
+```
+
+You should see `Web tools (Parallel): enabled`, `Panel + Approve + Portal: http://127.0.0.1:4200` and `Telegram: listening`.
+
+### 10. Check it
+
+1. Open the panel (privately) and run: *"Which theater near Berkeley has the most back-row seats for Avengers: Doomsday this Friday? Send me the answer on Telegram."*
+2. Call your Vapi number, tell it your name and area, ask for something, hang up when it says it will call back.
+3. `curl -X POST $PORTAL_BASE_URL/vapi` should answer `401` (reachable; the secret is required).
+
+## Taking over the screen (CAPTCHAs, logins, bot checks)
+
+When a page shows a CAPTCHA, a "verify you are human" check, a login or a 2FA prompt, the orchestrator stops and calls `hand_off` (it is also detected automatically). You get a message on the channel you are using, or a spoken prompt on a call, with a **one-time portal link** (`PORTAL_BASE_URL/portal/<token>`):
+
+- the portal shows the live browser screen, refreshed continuously;
+- your clicks, scrolls, typing, keys and address changes are sent straight to that browser;
+- press **Resume** when you are done and the agent continues from there, or **Cancel** to stop the task.
+
+The link works once and expires; nothing you type there is stored by the agent. Helpers never hand off: they report the block to the orchestrator, which can continue in its own browser where you can take over.
+
+## Using it
+
+- **Phone:** call the Vapi number. It knows your saved details and recent results; for long tasks it calls you back.
+- **Telegram:** message the bot. Say "again" to repeat the last task, "stop" to cancel.
+- **Panel:** live steps, screenshots, timeline, approvals and the current browser screen.
+- Ask for delivery anywhere: *"…and send me the answer on Telegram."*
+
+## Development
+
+```bash
+cd app
+npm run typecheck
+TEST_DATABASE_URL="$DATABASE_URL" npm test               # unit and DB tests
+RUN_LIVE_BROWSER_TESTS=1 npm test -- test/*.live.test.ts  # real-site browser tests (own session, temp profile)
+```
+
+Key code: `app/src/runner/taskRunner.ts` (orchestrator loop), `tools.ts` (tools and rules), `helpers.ts` (parallel helpers), `seek.ts` (fast screen loop), `gate.ts` and `consent.ts` (safety gate), `orchestration.ts` (web-search-first, rounds, follow-ups), `adapters/web/parallel.ts` (Parallel APIs), `channels/` (Vapi, Telegram, panel), `runner/portal/` (screen takeover).
+
+## Known limits
+
+- Fandango and similar sites load slowly on a fresh profile (about 25 s for the first page); helpers continue once the page is usable.
+- Some sites put seat maps behind a ticket-quantity step; look-up helpers will not go past it, so the orchestrator falls back to seat previews or asks you.
+- Phone speech recognition can mishear names ("Doomsday" as "Doom. Stay"); the assistant asks when unsure.
