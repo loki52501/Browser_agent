@@ -51,7 +51,7 @@ All commands run as a normal user with `sudo`.
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y git curl ca-certificates xvfb fonts-liberation fonts-noto-color-emoji
+sudo apt-get install -y git curl ca-certificates xvfb xauth fonts-liberation fonts-noto-color-emoji
 # Node.js 22
 curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
 sudo apt-get install -y nodejs
