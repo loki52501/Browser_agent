@@ -13,6 +13,7 @@ import type { LlmAdapter, LlmContentBlock, LlmMessage, LlmToolDefinition } from 
 import { formatSearchResults, type WebTools } from "../adapters/web/parallel";
 import type { GateFacts, PageSignature, Snapshot, Step } from "../model/types";
 import type { Gate } from "./Runner";
+import { isConsentDismissal } from "./consent";
 import { seek } from "./seek";
 import { formatSnapshotText } from "./snapshotText";
 
@@ -470,6 +471,8 @@ export class ParallelHelperRunner implements HelperRunner {
     const facts: GateFacts = { session: "helper", target, page };
     const cls = this.deps.gate.classifyStep(step, signatureFor(url), url, facts);
     if (cls.refused) return cls.reason;
+    // Owner rule: cookie/privacy/terms pop-ups may always be answered (no money in play).
+    if (cls.needsApproval && (await isConsentDismissal(engine, step))) return null;
     if (cls.needsApproval) return `helpers only look things up (${cls.reason})`;
     return null;
   }

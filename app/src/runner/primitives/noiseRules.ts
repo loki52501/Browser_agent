@@ -9,7 +9,7 @@ import type { PageBlock, PageRegion, PageStateRaw } from "../../model/types";
  */
 export const NOISE_RULES: Array<{ dialogText: RegExp; buttonNames: string[]; popupOnly?: boolean }> = [
   {
-    dialogText: /\bcookies?\b|\bconsent\b|privacy (preferences|choices|settings)/i,
+    dialogText: /\bcookies?\b|\bconsent\b|\bprivacy\b|\bterms of (use|service)\b/i,
     // Owner rule: cookie banners may always be answered; the minimal option first, else accept.
     buttonNames: [
       "Reject all",
@@ -42,6 +42,8 @@ export const NOISE_RULES: Array<{ dialogText: RegExp; buttonNames: string[]; pop
       "Agree",
       "Agree and close",
       "Got it",
+      // Fandango's privacy/terms pop-up offers only this.
+      "Continue",
     ],
   },
   {

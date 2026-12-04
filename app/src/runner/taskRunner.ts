@@ -90,6 +90,7 @@ import type { HelperRunner } from "./helpers";
 import { MAX_HELPER_ROUNDS, orchestratorRoundNote, previousTaskContext, toolsForTurn } from "./orchestration";
 import { RUNNER_TOOLS } from "./tools";
 import { seek } from "./seek";
+import { isConsentDismissal } from "./consent";
 import { formatSnapshotText } from "./snapshotText";
 import { clickWasCovered, resolveClickPoint, type ScreenshotStamp } from "./visualView";
 import {
@@ -3141,7 +3142,12 @@ export class TaskRunner implements Runner {
         1
       );
       const gateFacts = opts.noFacts ? undefined : await this.collectGateFacts(gateStep);
-      const judged = this.gate.classifyStep(gateStep, signature, run.currentUrl, gateFacts);
+      const rawJudged = this.gate.classifyStep(gateStep, signature, run.currentUrl, gateFacts);
+      // Owner rule: a cookie/privacy/terms pop-up may always be answered (no money in play).
+      const judged =
+        rawJudged.needsApproval && !rawJudged.refused && !opts.forceApproval && (await isConsentDismissal(this.engine, gateStep))
+          ? { ...rawJudged, needsApproval: false, level: null, reason: "Consent pop-up answered (owner allows cookie/privacy banners)" }
+          : rawJudged;
       const classification =
         opts.forceApproval && !judged.refused && !(judged.needsApproval && judged.level === "full")
           ? { ...judged, needsApproval: true, level: "full" as const, reason: opts.forceApproval }
@@ -3714,6 +3720,7 @@ export class TaskRunner implements Runner {
             const facts = await this.collectGateFacts(step);
             const judged = this.gate.classifyStep(step, signature, url, facts);
             if (judged.refused) return judged.reason;
+            if (judged.needsApproval && (await isConsentDismissal(this.engine, step))) return null;
             if (judged.needsApproval) return `needs the owner's approval (${judged.reason}); use act for this step`;
             return null;
           },
