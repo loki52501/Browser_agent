@@ -374,10 +374,10 @@ describe("§11 Long task (105 options)", () => {
       checkpoint: finalTask!.checkpoint,
       turns: syntheticTurns,
       fullTurnsKept: 4,
-      contextTokenBudget: 7_000,
+      contextTokenBudget: 8_000,
     });
-    // The fixed part (system prompt and 11 tool definitions) is about 6k tokens.
-    expect(tightlyTrimmed.estimatedTokens).toBeLessThanOrEqual(7_000);
+    // The fixed part (system prompt and 13 tool definitions) is about 7k tokens.
+    expect(tightlyTrimmed.estimatedTokens).toBeLessThanOrEqual(8_000);
     expect(tightlyTrimmed.droppedTurns).toBeGreaterThan(0);
     expect(toolCalls.length).toBeGreaterThan(400);
   });
