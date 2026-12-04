@@ -16,9 +16,13 @@ const GATED_INTENT_PATTERN =
 const NEGATED_INTENT_PATTERN =
   /\b(do\s+not|don'?t|dont|never|without|not\s+to|no\s+need\s+to)\s+(\w+\s+){0,2}?(pay(ing)?|order(ing)?|purchas(e|ing)|buy(ing)?|checkout|check\s+out|send(ing)?|submit(ting)?|book(ing)?)\b/gi;
 
-/** True when the text asks for a gated action, ignoring the ones it rules out. */
+/** "send me the answer", "text me", "on Telegram": delivery to the owner (send_message), not a gated action. */
+const SELF_DELIVERY_PATTERN =
+  /\b(send|text|message|email|mail|ping)\s+(it\s+|this\s+|that\s+|them\s+)?(to\s+)?me\b|\bsend\s+(the\s+|my\s+)?(answer|answers|result|results|summary|details|info|information|update|link|links)\b|\b(on|via|over|through)\s+(telegram|the\s+panel)\b/gi;
+
+/** True when the text asks for a gated action, ignoring the ones it rules out and sends to the owner. */
 function asksForGatedAction(text: string): boolean {
-  return GATED_INTENT_PATTERN.test(text.replace(NEGATED_INTENT_PATTERN, " "));
+  return GATED_INTENT_PATTERN.test(text.replace(NEGATED_INTENT_PATTERN, " ").replace(SELF_DELIVERY_PATTERN, " "));
 }
 
 const COMPLETION_VERDICT_SCHEMA: Record<string, unknown> = {
@@ -116,7 +120,8 @@ function validateEvidenceItems(
       // A fact seen only in a screenshot cannot be quoted from text: the cited call must
       // be an observe that actually had a screenshot. The second-opinion check sees the
       // description and the page text, and the run's screenshots stay stored for review.
-      const isObserve = citedCall.toolName === "observe" || citedCall.toolName === "look";
+      const isObserve =
+        citedCall.toolName === "observe" || citedCall.toolName === "look" || citedCall.toolName === "seek";
       if (!isObserve || !citedCall.screenshotPath) {
         return `Screenshot evidence for criterion "${item.criterion}" must cite an observe that had a screenshot; tool call "${citedId}" has none.`;
       }

@@ -334,7 +334,8 @@ async function main(): Promise<void> {
     makeEngine: (session, profileDir) =>
       // agent-browser's own Chromium: separate from the owner's Chrome, and it loads extensions.
       new AgentBrowserEngine({ allowedOrigin: "*", chromePath: "", profileDir, session }),
-    model: process.env.HELPER_MODEL?.trim() || "claude-sonnet-5-5",
+    model: process.env.HELPER_MODEL?.trim() || "claude-haiku-5-5",
+    seekModel: process.env.SEEK_MODEL?.trim() || "claude-haiku-5-5",
     screenshotDir: path.resolve(APP_ROOT, config.screenshotDir),
   });
   console.log(`Web tools (Parallel): ${webTools ? "enabled" : "disabled (no PARALLEL_API_KEY)"}; helpers: up to 4 in parallel`);
@@ -447,6 +448,14 @@ async function main(): Promise<void> {
     },
   });
   outbox.registerSender(createTerminalSender());
+  // The panel shows results on its live dashboard; its outbox messages are logged, not retried.
+  outbox.registerSender({
+    channel: "panel",
+    isConfigured: () => true,
+    sendText: async (text: string) => {
+      console.log(`[panel] ${text.length > 300 ? `${text.slice(0, 300)}…` : text}`);
+    },
+  });
   outbox.registerSender(
     createTelegramSender({
       api: telegramApi,

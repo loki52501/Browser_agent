@@ -89,6 +89,7 @@ import { formatDecision, formatSearchResults, type DecisionQuestion, type WebToo
 import type { HelperRunner } from "./helpers";
 import { MAX_HELPER_ROUNDS, orchestratorRoundNote, previousTaskContext, toolsForTurn } from "./orchestration";
 import { RUNNER_TOOLS } from "./tools";
+import { seek } from "./seek";
 import { formatSnapshotText } from "./snapshotText";
 import { clickWasCovered, resolveClickPoint, type ScreenshotStamp } from "./visualView";
 import {
@@ -2209,7 +2210,8 @@ export class TaskRunner implements Runner {
           canonical === "web_search" ||
           canonical === "web_decide" ||
           canonical === "run_helpers" ||
-          canonical === "send_message"
+          canonical === "send_message" ||
+          canonical === "seek"
         ) {
           anyBrowserProgress = true;
         }
@@ -2341,6 +2343,8 @@ export class TaskRunner implements Runner {
         return this.handleRunHelpersTool(task, control, turn, llmCallId, toolCallId, args, startMs);
       case "send_message":
         return this.handleSendMessageTool(task, turn, llmCallId, toolCallId, args, startMs);
+      case "seek":
+        return this.handleSeekTool(task, control, turn, llmCallId, toolCallId, args, startMs);
       case "finish":
         return this.handleFinishTool(
           task,
@@ -3670,6 +3674,75 @@ export class TaskRunner implements Runner {
     } catch (err) {
       return record(`${toolName} failed: ${errorText(err)}`, { error: "web_tool_failed" }, true);
     }
+  }
+
+  /**
+   * seek: the fast screen loop (small vision model) for one goal on the current page. Each
+   * click passes the lead's gate; a click that would need approval ends the loop instead.
+   */
+  private async handleSeekTool(
+    task: TaskRecord,
+    control: ActiveRunControl,
+    turn: number,
+    llmCallId: string,
+    toolCallId: string,
+    args: Record<string, unknown>,
+    startMs: number
+  ): Promise<{ isError: boolean; terminated: boolean; cancelled: boolean }> {
+    const goal = typeof args.goal === "string" ? args.goal.trim() : "";
+    let resultText: string;
+    let resultJson: Record<string, unknown>;
+    let screenshotPath: string | null = null;
+    let isError = false;
+    if (!goal) {
+      resultText = "Invalid seek arguments: give a concrete goal.";
+      resultJson = { error: "invalid_args" };
+      isError = true;
+    } else {
+      const res = await seek(
+        {
+          llm: this.llm,
+          model: process.env.SEEK_MODEL?.trim() || "claude-haiku-5-5",
+          engine: this.engine,
+          screenshotDir: this.screenshotDir ?? "screenshots",
+          shotPrefix: `${task.id}-t${turn}`,
+          gateCheck: async (step) => {
+            if (control.cancelRequested) return "the task was cancelled";
+            const url = await this.safeEngineUrl();
+            const snap = await this.getCurrentSnapshotForGate(url);
+            const signature = await this.buildSignatureForState(task, snap, url, false, 1);
+            const facts = await this.collectGateFacts(step);
+            const judged = this.gate.classifyStep(step, signature, url, facts);
+            if (judged.refused) return judged.reason;
+            if (judged.needsApproval) return `needs the owner's approval (${judged.reason}); use act for this step`;
+            return null;
+          },
+        },
+        { goal, maxMoves: typeof args.maxMoves === "number" ? args.maxMoves : undefined }
+      );
+      // The page has changed: older screenshots no longer show it.
+      this.bumpActSeq(task.id);
+      screenshotPath = res.lastScreenshotPath ?? null;
+      resultText = `seek ${res.status} after ${res.moves.length} moves (${Math.round(res.ms / 1000)} s): ${res.report}${
+        res.moves.length ? `\nMoves:\n${res.moves.map((m) => `- ${m}`).join("\n")}` : ""
+      }`;
+      resultJson = { status: res.status, report: res.report, moves: res.moves };
+      isError = res.status === "error";
+    }
+    await this.store.toolCalls.append({
+      id: toolCallId,
+      taskId: task.id,
+      llmCallId,
+      turn,
+      toolName: "seek",
+      args,
+      resultText,
+      resultJson,
+      isError,
+      screenshotPath,
+      durationMs: Date.now() - startMs,
+    });
+    return { isError, terminated: false, cancelled: false };
   }
 
   /** send_message: a message to the owner on telegram, panel or phone, through the outbox. */

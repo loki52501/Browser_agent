@@ -13,6 +13,7 @@ import type { LlmAdapter, LlmContentBlock, LlmMessage, LlmToolDefinition } from 
 import { formatSearchResults, type WebTools } from "../adapters/web/parallel";
 import type { GateFacts, PageSignature, Snapshot, Step } from "../model/types";
 import type { Gate } from "./Runner";
+import { seek } from "./seek";
 import { formatSnapshotText } from "./snapshotText";
 
 export interface HelperBrief {
@@ -49,6 +50,8 @@ export interface HelperRunnerDeps {
   /** A fresh browser for one helper: its own session name and profile folder. */
   makeEngine: (session: string, profileDir: string) => Engine;
   model?: string;
+  /** Fast vision model for seek (default claude-haiku-5-5). */
+  seekModel?: string;
   screenshotDir: string;
   budgetMs?: number;
   maxTurns?: number;
@@ -105,6 +108,17 @@ const HELPER_TOOLS: LlmToolDefinition[] = [
       type: "object",
       properties: { steps: { type: "array", minItems: 1, maxItems: 6, items: STEP_ITEM_SCHEMA } },
       required: ["steps"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "seek",
+    description:
+      "Fast find-and-click on this page: give a concrete goal ('open the seat preview for 4:45p and report free rows'); a fast vision model scrolls and clicks until it is reached. Prefer it over many act steps.",
+    inputSchema: {
+      type: "object",
+      properties: { goal: { type: "string" }, maxMoves: { type: "integer", minimum: 1, maximum: 15 } },
+      required: ["goal"],
       additionalProperties: false,
     },
   },
@@ -300,7 +314,7 @@ export class ParallelHelperRunner implements HelperRunner {
               ? HELPER_TOOLS.filter((t) => t.name === "web_search" || t.name === "report")
               : HELPER_TOOLS,
           messages,
-          effort: "medium",
+          effort: "low",
           maxTokens: 2048,
         });
         if (res.text) lastText = res.text;
@@ -355,6 +369,30 @@ export class ParallelHelperRunner implements HelperRunner {
         return b64 && !snap.hasSensitiveValue
           ? { content: [{ type: "text", text }, { type: "image", mediaType: "image/png", base64Data: b64 }] }
           : { content: text };
+      }
+      if (name === "seek") {
+        const res = await seek(
+          {
+            llm: this.deps.llm,
+            model: this.deps.seekModel ?? "claude-haiku-5-5",
+            engine,
+            screenshotDir: this.deps.screenshotDir,
+            shotPrefix: `helper-${id}-t${turn}`,
+            gateCheck: (step) => this.check(engine, step),
+          },
+          { goal: typeof args.goal === "string" ? args.goal : "", maxMoves: typeof args.maxMoves === "number" ? args.maxMoves : undefined },
+        );
+        try {
+          const url = await engine.url();
+          if (url) urls.add(url);
+        } catch {
+          /* informational */
+        }
+        progress(`seek ${res.status} in ${Math.round(res.ms / 1000)} s`);
+        return {
+          content: `seek ${res.status} after ${res.moves.length} moves: ${res.report}${res.moves.length ? `\nMoves:\n${res.moves.map((m) => `- ${m}`).join("\n")}` : ""}`,
+          ...(res.status === "error" ? { isError: true } : {}),
+        };
       }
       if (name === "web_search") {
         if (!this.deps.webTools) return { content: "web_search is not configured.", isError: true };

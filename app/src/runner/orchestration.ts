@@ -97,7 +97,7 @@ function clip(text: string, max: number): string {
 }
 
 /** Tools that touch the live browser; withheld until the agent has searched the web once. */
-const BROWSER_TOOLS: ReadonlySet<string> = new Set(["observe", "look", "act", "navigate", "run_skill", "run_helpers", "hand_off"]);
+const BROWSER_TOOLS: ReadonlySet<string> = new Set(["observe", "look", "act", "navigate", "run_skill", "run_helpers", "hand_off", "seek"]);
 
 /**
  * Web search first (owner rule): until the task has made a web_search call, the model is

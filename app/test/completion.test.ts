@@ -277,6 +277,33 @@ describe("verifyTaskCompletion (§6 two-stage completion verifier)", () => {
     expect(result).toMatchObject({ accepted: true });
   });
 
+  it("does not demand an approval when the goal only asks to send the answer to the owner", async () => {
+    const goal = "Which theater near Berkeley has the most back-row seats? Send me the answer on Telegram.";
+    const task = makeTask({
+      goal,
+      checkpoint: {
+        goal,
+        criteria: ["Identify the theater and send answer via Telegram"],
+        checked: [],
+        next: "",
+        inflightStep: null,
+        finishRejections: 0,
+      },
+    });
+    const result = await verifyTaskCompletion({
+      task,
+      claim: {
+        status: "done",
+        summary: "Regal Jack London.",
+        evidence: [{ criterion: "Identify the theater and send answer via Telegram", toolCallId: "tc-look-1", quote: "Price: $129.00" }],
+      },
+      toolCalls: [makeToolCall()],
+      approvals: [],
+      llm: new FakeLlm().queueJsonData<CompletionVerdict>({ verdict: "met", reason: "ok" }),
+    });
+    expect(result).toMatchObject({ accepted: true });
+  });
+
   it("does not demand an approval for a look-up task even when its goal mentions an order", async () => {
     const llm = new FakeLlm().queueJsonData<CompletionVerdict>({ verdict: "met", reason: "ok" });
     const task = makeTask({ goal: "Find out how to order tickets for the 8pm show", scope: "lookup" });

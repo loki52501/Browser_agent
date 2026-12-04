@@ -13,6 +13,7 @@ const TOOL_NAMES: readonly ToolName[] = [
   "web_decide",
   "run_helpers",
   "send_message",
+  "seek",
 ];
 
 /** Tools from before the primitives, mapped to the primitive that replaces them. */
