@@ -6,6 +6,8 @@ export interface AppConfig {
   panelPort: number;
   vapiPort: number;
   chromePath: string;
+  /** CDP port/URL of a running Chrome to work in (one tab per session); empty = launch our own. */
+  browserCdp?: string;
   profileDir: string;
   screenshotDir: string;
   shopCurrency: string;
@@ -106,6 +108,7 @@ export function loadConfig(
     panelPort: parsePortEnv(env, "PANEL_PORT", 4200),
     vapiPort: parsePortEnv(env, "VAPI_PORT", 4300),
     chromePath: optionalString(env, "CHROME_PATH") ?? DEFAULT_CHROME_PATH,
+    browserCdp: optionalString(env, "BROWSER_CDP"),
     profileDir: optionalString(env, "PROFILE_DIR") ?? ".profile",
     screenshotDir: optionalString(env, "SCREENSHOT_DIR") ?? "screenshots",
     shopCurrency: optionalString(env, "SHOP_CURRENCY") ?? "₹",

@@ -265,6 +265,7 @@ async function main(): Promise<void> {
     chromePath: config.chromePath,
     profileDir: path.resolve(APP_ROOT, config.profileDir),
     session: "agent-app",
+    cdp: config.browserCdp,
   });
   await engine.start();
 
@@ -331,13 +332,19 @@ async function main(): Promise<void> {
     gate,
     webTools,
     makeEngine: (session, profileDir) =>
-      // agent-browser's own Chromium: separate from the owner's Chrome, and it loads extensions.
-      new AgentBrowserEngine({ allowedOrigin: "*", chromePath: "", profileDir, session }),
+      // With BROWSER_CDP: a tab of its own in the one shared browser (shared cookies, so a bot
+      // check solved once helps every helper). Without: agent-browser's own Chromium per helper.
+      new AgentBrowserEngine({ allowedOrigin: "*", chromePath: "", profileDir, session, cdp: config.browserCdp }),
     model: process.env.HELPER_MODEL?.trim() || "claude-haiku-5-5",
     seekModel: process.env.SEEK_MODEL?.trim() || "claude-haiku-5-5",
     screenshotDir: path.resolve(APP_ROOT, config.screenshotDir),
   });
   console.log(`Web tools (Parallel): ${webTools ? "enabled" : "disabled (no PARALLEL_API_KEY)"}; helpers: up to 4 in parallel`);
+  console.log(
+    config.browserCdp
+      ? `Browser: one shared browser at CDP ${config.browserCdp}; the orchestrator and each helper work in their own tab`
+      : "Browser: agent-browser's own Chromium (one per helper)",
+  );
 
   const runner = new TaskRunner({
     store,
@@ -371,7 +378,7 @@ async function main(): Promise<void> {
     }
   });
 
-  const phoneCoordinator = new PhoneCallCoordinator({ store, runner });
+  const phoneCoordinator = new PhoneCallCoordinator({ store, runner, telegramConfigured });
 
   const approvalRouter = createApprovalRouter({ auth, store });
   const portalRouter = createPortalRouter({ handoffs, engine });

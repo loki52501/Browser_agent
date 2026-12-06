@@ -1,3 +1,5 @@
 node_modules/
 .superpowers/
 .playwright-mcp/
+.env.*
+!.env.example

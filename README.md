@@ -10,13 +10,13 @@ The app lives in [`app/`](app/). (`demo/` is an older prototype; `docs/superpowe
 |---|---|
 | **One orchestrator for every channel** | Phone (Vapi), Telegram, the web panel and the terminal all send requests to the same Claude orchestrator (`PLANNER_MODEL`, default `claude-opus-5-5` at low effort), which has every tool. |
 | **Web search first** | Every task starts with `web_search` ([Parallel](https://parallel.ai) Search API); browser tools unlock only after it. `web_decide` (Parallel Decisions API) makes web-grounded judgements (yes/no, pick one, score). |
-| **Parallel helpers (subagents)** | `run_helpers` starts 1-4 helpers at once, each in its own clean Chromium with a link the orchestrator chose from the search results. Helpers only look things up. After each round the orchestrator checks your criteria and sends helpers again for what is missing (at most 3 rounds). |
+| **Parallel helpers (subagents)** | `run_helpers` starts 1-4 helpers at once, each in its own tab of the shared browser (`BROWSER_CDP`) or its own clean Chromium, with a link the orchestrator chose from the search results. Helpers only look things up. After each round the orchestrator checks your criteria and sends helpers again for what is missing (at most 3 rounds). |
 | **Fast screen moves** | `seek` lets a small vision model (`claude-haiku-5-5`) scroll and click towards a concrete goal ("open the seat preview for 4:45p") one move at a time, without a full orchestrator turn per scroll. |
 | **Reads what text cannot show** | Pop-ups are listed first, a screenshot is attached automatically for canvases, seat maps and embedded frames, and findings seen only in a screenshot can be cited as evidence. |
 | **Safety gate** | Every click, including those made by helpers and `seek`, passes a deterministic gate. Real purchases, payments, account changes and messages need your approval (one tap, or passcode + authenticator for money). Plain "Buy tickets" links that only open showtimes, and cookie/privacy banners, are allowed. Helpers can never pass an approval. |
 | **Screen takeover** | When a CAPTCHA, login or 2FA appears, the agent pauses and sends you a one-time portal link: you see the live browser and click, type and scroll in it, then press Resume. |
 | **Memory and state** | Your goal and criteria are pinned in every model call; follow-ups in the same conversation start from the previous answer; a summary of each run is kept as advisory memory; your details (name, area, preferences) are saved when you mention them on a call. |
-| **Phone calls** | The Vapi voice assistant loads your details and recent results at the start of each call, asks for missing details, and calls you back when a long task finishes. |
+| **Phone calls** | The Vapi voice assistant ("personal agent") loads your details and recent results at the start of each call and asks for missing details. You can interrupt it at any time. When a request takes long it promises a call-back and asks if you have other questions, keeping the call open; the answer is spoken live if you are still on the line, otherwise it calls you back (leaving a voicemail if needed) and sends the full text to Telegram. Several requests on one call are queued and answered in the order asked. With several people on the call it answers only when someone says "agent", and addresses each answer to whoever asked. A security check during a call is announced at once (portal link on Telegram, open 20 minutes). |
 | **Done check** | `finish` must cite real evidence for every criterion, and an independent model checks the claim against your goal. |
 
 ## How a request flows
@@ -27,9 +27,9 @@ phone / Telegram / panel
         ▼
   Claude orchestrator ── web_search / web_decide (Parallel)
         │
-        ├── run_helpers ──► helper 1 (own Chromium) ─┐
-        │                   helper 2 (own Chromium) ─┼─► reports
-        │                   helper 3 (own Chromium) ─┘
+        ├── run_helpers ──► helper 1 (own tab) ─┐
+        │                   helper 2 (own tab) ─┼─► reports
+        │                   helper 3 (own tab) ─┘
         ├── observe / act / seek on its own browser
         │        every click ──► safety gate ──► approval (you) when needed
         │        CAPTCHA/login ──► portal link (you take over the screen)
@@ -80,6 +80,8 @@ npx -y playwright install-deps chromium
 
 Leave `CHROME_PATH` empty in `.env` on Linux: the app then uses agent-browser's Chromium.
 
+**One shared browser (optional).** To watch the agent in a browser you can see (e.g. over noVNC), start Chromium yourself with `--remote-debugging-port=9222` and set `BROWSER_CDP=9222`. The app then launches no browsers: the orchestrator and every helper each work in their own tab of that one window, sharing its cookies (a bot check solved once helps every tab). Helper tabs close when the helper finishes.
+
 ### 4. Postgres
 
 ```bash
@@ -107,6 +109,7 @@ nano .env
 | `HELPER_MODEL` / `SEEK_MODEL` | no | Helper and screen-move models (default `claude-haiku-5-5`) |
 | `PARALLEL_API_KEY` | strongly recommended | Parallel Search and Decisions; without it there is no web-search-first step |
 | `CHROME_PATH` | no | Leave empty on Linux |
+| `BROWSER_CDP` | no | CDP port/URL of a Chrome you started (e.g. `9222`): work in tabs of that one browser instead of launching Chromium |
 | `PROFILE_DIR` | no | The orchestrator's browser profile folder (default `.profile`); sites you sign into stay signed in |
 | `ALLOW_REAL_WEB` | no | `true` to browse the real web (default) |
 | `PANEL_PORT` / `VAPI_PORT` | no | 4200 (panel) and 4300 (Vapi webhook, approvals, portal) |
@@ -193,7 +196,7 @@ You should see `Web tools (Parallel): enabled`, `Panel + Approve + Portal: http:
 ### 10. Check it
 
 1. Open the panel (privately) and run: *"Which theater near Berkeley has the most back-row seats for Avengers: Doomsday this Friday? Send me the answer on Telegram."*
-2. Call your Vapi number, tell it your name and area, ask for something, hang up when it says it will call back.
+2. Call your Vapi number, tell it your name and area, ask for something. When it says it will call back, ask something else or hang up; the answer comes on the call or as a call-back.
 3. `curl -X POST $PORTAL_BASE_URL/vapi` should answer `401` (reachable; the secret is required).
 
 ## Taking over the screen (CAPTCHAs, logins, bot checks)
@@ -208,7 +211,7 @@ The link works once and expires; nothing you type there is stored by the agent. 
 
 ## Using it
 
-- **Phone:** call the Vapi number. It knows your saved details and recent results; for long tasks it calls you back.
+- **Phone:** call the Vapi number. It knows your saved details and recent results; for long tasks it promises a call-back and stays on the line for more questions. With friends on the call, say "agent" when you want it. After changing the voice prompt or settings in `app/src/channels/vapi.ts`, run `npm run vapi:sync` in `app/`.
 - **Telegram:** message the bot. Say "again" to repeat the last task, "stop" to cancel.
 - **Panel:** live steps, screenshots, timeline, approvals and the current browser screen.
 - Ask for delivery anywhere: *"…and send me the answer on Telegram."*

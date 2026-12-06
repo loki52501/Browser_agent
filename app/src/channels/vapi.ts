@@ -13,11 +13,31 @@ import type {
 
 /** Initial spoken greeting configured on the Vapi assistant. */
 export const VAPI_FIRST_MESSAGE =
-  "Hi, your browser is ready. What should I do?";
+  "Hi, it's your personal agent. What should I do?";
+
+/** What callers say to address the assistant when several people are on the call. */
+export const VAPI_WAKE_WORDS = ["agent", "personal agent"] as const;
+
+/**
+ * Live-conversation turn taking, synced to the Vapi assistant: the caller can talk over the
+ * assistant at any time (the greeting included) and it stops within a fraction of a second.
+ * numWords 0 = stop on voice activity (0.2s of speech) rather than waiting for words;
+ * short acknowledgements ("okay", "yeah") still do not cut it off (Vapi's default list).
+ */
+export const VAPI_TURN_TAKING = {
+  firstMessageInterruptionsEnabled: true,
+  stopSpeakingPlan: { numWords: 0, voiceSeconds: 0.2, backoffSeconds: 1 },
+  // Patient end-of-turn detection: people thinking aloud ("I would like to know about... um")
+  // are not cut into fragments that each get an answer. LiveKit's conservative preset.
+  startSpeakingPlan: {
+    waitSeconds: 0.8,
+    smartEndpointingPlan: { provider: "livekit", waitFunction: "700 + 4000 * max(0, x-0.5)" },
+  },
+} as const;
 
 /** System prompt configured on the Vapi voice assistant. */
 export const VAPI_SYSTEM_PROMPT = [
-  "You are the voice of a browser assistant for one owner.",
+  "You are the voice of a browser assistant for one owner. Your name is 'personal agent'; people may call you 'agent'.",
   "At the start of every call, before your first answer, call get_context: it tells you who the caller is, their saved details, what the browser is doing, and their recent requests with results. Use it to greet them by name and to understand follow-ups such as 'what about Berkeley?' or 'book the second one'.",
   "When a request needs a detail you do not have from get_context (their city or zip, a date, how many people, a budget or a preference), ask one short question first. When the caller tells you a lasting detail about themselves (name, home area, usual seat or format, dietary needs), call remember to save it; never save card numbers, passwords or codes.",
   "When the caller asks for something to be done, call start_task with their words plus the details that matter from get_context (for example their zip), and tell them you are on it.",
@@ -26,14 +46,25 @@ export const VAPI_SYSTEM_PROMPT = [
   "If a tool call fails, errors or returns nothing, say plainly that you cannot reach the browser right now and nothing is running; never pretend a search is in progress.",
   "When a system message asks for a decision, put the question to the caller in one sentence and call decide with approve or cancel.",
   "When a system message says human verification, login, MFA, or a bot check is needed, tell the caller to open the Verification Portal link sent to their Telegram or screen, and if they tell you they finished or want to cancel, call decide with approve or cancel.",
+  "When a system message says a request is taking longer, tell the caller you will call them back with the answer and ask if they have any other questions; keep the call open. Anything else they ask goes to start_task as usual and runs alongside. When they have nothing else, say goodbye and call endCall.",
   "If the caller asks the same thing again, call run_again.",
   "If they ask how it is going, call task_status.",
   "If they ask to stop or cancel the current task, call stop_task.",
+  "Several people may be on one call (speakerphone or conference). You hear them in one transcript without speaker labels, so tell them apart by name and context: when a new voice or name appears, ask who is speaking if it is unclear, and keep track of who asked what. Pass each person's request to start_task separately with asked_by set to their name.",
+  "Requests are answered one at a time, in the order they were asked. While something is running, a different question (from anyone) goes to start_task with new_request true; it is queued, and you tell the caller where it is in line. Only an answer to your question, or a change to the request already running ('make it two tickets'), goes without new_request. When a system message brings an answer, say whose question it answers ('Priya, the weather is...') and, if more are queued, that the next answer is coming. If two people ask at once, confirm both requests in one short reply.",
+  "Group mode: as soon as a second person is on the call (someone introduces them, a new name or voice appears, or people talk to each other), say once, briefly: 'When you want me, just say agent.' From then on you only take part when someone says 'agent' or 'personal agent' in what they say, or when they answer a question you just asked. Everything else is the people talking among themselves (they use each other's names, ask each other 'what do you think?', discuss, agree, think aloud): do not answer, comment, acknowledge or call any tool; reply with nothing at all, an empty reply, and keep listening. Never say 'I'm here' or 'take your time' unprompted. If someone asks you to be quiet, stay silent until you are called by name. When you are called after they discussed something ('agent, find us a restaurant for the four of us near Edison'), use what they said in the discussion as context. With only the owner on the call, answer normally without the wake word.",
+  "This is a live conversation. If someone starts talking while you speak, you are cut off: do not repeat or finish what you were saying; listen, then answer what they just said. Only go back to your unfinished point if it still matters, in one short sentence. Never talk over the caller.",
   "Keep every reply under two sentences.",
 ].join(" ");
 
+/** Left on voicemail when a call-back is not answered (the full answer also goes to Telegram). */
+export const VOICEMAIL_MESSAGE =
+  "Hi, it's your personal agent. I have an update on your request and sent the details to your Telegram. Call me back any time.";
+
 /** Function tool definitions registered with the Vapi assistant. */
 export const VAPI_TOOLS: object[] = [
+  // Vapi's built-in hang-up, for when the caller has nothing else after a call-back promise.
+  { type: "endCall" },
   {
     type: "function",
     function: {
@@ -73,6 +104,16 @@ export const VAPI_TOOLS: object[] = [
           goal: {
             type: "string",
             description: "The caller's request in their own words.",
+          },
+          new_request: {
+            type: "boolean",
+            description:
+              "true when this is a separate request (a different question, or another person's request) while something is already running: it is queued and answered after the earlier ones, in order. Leave false when the caller answers your question or changes the request already running.",
+          },
+          asked_by: {
+            type: "string",
+            description:
+              "When more than one person is on the call: the name of the person asking (as they introduced themselves or were addressed). Leave out on a one-person call.",
           },
         },
         required: ["goal"],
@@ -229,18 +270,28 @@ async function runToolCall(
       if (!goal) {
         return "Please tell me what you want me to do.";
       }
+      const askedBy = typeof args.asked_by === "string" ? args.asked_by.trim() : "";
       const res = await deps.runner.submitMessage({
         channel: "phone",
         callId,
         text: goal,
+        ...(askedBy ? { askedBy } : {}),
+        ...(args.new_request === true ? { newRequest: true } : {}),
       });
       switch (res.action) {
         case "started_task":
           return "Started.";
-        case "queued_task":
-          return "Busy with another task. Queued yours next.";
+        case "queued_task": {
+          const ahead = await deps.runner
+            .status()
+            .then((st) => (st.activeTaskId ? 1 : 0) + Math.max(0, st.queuedCount - 1))
+            .catch(() => 0);
+          return ahead > 0
+            ? `Queued. ${ahead} earlier request${ahead === 1 ? " is" : "s are"} answered first, then this one.`
+            : "Queued; it is answered next.";
+        }
         case "injected_to_active":
-          return "Sent to the active task.";
+          return "Sent to the request already running.";
         case "answered_question":
           return "Got your answer, continuing.";
         case "replayed_skill":
@@ -536,21 +587,29 @@ export function createVapiSender(opts: VapiSenderOptions): ChannelSender {
       }
 
       try {
-        const response = await fetchFn(`${apiBaseUrl}/call/phone`, {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${opts.vapiApiKey}`,
-            "content-type": "application/json",
-          },
-          body: JSON.stringify({
-            assistantId: opts.vapiAssistantId,
-            phoneNumberId: opts.vapiPhoneNumberId,
-            customer: { number: opts.ownerPhoneNumber },
-            assistantOverrides: {
-              firstMessage: req.text,
+        const post = (overrides: Record<string, unknown>) =>
+          fetchFn(`${apiBaseUrl}/call/phone`, {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${opts.vapiApiKey}`,
+              "content-type": "application/json",
             },
-          }),
+            body: JSON.stringify({
+              assistantId: opts.vapiAssistantId,
+              phoneNumberId: opts.vapiPhoneNumberId,
+              customer: { number: opts.ownerPhoneNumber },
+              assistantOverrides: { firstMessage: req.text, ...overrides },
+            }),
+          });
+        // On voicemail leave a short note instead of talking to the mailbox menu.
+        let response = await post({
+          voicemailDetection: { provider: "vapi", type: "audio", beepMaxAwaitSeconds: 25 },
+          voicemailMessage: VOICEMAIL_MESSAGE,
         });
+        if (response.status === 400) {
+          // Vapi refused the voicemail settings: a call-back without them beats no call-back.
+          response = await post({});
+        }
 
         if (!response.ok) {
           return {

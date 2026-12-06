@@ -5,6 +5,7 @@ import {
   VAPI_FIRST_MESSAGE,
   VAPI_SYSTEM_PROMPT,
   VAPI_TOOLS,
+  VAPI_TURN_TAKING,
 } from "../src/channels/vapi";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -138,6 +139,8 @@ async function main(): Promise<void> {
     // Keep long tasks alive on quiet phone lines before callback handoff/recovery.
     silenceTimeoutSeconds: 600,
     maxDurationSeconds: 3600,
+    // Live turn taking: the caller can interrupt at any time, the greeting included.
+    ...VAPI_TURN_TAKING,
     model: {
       ...existingModel,
       messages: [{ role: "system", content: VAPI_SYSTEM_PROMPT }],

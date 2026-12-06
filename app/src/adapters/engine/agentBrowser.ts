@@ -56,6 +56,12 @@ export interface AgentBrowserEngineOptions {
   chromePath: string;
   profileDir: string;
   session: string;
+  /**
+   * CDP port or URL of an already running Chrome (e.g. "9222"). When set, the session attaches
+   * to that browser and works in its own pinned tab instead of launching a Chromium:
+   * one visible browser, one tab per session. chromePath and profileDir are then unused.
+   */
+  cdp?: string;
   exec?: Exec;
 }
 
@@ -505,6 +511,7 @@ export class AgentBrowserEngine implements Engine {
   private readonly chromePath: string;
   private readonly profileDir: string;
   private readonly session: string;
+  private readonly cdp: string | undefined;
   private readonly exec: Exec;
   /**
    * Elements from the latest `snapshot -i` (taken by snapshot() or describeTarget()),
@@ -515,6 +522,8 @@ export class AgentBrowserEngine implements Engine {
   private probeGeneration = 0;
   /** Set by the first open(): only that one opens a blank tab first. */
   private openedOnce = false;
+  /** In a shared browser (cdp): a command has bound this session to a tab, to close on stop(). */
+  private boundTab = false;
 
   private clearProbeCache(): void {
     this.probeGeneration++;
@@ -526,6 +535,7 @@ export class AgentBrowserEngine implements Engine {
     this.chromePath = opts.chromePath;
     this.profileDir = opts.profileDir;
     this.session = opts.session;
+    this.cdp = opts.cdp?.trim() || undefined;
     this.exec = opts.exec ?? defaultExec;
   }
 
@@ -545,6 +555,11 @@ export class AgentBrowserEngine implements Engine {
   }
 
   private baseArgs(): string[] {
+    if (this.cdp) {
+      // Attached to the owner's running browser: this session owns one tab and never falls
+      // back to another session's tab (--pin-tab fails with tab_gone instead).
+      return ["--session", this.session, "--cdp", this.cdp, "--pin-tab"];
+    }
     const args = ["--session", this.session, "--profile", this.profileDir];
     if (this.chromePath) {
       args.push("--executable-path", this.chromePath);
@@ -557,7 +572,7 @@ export class AgentBrowserEngine implements Engine {
   private run(args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
     const key = this.session;
     const previous = sessionQueues.get(key) ?? Promise.resolve();
-    const result = previous.then(() => this.exec([...this.baseArgs(), ...args]));
+    const result = previous.then(() => this.execHealingTab(args));
     const tail = result.then(
       () => undefined,
       () => undefined,
@@ -567,6 +582,25 @@ export class AgentBrowserEngine implements Engine {
       if (sessionQueues.get(key) === tail) sessionQueues.delete(key);
     });
     return result;
+  }
+
+  /**
+   * Runs one command; in a shared browser (cdp) a closed pinned tab (someone closed it by hand)
+   * otherwise fails every later command with tab_gone for good. Bind a fresh tab and retry once.
+   */
+  private async execHealingTab(args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+    const res = await this.exec([...this.baseArgs(), ...args]);
+    // Under --pin-tab any command binds this session to a tab, not just open().
+    if (this.cdp && args[0] !== "close" && !(args[0] === "tab" && args[1] === "close")) this.boundTab = true;
+    if (!this.cdp || res.code === 0 || !/tab_gone/.test(res.stderr + res.stdout)) return res;
+    if (args[0] === "close" || (args[0] === "tab" && args[1] === "close")) return res;
+    const fresh = await this.exec([...this.baseArgs(), "tab", "new", "about:blank"]);
+    if (fresh.code !== 0) return res;
+    this.openedOnce = true;
+    this.clearProbeCache();
+    await this.exec([...this.baseArgs(), "tab", "keep", "live"]).catch(() => undefined);
+    console.warn(`[engine ${this.session}] its tab was closed; opened a new one`);
+    return this.exec([...this.baseArgs(), ...args]);
   }
 
   private async snapshotElements(): Promise<ParsedPageElement[]> {
@@ -592,10 +626,19 @@ export class AgentBrowserEngine implements Engine {
   }
 
   async start(): Promise<void> {
+    if (this.cdp) return;
     fs.mkdirSync(this.profileDir, { recursive: true });
   }
 
   async stop(): Promise<void> {
+    if (this.cdp && this.boundTab) {
+      // The browser is not ours: close only this session's tab, then detach.
+      try {
+        await this.run(["tab", "close"]);
+      } catch {
+        // Tab already gone.
+      }
+    }
     try {
       await this.run(["close"]);
     } catch {
@@ -611,6 +654,11 @@ export class AgentBrowserEngine implements Engine {
       // the first page then loads in a tab that has finished starting up.
       this.openedOnce = true;
       await this.run(["open", "about:blank"]);
+      if (this.cdp) {
+        // In a shared window only one tab is in front; Chrome throttles the rest, which would
+        // stall the helpers working in background tabs.
+        await this.run(["tab", "keep", "live"]).catch(() => undefined);
+      }
     }
     const res = await this.run(["open", url]);
     if (res.code !== 0) {

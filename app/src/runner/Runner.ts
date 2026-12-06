@@ -19,6 +19,18 @@ export interface RunnerMessageInput {
   text: string;
   callId?: string;
   receivedAt?: string;
+  /**
+   * A separate request (e.g. another person on a phone call), never a change to the running task
+   * or an answer to its question: it becomes its own task, queued first-in-first-out, so answers
+   * come back in the order the requests were made.
+   */
+  newRequest?: boolean;
+  /**
+   * Who asked, when several people share a phone call. Kept apart from `text` so commands
+   * ("stop", "again", "new conversation") are still recognised; the task sees
+   * "[Asked by NAME on the call] ...".
+   */
+  askedBy?: string;
 }
 
 /** Outcome of submitting a channel message to the runner. */

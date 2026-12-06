@@ -593,6 +593,9 @@ export function createDefaultGate(shopUrl: string): Gate {
   };
 }
 
+/** Verification Portal links from phone requests stay open at least this long (20 min). */
+const PHONE_HANDOFF_MIN_SECONDS = 20 * 60;
+
 /**
  * Core task orchestrator implementing the §6 tool loop, transactional checkpointing,
  * waiting-state management, and crash recovery.
@@ -734,10 +737,14 @@ export class TaskRunner implements Runner {
       );
 
       const trimmed = msg.text.trim();
+      // Commands are matched on the caller's own words; the task sees who asked.
+      const askedBy = msg.askedBy?.replace(/[\[\]\n]/g, " ").trim().slice(0, 60);
+      const request = askedBy ? `[Asked by ${askedBy} on the call] ${trimmed}` : trimmed;
       const active = await this.store.tasks.getActive();
 
       let targetTaskId: string | null = null;
       if (
+        !msg.newRequest &&
         !isStepCommandStop(trimmed) &&
         !isReplayCommand(trimmed) &&
         !isNewConversationCommand(trimmed) &&
@@ -754,7 +761,7 @@ export class TaskRunner implements Runner {
         channel: msg.channel,
         externalId: msg.externalId ?? null,
         role: "owner",
-        content: msg.text,
+        content: askedBy ? request : msg.text,
         createdAt: msg.receivedAt ?? now,
       });
 
@@ -823,8 +830,8 @@ export class TaskRunner implements Runner {
         };
       }
 
-      if (active && active.status === "waiting_user" && active.pendingQuestion !== null) {
-        await this.answerQuestionInternal(active.id, trimmed, true);
+      if (!msg.newRequest && active && active.status === "waiting_user" && active.pendingQuestion !== null) {
+        await this.answerQuestionInternal(active.id, request, true);
         return {
           action: "answered_question",
           taskId: active.id,
@@ -832,11 +839,11 @@ export class TaskRunner implements Runner {
         };
       }
 
-      if (active && active.status === "running") {
+      if (!msg.newRequest && active && active.status === "running") {
         const list = this.pendingSteeringByTask.get(active.id) ?? [];
-        list.push({ id: message.id, content: trimmed });
+        list.push({ id: message.id, content: request });
         this.pendingSteeringByTask.set(active.id, list);
-        void this.queueOwnerScopeUpgrade(active.id, trimmed);
+        void this.queueOwnerScopeUpgrade(active.id, request);
         return {
           action: "injected_to_active",
           taskId: active.id,
@@ -844,7 +851,10 @@ export class TaskRunner implements Runner {
         };
       }
 
-      const startRes = await this.createAndMaybeStartTask(trimmed, msg.channel, conv.id);
+      // On a live call the voice already tells the caller it is queued.
+      const startRes = await this.createAndMaybeStartTask(request, msg.channel, conv.id, {
+        quietQueue: Boolean(msg.newRequest && msg.callId),
+      });
       if (!startRes.ok) {
         return {
           action: "replied",
@@ -881,7 +891,8 @@ export class TaskRunner implements Runner {
   private async createAndMaybeStartTask(
     goal: string,
     channel: Channel,
-    conversationId: string
+    conversationId: string,
+    opts: { quietQueue?: boolean } = {}
   ): Promise<StartTaskResult> {
     const trimmed = goal.trim();
     if (trimmed.length === 0) {
@@ -901,16 +912,18 @@ export class TaskRunner implements Runner {
           status: "queued",
           checkpoint: createInitialCheckpoint(trimmed),
         });
-        await tx.outbox.enqueue({
-          taskId: task.id,
-          conversationId,
-          channel,
-          kind: "text",
-          payload: {
-            text: `Busy with another task — queued yours next: "${trimmed}".`,
-          },
-          nextAttemptAt: this.now(),
-        });
+        if (!opts.quietQueue) {
+          await tx.outbox.enqueue({
+            taskId: task.id,
+            conversationId,
+            channel,
+            kind: "text",
+            payload: {
+              text: `Busy with another task — queued yours next: "${trimmed}".`,
+            },
+            nextAttemptAt: this.now(),
+          });
+        }
         return task;
       });
       this.startScopeClassification(queued);
@@ -1708,6 +1721,12 @@ export class TaskRunner implements Runner {
 
     const promise = (async () => {
       try {
+        // A restart left the browser on an empty page: reopen the page the owner was asked to
+        // act on, so the portal shows it rather than a blank tab.
+        const pageNow = await this.safeEngineUrl();
+        if (/^https?:\/\//i.test(handoff.url) && !/^https?:\/\//i.test(pageNow)) {
+          await this.engine.open(handoff.url).catch(() => undefined);
+        }
         const outcome = await this.waitForHandoff(
           control,
           handoff.id,
@@ -4109,9 +4128,12 @@ export class TaskRunner implements Runner {
       this.getPortalBaseUrl?.() ?? "http://127.0.0.1:4300"
     ).replace(/\/+$/, "");
     const portalUrl = `${portalBase}/portal/${encodeURIComponent(rawToken)}`;
-    const expiresAt = new Date(
-      this.now().getTime() + settings.handoffTimeoutSeconds * 1000
-    );
+    // On the phone the owner may first have to finish a call, find Telegram and solve the check.
+    const handoffSeconds =
+      task.channel === "phone"
+        ? Math.max(settings.handoffTimeoutSeconds, PHONE_HANDOFF_MIN_SECONDS)
+        : settings.handoffTimeoutSeconds;
+    const expiresAt = new Date(this.now().getTime() + handoffSeconds * 1000);
 
     const handoff = await this.store.transaction(async (tx) => {
       const created = await tx.handoffs.create({

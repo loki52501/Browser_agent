@@ -19,6 +19,7 @@ import {
   VAPI_FIRST_MESSAGE,
   VAPI_SYSTEM_PROMPT,
   VAPI_TOOLS,
+  VAPI_TURN_TAKING,
   createVapiRouter,
   createVapiSender,
   handleVapiWebhook,
@@ -498,12 +499,63 @@ describe("terminal channel", () => {
 });
 
 describe("vapi channel", () => {
-  it("exports prompt and all 7 Vapi tool definitions", () => {
+  it("exports prompt and all 8 Vapi tool definitions (7 functions + endCall)", () => {
     expect(VAPI_FIRST_MESSAGE).toBe(
-      "Hi, your browser is ready. What should I do?"
+      "Hi, it's your personal agent. What should I do?"
     );
+    expect(VAPI_SYSTEM_PROMPT).toContain("just say agent");
     expect(VAPI_SYSTEM_PROMPT).toContain("stop_task");
-    expect(VAPI_TOOLS).toHaveLength(7);
+    expect(VAPI_TOOLS).toHaveLength(8);
+    expect(VAPI_TOOLS).toContainEqual({ type: "endCall" });
+    expect(VAPI_TURN_TAKING.firstMessageInterruptionsEnabled).toBe(true);
+    expect(VAPI_TURN_TAKING.stopSpeakingPlan.numWords).toBe(0);
+    expect(VAPI_SYSTEM_PROMPT).toContain("live conversation");
+  });
+
+  it("tags a request with who asked when several people are on one call", async () => {
+    const { runner, mocks } = createFakeRunner();
+    await handleVapiWebhook(
+      {
+        message: {
+          type: "tool-calls",
+          call: { id: "call-2" },
+          toolCallList: [
+            { id: "a", function: { name: "start_task", arguments: { goal: "weather in Edison", asked_by: "Priya" } } },
+            { id: "b", function: { name: "start_task", arguments: { goal: "movies tonight", asked_by: "  " } } },
+          ],
+        },
+      },
+      "s3cret",
+      { secret: "s3cret", runner }
+    );
+    expect(mocks.submitMessage).toHaveBeenNthCalledWith(1, {
+      channel: "phone",
+      callId: "call-2",
+      text: "weather in Edison",
+      askedBy: "Priya",
+    });
+    expect(mocks.submitMessage).toHaveBeenNthCalledWith(2, { channel: "phone", callId: "call-2", text: "movies tonight" });
+
+    mocks.submitMessage.mockResolvedValueOnce({ action: "queued_task", taskId: "t2", conversationId: "c" });
+    mocks.status.mockResolvedValueOnce({
+      activeTaskId: "t1", status: "running", goal: "x", channel: "phone", queuedCount: 2,
+      pendingApprovalId: null, pendingHandoffId: null, pendingQuestion: null,
+    });
+    const queued = await handleVapiWebhook(
+      {
+        message: {
+          type: "tool-calls",
+          call: { id: "call-2" },
+          toolCallList: [{ id: "c", function: { name: "start_task", arguments: { goal: "parking", new_request: true } } }],
+        },
+      },
+      "s3cret",
+      { secret: "s3cret", runner }
+    );
+    expect(mocks.submitMessage).toHaveBeenLastCalledWith({ channel: "phone", callId: "call-2", text: "parking", newRequest: true });
+    expect(JSON.stringify(queued)).toContain("2 earlier requests are answered first");
+    expect(VAPI_SYSTEM_PROMPT).toContain("talking among themselves");
+    expect(VAPI_SYSTEM_PROMPT).toContain("asked_by");
   });
 
   it("handles tool-calls, status-update, end-of-call-report, and auth in handleVapiWebhook", async () => {

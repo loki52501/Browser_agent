@@ -52,7 +52,7 @@ describe("phone context", () => {
   });
 
   it("offers get_context and remember to the voice assistant and tells it to load context first", () => {
-    const names = (VAPI_TOOLS as Array<{ function: { name: string } }>).map((t) => t.function.name);
+    const names = (VAPI_TOOLS as Array<{ function?: { name: string } }>).map((t) => t.function?.name);
     expect(names).toEqual(expect.arrayContaining(["get_context", "remember", "start_task"]));
     expect(VAPI_SYSTEM_PROMPT).toContain("call get_context");
   });
