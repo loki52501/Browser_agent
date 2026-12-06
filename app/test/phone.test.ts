@@ -693,7 +693,8 @@ describe("§11 phone call-back and live call coordination", () => {
     await runner.waitForIdle();
     await coordinator.waitForPending();
 
-    const t0 = new Date("2026-12-02T10:00:00.000Z");
+    // Rows are due at the real clock's "now": dispatch from there, not a fixed date.
+    const t0 = new Date(Date.now() + 1);
     // Attempt 1 fails -> stays pending for 1 retry, no Telegram yet.
     expect(await outbox.dispatchOnce(t0)).toBe(0);
     expect(outboundAttempts).toBe(1);
