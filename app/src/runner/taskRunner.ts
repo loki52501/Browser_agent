@@ -1708,6 +1708,12 @@ export class TaskRunner implements Runner {
 
     const promise = (async () => {
       try {
+        // A restart left the browser on an empty page: reopen the page the owner was asked to
+        // act on, so the portal shows it rather than a blank tab.
+        const pageNow = await this.safeEngineUrl();
+        if (/^https?:\/\//i.test(handoff.url) && !/^https?:\/\//i.test(pageNow)) {
+          await this.engine.open(handoff.url).catch(() => undefined);
+        }
         const outcome = await this.waitForHandoff(
           control,
           handoff.id,
