@@ -14,6 +14,7 @@ import { formatSearchResults, type WebTools } from "../adapters/web/parallel";
 import type { GateFacts, PageSignature, Snapshot, Step } from "../model/types";
 import type { Gate } from "./Runner";
 import { isConsentDismissal } from "./consent";
+import type { MemoryGuard } from "./memoryGuard";
 import { seek } from "./seek";
 import { formatSnapshotText } from "./snapshotText";
 
@@ -48,8 +49,10 @@ export interface HelperRunnerDeps {
   llm: LlmAdapter;
   gate: Gate;
   webTools: WebTools | null;
-  /** A fresh browser for one helper: its own session name and profile folder. */
-  makeEngine: (session: string, profileDir: string) => Engine;
+  /** A fresh browser for one helper: its own session name and profile folder; its tab joins `tabGroup`. */
+  makeEngine: (session: string, profileDir: string, tabGroup: string) => Engine;
+  /** Admits each helper's tab only when it fits in free memory. */
+  memory?: MemoryGuard;
   model?: string;
   /** Fast vision model for seek (default claude-haiku-5-5). */
   seekModel?: string;
@@ -244,9 +247,6 @@ export class ParallelHelperRunner implements HelperRunner {
   private async runOne(input: HelperRunInput, brief: HelperBrief, n: number): Promise<HelperReport> {
     const started = Date.now();
     const id = `${input.taskId.slice(0, 8)}-${++this.seq}`;
-    const session = `helper-${id}`;
-    const profileDir = fs.mkdtempSync(path.join(this.tmpRoot, `agent-helper-${id}-`));
-    const engine = this.deps.makeEngine(session, profileDir);
     const urls = new Set<string>();
     let turns = 0;
     const progress = (line: string) => input.onProgress?.(`helper ${n}: ${line}`);
@@ -257,6 +257,15 @@ export class ParallelHelperRunner implements HelperRunner {
       turns,
       urls: [...urls],
     });
+    const memory = this.deps.memory;
+    if (memory && !(await memory.admitTab(input.isCancelled))) {
+      if (input.isCancelled?.()) return finish("cancelled", "Cancelled by the lead.");
+      progress(`not started: only ${memory.freeMb()} MB of memory free`);
+      return finish("blocked", `Not started: the server is low on memory (${memory.freeMb()} MB free). Run fewer helpers at once.`);
+    }
+    const session = `helper-${id}`;
+    const profileDir = fs.mkdtempSync(path.join(this.tmpRoot, `agent-helper-${id}-`));
+    const engine = this.deps.makeEngine(session, profileDir, `task ${input.taskId.slice(0, 8)}`);
 
     try {
       await engine.start();
@@ -294,6 +303,10 @@ export class ParallelHelperRunner implements HelperRunner {
       let searched = false;
       while (turns < this.maxTurns) {
         if (input.isCancelled?.()) return finish("cancelled", "Cancelled by the lead.");
+        if (memory?.isLow()) {
+          progress(`stopped: only ${memory.freeMb()} MB of memory free`);
+          return finish("blocked", `Stopped early: the server ran low on memory.${lastText ? ` Last note: ${lastText}` : ""}`);
+        }
         const left = this.budgetMs - (Date.now() - started);
         if (left <= 0) break;
         turns++;

@@ -48,6 +48,7 @@ import {
   type ViewFacts,
 } from "./pageView";
 import { parseSnapshot, resolveStep, type ParsedPageElement } from "./snapshotParser";
+import { cdpTabGroups, type JoinTabGroup } from "./tabGroups";
 
 export type Exec = (args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>;
 
@@ -62,6 +63,9 @@ export interface AgentBrowserEngineOptions {
    * one visible browser, one tab per session. chromePath and profileDir are then unused.
    */
   cdp?: string;
+  /** With cdp: the Chrome tab group this session's tab joins (one group per agent), e.g. "lead". */
+  tabGroup?: string;
+  joinTabGroup?: JoinTabGroup;
   exec?: Exec;
 }
 
@@ -512,6 +516,7 @@ export class AgentBrowserEngine implements Engine {
   private readonly profileDir: string;
   private readonly session: string;
   private readonly cdp: string | undefined;
+  private readonly tabGroup: { title: string; join: JoinTabGroup } | undefined;
   private readonly exec: Exec;
   /**
    * Elements from the latest `snapshot -i` (taken by snapshot() or describeTarget()),
@@ -536,6 +541,8 @@ export class AgentBrowserEngine implements Engine {
     this.profileDir = opts.profileDir;
     this.session = opts.session;
     this.cdp = opts.cdp?.trim() || undefined;
+    this.tabGroup =
+      this.cdp && opts.tabGroup ? { title: opts.tabGroup, join: opts.joinTabGroup ?? cdpTabGroups(this.cdp) } : undefined;
     this.exec = opts.exec ?? defaultExec;
   }
 
@@ -594,13 +601,31 @@ export class AgentBrowserEngine implements Engine {
     if (this.cdp && args[0] !== "close" && !(args[0] === "tab" && args[1] === "close")) this.boundTab = true;
     if (!this.cdp || res.code === 0 || !/tab_gone/.test(res.stderr + res.stdout)) return res;
     if (args[0] === "close" || (args[0] === "tab" && args[1] === "close")) return res;
-    const fresh = await this.exec([...this.baseArgs(), "tab", "new", "about:blank"]);
+    const fresh = await this.exec([...this.baseArgs(), "tab", "new", "about:blank", ...this.jsonIfGrouped()]);
     if (fresh.code !== 0) return res;
+    await this.joinGroup(fresh.stdout);
     this.openedOnce = true;
     this.clearProbeCache();
     await this.exec([...this.baseArgs(), "tab", "keep", "live"]).catch(() => undefined);
     console.warn(`[engine ${this.session}] its tab was closed; opened a new one`);
     return this.exec([...this.baseArgs(), ...args]);
+  }
+
+  /** Asks for --json output where the tab's targetId is needed to put the tab in its group. */
+  private jsonIfGrouped(): string[] {
+    return this.tabGroup ? ["--json"] : [];
+  }
+
+  /** Puts the tab that a `--json` command just bound into this session's tab group. */
+  private async joinGroup(jsonStdout: string): Promise<void> {
+    if (!this.tabGroup) return;
+    let targetId: unknown;
+    try {
+      targetId = JSON.parse(jsonStdout)?.data?.targetId;
+    } catch {
+      return;
+    }
+    if (typeof targetId === "string") await this.tabGroup.join(targetId, this.tabGroup.title);
   }
 
   private async snapshotElements(): Promise<ParsedPageElement[]> {
@@ -653,7 +678,8 @@ export class AgentBrowserEngine implements Engine {
       // A new session opens a blank tab first, then the address (interaction know-how, idea 11):
       // the first page then loads in a tab that has finished starting up.
       this.openedOnce = true;
-      await this.run(["open", "about:blank"]);
+      const blank = await this.run(["open", "about:blank", ...this.jsonIfGrouped()]);
+      await this.joinGroup(blank.stdout);
       if (this.cdp) {
         // In a shared window only one tab is in front; Chrome throttles the rest, which would
         // stall the helpers working in background tabs.
