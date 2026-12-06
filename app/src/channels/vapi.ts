@@ -30,6 +30,7 @@ export const VAPI_SYSTEM_PROMPT = [
   "If the caller asks the same thing again, call run_again.",
   "If they ask how it is going, call task_status.",
   "If they ask to stop or cancel the current task, call stop_task.",
+  "Several people may be on one call (speakerphone or conference). You hear them in one transcript without speaker labels, so tell them apart by name and context: when a new voice or name appears, ask who is speaking if it is unclear, and keep track of who asked what. Pass each person's request to start_task separately with asked_by set to their name; requests from different people run alongside each other. When a system message brings an answer, say whose question it answers ('Priya, the weather is...'). If two people ask at once, confirm both requests in one short reply. When the people are talking to each other rather than to you, do not interrupt: stay silent until someone addresses you or asks you something.",
   "Keep every reply under two sentences.",
 ].join(" ");
 
@@ -76,6 +77,11 @@ export const VAPI_TOOLS: object[] = [
           goal: {
             type: "string",
             description: "The caller's request in their own words.",
+          },
+          asked_by: {
+            type: "string",
+            description:
+              "When more than one person is on the call: the name of the person asking (as they introduced themselves or were addressed). Leave out on a one-person call.",
           },
         },
         required: ["goal"],
@@ -232,10 +238,11 @@ async function runToolCall(
       if (!goal) {
         return "Please tell me what you want me to do.";
       }
+      const askedBy = typeof args.asked_by === "string" ? args.asked_by.replace(/[\[\]\n]/g, " ").trim().slice(0, 60) : "";
       const res = await deps.runner.submitMessage({
         channel: "phone",
         callId,
-        text: goal,
+        text: askedBy ? `[Asked by ${askedBy} on the call] ${goal}` : goal,
       });
       switch (res.action) {
         case "started_task":

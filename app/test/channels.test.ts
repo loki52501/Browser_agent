@@ -507,6 +507,31 @@ describe("vapi channel", () => {
     expect(VAPI_TOOLS).toContainEqual({ type: "endCall" });
   });
 
+  it("tags a request with who asked when several people are on one call", async () => {
+    const { runner, mocks } = createFakeRunner();
+    await handleVapiWebhook(
+      {
+        message: {
+          type: "tool-calls",
+          call: { id: "call-2" },
+          toolCallList: [
+            { id: "a", function: { name: "start_task", arguments: { goal: "weather in Edison", asked_by: "Priya" } } },
+            { id: "b", function: { name: "start_task", arguments: { goal: "movies tonight", asked_by: "  " } } },
+          ],
+        },
+      },
+      "s3cret",
+      { secret: "s3cret", runner }
+    );
+    expect(mocks.submitMessage).toHaveBeenNthCalledWith(1, {
+      channel: "phone",
+      callId: "call-2",
+      text: "[Asked by Priya on the call] weather in Edison",
+    });
+    expect(mocks.submitMessage).toHaveBeenNthCalledWith(2, { channel: "phone", callId: "call-2", text: "movies tonight" });
+    expect(VAPI_SYSTEM_PROMPT).toContain("asked_by");
+  });
+
   it("handles tool-calls, status-update, end-of-call-report, and auth in handleVapiWebhook", async () => {
     const { runner, mocks } = createFakeRunner();
     const callEvents: VapiCallEvent[] = [];

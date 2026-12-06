@@ -80,7 +80,7 @@ function formatFinishedSpeech(
       : event.status === "cancelled"
         ? "The task was cancelled."
         : `The task ended (${event.status}).`;
-  return `${prefix} Tell the caller concisely: ${event.summary}`;
+  return `${prefix} Tell the caller concisely (if several people are on the call, address the person or people who asked, by name): ${event.summary}`;
 }
 
 function formatApprovalSpeech(
