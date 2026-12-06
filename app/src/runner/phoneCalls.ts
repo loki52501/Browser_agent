@@ -446,7 +446,8 @@ export class PhoneCallCoordinator {
   private async enqueuePhoneCallback(
     taskId: string,
     conversationId: string | null,
-    payload: Record<string, unknown>
+    payload: Record<string, unknown>,
+    telegramFallback = true
   ): Promise<void> {
     await this.store.outbox.enqueue({
       taskId,
@@ -457,7 +458,7 @@ export class PhoneCallCoordinator {
       payload: {
         ...payload,
         taskId,
-        fallbackChannel: "telegram",
+        ...(telegramFallback ? { fallbackChannel: "telegram" } : {}),
       },
       nextAttemptAt: this.now(),
     });
@@ -489,10 +490,14 @@ export class PhoneCallCoordinator {
       }
     }
 
-    await this.enqueuePhoneCallback(event.taskId, conversationId, {
-      text: speakableSummary(event.summary),
-      status: event.status,
-    });
+    // No Telegram fallback: the full answer goes to Telegram right below, so a failed
+    // call-back must not send it a second time.
+    await this.enqueuePhoneCallback(
+      event.taskId,
+      conversationId,
+      { text: speakableSummary(event.summary), status: event.status },
+      false
+    );
     // The full answer in writing too: a call-back can land on voicemail.
     await this.store.outbox.enqueue({
       taskId: event.taskId,

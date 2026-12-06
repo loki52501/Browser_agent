@@ -345,7 +345,9 @@ describe("§11 phone call-back and live call coordination", () => {
     const callbackRow = outboxRows.find((r) => r.kind === "callback");
     expect(callbackRow).toBeDefined();
     expect(callbackRow?.maxAttempts).toBe(2);
-    expect(callbackRow?.payload.fallbackChannel).toBe("telegram");
+    // The full answer goes to Telegram once, so the call-back has no Telegram fallback.
+    expect(callbackRow?.payload.fallbackChannel).toBeUndefined();
+    expect(outboxRows.filter((r) => r.channel === "telegram" && r.kind === "text")).toHaveLength(1);
 
     const sentCount = await outbox.dispatchOnce();
     expect(sentCount).toBe(1);
@@ -606,7 +608,7 @@ describe("§11 phone call-back and live call coordination", () => {
     expect(cb?.payload.text).toBe(HANDOFF_CALLBACK_TEXT);
   });
 
-  it("retries unanswered outbound callback once (maxAttempts=2) and then falls back to Telegram", async () => {
+  it("retries an unanswered call-back once (maxAttempts=2) and sends the answer to Telegram exactly once", async () => {
     const store = new FakeStore();
     const shopUrl = "http://127.0.0.1:4100";
     const engine = new FakeEngine({
@@ -695,10 +697,13 @@ describe("§11 phone call-back and live call coordination", () => {
 
     // Rows are due at the real clock's "now": dispatch from there, not a fixed date.
     const t0 = new Date(Date.now() + 1);
-    // Attempt 1 fails -> stays pending for 1 retry, no Telegram yet.
-    expect(await outbox.dispatchOnce(t0)).toBe(0);
+    // Attempt 1: the call-back fails and stays pending for 1 retry; the full answer reaches
+    // Telegram at once (it is always sent in writing when the answer comes as a call-back).
+    expect(await outbox.dispatchOnce(t0)).toBe(1);
     expect(outboundAttempts).toBe(1);
-    expect(tgApi.sent).toHaveLength(0);
+    expect(tgApi.sent).toEqual([
+      { chatId: "tg-owner", text: "Your cricket bat order summary is ready.", buttons: undefined },
+    ]);
 
     let rows = await store.outbox.listByTask(taskId);
     const cbAfterFirst = rows.find((r) => r.kind === "callback");
@@ -706,7 +711,7 @@ describe("§11 phone call-back and live call coordination", () => {
     expect(cbAfterFirst?.attempts).toBe(1);
     expect(cbAfterFirst?.maxAttempts).toBe(2);
 
-    // Attempt 2 fails -> exhausted (maxAttempts=2), marks failed and enqueues Telegram fallback.
+    // Attempt 2 fails -> exhausted (maxAttempts=2), marked failed.
     const t1 = new Date(t0.getTime() + 500);
     expect(await outbox.dispatchOnce(t1)).toBe(0);
     expect(outboundAttempts).toBe(2);
@@ -716,20 +721,9 @@ describe("§11 phone call-back and live call coordination", () => {
     expect(cbAfterSecond?.status).toBe("failed");
     expect(cbAfterSecond?.attempts).toBe(2);
 
-    const tgFallbackRow = rows.find(
-      (r) => r.channel === "telegram" && r.kind === "text"
-    );
-    expect(tgFallbackRow).toBeDefined();
-
-    // Next dispatch sends the Telegram fallback message.
-    const t2 = new Date(t1.getTime() + 100);
-    expect(await outbox.dispatchOnce(t2)).toBe(1);
+    // The owner already has the answer on Telegram: no second copy as a fallback.
+    expect(await outbox.dispatchOnce(new Date(t1.getTime() + 60_000))).toBe(0);
     expect(tgApi.sent).toHaveLength(1);
-    expect(tgApi.sent[0]).toEqual({
-      chatId: "tg-owner",
-      text: "Your cricket bat order summary is ready.",
-      buttons: undefined,
-    });
   });
 
   it("does not cancel a running task when call drops mid-task, persists endedReason & transcript, and calls back", async () => {
