@@ -19,6 +19,7 @@ import {
   VAPI_FIRST_MESSAGE,
   VAPI_SYSTEM_PROMPT,
   VAPI_TOOLS,
+  VAPI_TURN_TAKING,
   createVapiRouter,
   createVapiSender,
   handleVapiWebhook,
@@ -505,6 +506,9 @@ describe("vapi channel", () => {
     expect(VAPI_SYSTEM_PROMPT).toContain("stop_task");
     expect(VAPI_TOOLS).toHaveLength(8);
     expect(VAPI_TOOLS).toContainEqual({ type: "endCall" });
+    expect(VAPI_TURN_TAKING.firstMessageInterruptionsEnabled).toBe(true);
+    expect(VAPI_TURN_TAKING.stopSpeakingPlan.numWords).toBe(0);
+    expect(VAPI_SYSTEM_PROMPT).toContain("live conversation");
   });
 
   it("tags a request with who asked when several people are on one call", async () => {

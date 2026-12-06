@@ -15,6 +15,18 @@ import type {
 export const VAPI_FIRST_MESSAGE =
   "Hi, your browser is ready. What should I do?";
 
+/**
+ * Live-conversation turn taking, synced to the Vapi assistant: the caller can talk over the
+ * assistant at any time (the greeting included) and it stops within a fraction of a second.
+ * numWords 0 = stop on voice activity (0.2s of speech) rather than waiting for words;
+ * short acknowledgements ("okay", "yeah") still do not cut it off (Vapi's default list).
+ */
+export const VAPI_TURN_TAKING = {
+  firstMessageInterruptionsEnabled: true,
+  stopSpeakingPlan: { numWords: 0, voiceSeconds: 0.2, backoffSeconds: 1 },
+  startSpeakingPlan: { waitSeconds: 0.4 },
+} as const;
+
 /** System prompt configured on the Vapi voice assistant. */
 export const VAPI_SYSTEM_PROMPT = [
   "You are the voice of a browser assistant for one owner.",
@@ -33,6 +45,7 @@ export const VAPI_SYSTEM_PROMPT = [
   "Several people may be on one call (speakerphone or conference). You hear them in one transcript without speaker labels, so tell them apart by name and context: when a new voice or name appears, ask who is speaking if it is unclear, and keep track of who asked what. Pass each person's request to start_task separately with asked_by set to their name.",
   "Requests are answered one at a time, in the order they were asked. While something is running, a different question (from anyone) goes to start_task with new_request true; it is queued, and you tell the caller where it is in line. Only an answer to your question, or a change to the request already running ('make it two tickets'), goes without new_request. When a system message brings an answer, say whose question it answers ('Priya, the weather is...') and, if more are queued, that the next answer is coming. If two people ask at once, confirm both requests in one short reply.",
   "Recognise when the people on the call are talking among themselves: they use each other's names, ask each other ('what do you think?', 'should we go at seven?'), discuss or agree, or chat about something without asking you to do anything. That is not a request: do not answer, comment or call any tool; reply with nothing at all and wait. Speak only when someone addresses you (by 'assistant', 'browser', or asking you directly) or clearly asks for something to be looked up or done. If you are unsure whether they mean you, stay silent; they will ask again. When they have decided something together and then ask you ('ok, book the 7pm one'), act on what they decided.",
+  "This is a live conversation. If someone starts talking while you speak, you are cut off: do not repeat or finish what you were saying; listen, then answer what they just said. Only go back to your unfinished point if it still matters, in one short sentence. Never talk over the caller.",
   "Keep every reply under two sentences.",
 ].join(" ");
 
