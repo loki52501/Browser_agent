@@ -74,17 +74,34 @@ async function defaultPostControl(
   }
 }
 
+/**
+ * A result as it should be heard: without the checker's "Unconfirmed:" label, its
+ * "(Not confirmed: ...)" note or markdown. The full text still goes to Telegram.
+ */
+export function speakableSummary(summary: string): string {
+  return summary
+    .replace(/^\s*Unconfirmed:\s*/i, "")
+    .replace(/\s*\(Not confirmed:[\s\S]*\)\s*$/i, "")
+    .replace(/\*\*|__|`/g, "")
+    .replace(/^\s*[-*]\s+/gm, "")
+    .trim();
+}
+
 function formatFinishedSpeech(
   event: Extract<TaskEvent, { type: "task-finished" }>
 ): string {
   const prefix =
-    event.status === "done"
-      ? "The task is finished."
+    event.status === "done" || event.status === "unconfirmed"
+      ? "The answer is ready."
       : event.status === "cancelled"
-        ? "The task was cancelled."
-        : `The task ended (${event.status}).`;
-  return `${prefix} Tell the caller concisely (if several people are on the call, address the person or people who asked, by name): ${event.summary}`;
+        ? "The request was cancelled."
+        : "The request could not be completed.";
+  return `${prefix} Tell the caller in plain, natural words, without reading out labels or caveats (if several people are on the call, address the person or people who asked, by name): ${speakableSummary(event.summary)}`;
 }
+
+/** Spoken on a call-back when a site needs the owner to pass a security check. */
+export const HANDOFF_CALLBACK_TEXT =
+  "Hi, it's your personal agent. A website needs you to pass a quick security check before I can finish your request. I've sent the Verification Portal link to your Telegram: open it, solve the check, then tap Resume or tell me you're done.";
 
 function formatApprovalSpeech(
   event: Extract<TaskEvent, { type: "approval-requested" }>
@@ -473,8 +490,17 @@ export class PhoneCallCoordinator {
     }
 
     await this.enqueuePhoneCallback(event.taskId, conversationId, {
-      text: event.summary,
+      text: speakableSummary(event.summary),
       status: event.status,
+    });
+    // The full answer in writing too: a call-back can land on voicemail.
+    await this.store.outbox.enqueue({
+      taskId: event.taskId,
+      conversationId,
+      channel: "telegram",
+      kind: "text",
+      payload: { text: event.summary },
+      nextAttemptAt: this.now(),
     });
   }
 
@@ -536,7 +562,7 @@ export class PhoneCallCoordinator {
   private async handlePhoneHandoffRequested(
     event: Extract<TaskEvent, { type: "handoff-requested" }>
   ): Promise<void> {
-    const { tracked, controlUrl, isLive } =
+    const { tracked, controlUrl, conversationId, isLive } =
       await this.resolveLiveCallForTask(event.taskId);
 
     await this.markPendingPhoneOutboxSent(event.taskId, ["handoff_request"]);
@@ -547,15 +573,22 @@ export class PhoneCallCoordinator {
           type: "add-message",
           message: {
             role: "system",
-            content: `Human verification is required: ${event.reason}. Tell the caller that a Verification Portal link was sent to their Telegram.`,
+            content: `A website needs the caller to pass a security check (${event.reason}). Tell them right away, even if you are in the middle of something else: the Verification Portal link is on their Telegram; they open it, solve the check, then tap Resume or tell you they're done (then call decide with approve).`,
           },
           triggerResponseEnabled: true,
         });
+        return;
       } catch {
         if (tracked) {
           tracked.ended = true;
         }
       }
     }
+
+    // Nobody is on the line: call the owner, or the check expires unseen.
+    await this.enqueuePhoneCallback(event.taskId, conversationId, {
+      text: HANDOFF_CALLBACK_TEXT,
+      kind: "handoff",
+    });
   }
 }

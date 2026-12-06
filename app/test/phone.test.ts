@@ -5,7 +5,9 @@ import { createTelegramSender, type TelegramApi } from "../src/channels/telegram
 import { createVapiSender } from "../src/channels/vapi";
 import { OutboxWorker } from "../src/runner/outbox";
 import {
+  HANDOFF_CALLBACK_TEXT,
   PhoneCallCoordinator,
+  speakableSummary,
   type VapiControlPayload,
 } from "../src/runner/phoneCalls";
 import { TaskRunner } from "../src/runner/taskRunner";
@@ -567,6 +569,41 @@ describe("§11 phone call-back and live call coordination", () => {
     const res = await runner.submitMessage({ channel: "phone", callId: "c", text: "what's the weather", newRequest: true });
     expect(res.action).toBe("queued_task");
     expect((await store.tasks.get(task.id))?.pendingQuestion).toBe("Which showtime?");
+  });
+
+  it("speaks results without the checker's labels and caveats", () => {
+    expect(
+      speakableSummary("Unconfirmed: **Ramayana** is at AMC Menlo Park 12. (Not confirmed: no final page view.)")
+    ).toBe("Ramayana is at AMC Menlo Park 12.");
+    expect(speakableSummary("Done: 56°F and clear.")).toBe("Done: 56°F and clear.");
+  });
+
+  it("calls the owner when a site needs a security check and nobody is on the line", async () => {
+    const store = new FakeStore();
+    const runner = new TaskRunner({
+      store,
+      engine: new FakeEngine({ initialUrl: "http://127.0.0.1:4100/", pages: {} }),
+      llm: new FakeLlm(),
+      shopUrl: "http://127.0.0.1:4100",
+      allowRealWeb: false,
+    });
+    const coordinator = new PhoneCallCoordinator({ store, runner, thresholdMs: 60_000, postControl: async () => {} });
+    disposers.push(() => coordinator.dispose());
+    const conv = await store.conversations.getOrCreateActive("phone", 12, new Date());
+    const task = await store.tasks.create({
+      conversationId: conv.id, channel: "phone", mode: "ai", goal: "tickets", status: "running",
+      checkpoint: { goal: "tickets" } as never,
+    });
+    await coordinator.attachTaskToCall(task.id, "call-gone", conv.id);
+    await coordinator.handleCallEvent({ kind: "status-update", callId: "call-gone", status: "ended" });
+    (runner as unknown as { emit(e: unknown): void }).emit({
+      type: "handoff-requested", taskId: task.id, handoffId: "h1", reason: "Cloudflare check",
+      url: "https://x", portalUrl: "https://p", channel: "phone", at: Date.now(),
+    });
+    await coordinator.waitForPending();
+    const rows = await store.outbox.listByTask(task.id);
+    const cb = rows.find((r) => r.kind === "callback");
+    expect(cb?.payload.text).toBe(HANDOFF_CALLBACK_TEXT);
   });
 
   it("retries unanswered outbound callback once (maxAttempts=2) and then falls back to Telegram", async () => {

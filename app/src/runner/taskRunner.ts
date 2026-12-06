@@ -597,6 +597,9 @@ export function createDefaultGate(shopUrl: string): Gate {
  * Core task orchestrator implementing the §6 tool loop, transactional checkpointing,
  * waiting-state management, and crash recovery.
  */
+/** Verification Portal links from phone requests stay open at least this long (20 min). */
+const PHONE_HANDOFF_MIN_SECONDS = 20 * 60;
+
 export class TaskRunner implements Runner {
   private readonly store: Store;
   private readonly engine: Engine;
@@ -4122,9 +4125,12 @@ export class TaskRunner implements Runner {
       this.getPortalBaseUrl?.() ?? "http://127.0.0.1:4300"
     ).replace(/\/+$/, "");
     const portalUrl = `${portalBase}/portal/${encodeURIComponent(rawToken)}`;
-    const expiresAt = new Date(
-      this.now().getTime() + settings.handoffTimeoutSeconds * 1000
-    );
+    // On the phone the owner may first have to finish a call, find Telegram and solve the check.
+    const handoffSeconds =
+      task.channel === "phone"
+        ? Math.max(settings.handoffTimeoutSeconds, PHONE_HANDOFF_MIN_SECONDS)
+        : settings.handoffTimeoutSeconds;
+    const expiresAt = new Date(this.now().getTime() + handoffSeconds * 1000);
 
     const handoff = await this.store.transaction(async (tx) => {
       const created = await tx.handoffs.create({
