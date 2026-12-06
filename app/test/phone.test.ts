@@ -470,6 +470,105 @@ describe("§11 phone call-back and live call coordination", () => {
     expect((await store.outbox.listByTask(taskId)).some((r) => r.kind === "callback")).toBe(false);
   });
 
+  it("queues a second request on the call and answers both in the order asked", async () => {
+    const store = new FakeStore();
+    const shopUrl = "http://127.0.0.1:4100";
+    const stepStarted = createDeferred<void>();
+    const releaseStep = createDeferred<void>();
+    const engine = new FakeEngine({
+      initialUrl: `${shopUrl}/`,
+      pages: {
+        "/": {
+          title: "Cricket Shop",
+          elements: [{ ref: "e1", role: "button", name: "Search" }],
+          pageText: "Grade-A Bat — ₹18,500",
+        },
+      },
+      stepHandler: async (step) => {
+        stepStarted.resolve();
+        await releaseStep.promise;
+        return { step, ok: true, status: "ok", ms: 5 };
+      },
+    });
+    const llm = new FakeLlm();
+    llm.queueToolCall("act", { steps: [{ action: "click", role: "button", name: "Search" }] });
+    queueSimpleLookAndFinish(llm, "Priya: the bat costs ₹18,500.", "Grade-A Bat — ₹18,500");
+    queueSimpleLookAndFinish(llm, "Raj: the shop is open.", "Grade-A Bat — ₹18,500");
+
+    const runner = new TaskRunner({ store, engine, llm, shopUrl, allowRealWeb: false });
+    const controlCalls: Array<{ url: string; payload: VapiControlPayload }> = [];
+    const coordinator = new PhoneCallCoordinator({
+      store,
+      runner,
+      thresholdMs: 60_000,
+      postControl: async (url, payload) => {
+        controlCalls.push({ url, payload });
+      },
+    });
+    disposers.push(() => coordinator.dispose());
+    await coordinator.handleCallEvent({
+      kind: "status-update",
+      callId: "call-two",
+      status: "in-progress",
+      controlUrl: "https://control.vapi/call-two",
+    });
+
+    const first = (await runner.submitMessage({ channel: "phone", callId: "call-two", text: "[Asked by Priya on the call] bat price" })) as {
+      action: string; taskId: string; conversationId: string;
+    };
+    expect(first.action).toBe("started_task");
+    await coordinator.attachTaskToCall(first.taskId, "call-two", first.conversationId);
+    await stepStarted.promise;
+
+    const second = (await runner.submitMessage({
+      channel: "phone",
+      callId: "call-two",
+      text: "[Asked by Raj on the call] is the shop open",
+      newRequest: true,
+    })) as { action: string; taskId: string; conversationId: string };
+    expect(second.action).toBe("queued_task");
+    expect(second.taskId).not.toBe(first.taskId);
+    await coordinator.attachTaskToCall(second.taskId, "call-two", second.conversationId);
+    // The voice already says it is queued: no "Busy with another task" message on the call.
+    expect((await store.outbox.listByTask(second.taskId)).some((r) => r.kind === "text")).toBe(false);
+
+    releaseStep.resolve();
+    await waitForCondition(async () => (await store.tasks.get(second.taskId))?.status === "done", 5_000);
+    await runner.waitForIdle();
+    await coordinator.waitForPending();
+
+    const spoken = controlCalls
+      .map((c) => (c.payload.type === "add-message" ? c.payload.message.content : ""))
+      .filter((t) => t.includes("Priya:") || t.includes("Raj:"));
+    expect(spoken).toHaveLength(2);
+    expect(spoken[0]).toContain("Priya: the bat costs");
+    expect(spoken[1]).toContain("Raj: the shop is open");
+  });
+
+  it("does not take a new request from someone else as the answer to a pending question", async () => {
+    const store = new FakeStore();
+    const runner = new TaskRunner({
+      store,
+      engine: new FakeEngine({ initialUrl: "http://127.0.0.1:4100/", pages: {} }),
+      llm: new FakeLlm(),
+      shopUrl: "http://127.0.0.1:4100",
+      allowRealWeb: false,
+    });
+    const conv = await store.conversations.getOrCreateActive("phone", 12, new Date());
+    const task = await store.tasks.create({
+      conversationId: conv.id,
+      channel: "phone",
+      mode: "ai",
+      goal: "book tickets",
+      status: "waiting_user",
+      checkpoint: { goal: "book tickets" } as never,
+    });
+    await store.tasks.updateStatus(task.id, "waiting_user", { pendingQuestion: "Which showtime?" } as never);
+    const res = await runner.submitMessage({ channel: "phone", callId: "c", text: "what's the weather", newRequest: true });
+    expect(res.action).toBe("queued_task");
+    expect((await store.tasks.get(task.id))?.pendingQuestion).toBe("Which showtime?");
+  });
+
   it("retries unanswered outbound callback once (maxAttempts=2) and then falls back to Telegram", async () => {
     const store = new FakeStore();
     const shopUrl = "http://127.0.0.1:4100";

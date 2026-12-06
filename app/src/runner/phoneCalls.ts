@@ -43,7 +43,10 @@ interface TrackedCall {
   conversationId: string | null;
   ended: boolean;
   endedByThreshold: boolean;
-  timer: ReturnType<typeof setTimeout> | null;
+  /** The call-back promise was already spoken on this call (it is said once per call). */
+  callbackPromised: boolean;
+  /** Threshold timers per task: several requests on one call are queued and answered in order. */
+  timers: Map<string, ReturnType<typeof setTimeout>>;
 }
 
 const TERMINAL_TASK_STATUSES = new Set<string>([
@@ -55,7 +58,7 @@ const TERMINAL_TASK_STATUSES = new Set<string>([
 ]);
 
 const CALLBACK_NOTICE_PROMPT =
-  "This is taking a little longer. Tell the caller you will call them back with the answer when it is ready, and ask whether they have any other questions. Do not end the call: if they ask for something else, call start_task with it (it runs alongside the first request); if they have nothing else, say goodbye and end the call. If the answer arrives while they are still on the line, a system message will give it to you.";
+  "This is taking a little longer. Tell the caller you will call them back with the answer when it is ready, and ask whether they have any other questions. Do not end the call: if they ask for something else, call start_task with it and new_request true (requests are answered in the order they were asked); if they have nothing else, say goodbye and end the call. If an answer arrives while they are still on the line, a system message will give it to you.";
 
 async function defaultPostControl(
   controlUrl: string,
@@ -209,9 +212,9 @@ export class PhoneCallCoordinator {
         tracked.controlUrl = saved.controlUrl;
       }
       this.taskToCallId.set(taskId, callId);
-      this.clearCallTimer(tracked);
+      this.clearTaskTimer(tracked, taskId);
 
-      if (this.disposed || tracked.ended || tracked.endedByThreshold) {
+      if (this.disposed || tracked.ended || tracked.endedByThreshold || tracked.callbackPromised) {
         return;
       }
 
@@ -220,11 +223,12 @@ export class PhoneCallCoordinator {
         this.thresholdMs ??
         Math.max(1, settings.phoneCallbackThresholdSeconds * 1000);
 
-      tracked.timer = setTimeout(() => {
-        tracked.timer = null;
+      const timer = setTimeout(() => {
+        tracked.timers.delete(taskId);
         void this.enqueueWork(() => this.handleThresholdTimeout(callId, taskId));
       }, delayMs);
-      tracked.timer.unref?.();
+      timer.unref?.();
+      tracked.timers.set(taskId, timer);
     });
   }
 
@@ -292,7 +296,8 @@ export class PhoneCallCoordinator {
       conversationId: record?.conversationId ?? null,
       ended: Boolean(record?.endedAt) || record?.status === "ended",
       endedByThreshold: record?.status === "handed-off",
-      timer: null,
+      callbackPromised: false,
+      timers: new Map(),
     };
     this.calls.set(callId, created);
     if (created.taskId) {
@@ -302,10 +307,14 @@ export class PhoneCallCoordinator {
   }
 
   private clearCallTimer(tracked: TrackedCall): void {
-    if (tracked.timer !== null) {
-      clearTimeout(tracked.timer);
-      tracked.timer = null;
-    }
+    for (const t of tracked.timers.values()) clearTimeout(t);
+    tracked.timers.clear();
+  }
+
+  private clearTaskTimer(tracked: TrackedCall, taskId: string): void {
+    const t = tracked.timers.get(taskId);
+    if (t !== undefined) clearTimeout(t);
+    tracked.timers.delete(taskId);
   }
 
   private async handleThresholdTimeout(
@@ -314,12 +323,7 @@ export class PhoneCallCoordinator {
   ): Promise<void> {
     if (this.disposed) return;
     const tracked = this.calls.get(callId);
-    if (
-      !tracked ||
-      tracked.ended ||
-      tracked.endedByThreshold ||
-      tracked.taskId !== taskId
-    ) {
+    if (!tracked || tracked.ended || tracked.endedByThreshold || tracked.callbackPromised) {
       return;
     }
 
@@ -330,7 +334,8 @@ export class PhoneCallCoordinator {
 
     // The call stays open: the caller is promised a call-back and may ask other things, which
     // reach the running task as extra requests. The answer is spoken live if they are still on
-    // the line when it is ready, otherwise it comes as a call-back.
+    // the line when it is ready, otherwise it comes as a call-back. Said once per call.
+    tracked.callbackPromised = true;
     this.clearCallTimer(tracked);
 
     const dbCall = await this.store.calls.getByVapiCallId(callId);
@@ -447,7 +452,7 @@ export class PhoneCallCoordinator {
     const { tracked, controlUrl, conversationId, isLive } =
       await this.resolveLiveCallForTask(event.taskId);
     if (tracked) {
-      this.clearCallTimer(tracked);
+      this.clearTaskTimer(tracked, event.taskId);
     }
 
     await this.markPendingPhoneOutboxSent(event.taskId, ["text"]);

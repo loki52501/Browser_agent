@@ -529,6 +529,26 @@ describe("vapi channel", () => {
       text: "[Asked by Priya on the call] weather in Edison",
     });
     expect(mocks.submitMessage).toHaveBeenNthCalledWith(2, { channel: "phone", callId: "call-2", text: "movies tonight" });
+
+    mocks.submitMessage.mockResolvedValueOnce({ action: "queued_task", taskId: "t2", conversationId: "c" });
+    mocks.status.mockResolvedValueOnce({
+      activeTaskId: "t1", status: "running", goal: "x", channel: "phone", queuedCount: 2,
+      pendingApprovalId: null, pendingHandoffId: null, pendingQuestion: null,
+    });
+    const queued = await handleVapiWebhook(
+      {
+        message: {
+          type: "tool-calls",
+          call: { id: "call-2" },
+          toolCallList: [{ id: "c", function: { name: "start_task", arguments: { goal: "parking", new_request: true } } }],
+        },
+      },
+      "s3cret",
+      { secret: "s3cret", runner }
+    );
+    expect(mocks.submitMessage).toHaveBeenLastCalledWith({ channel: "phone", callId: "call-2", text: "parking", newRequest: true });
+    expect(JSON.stringify(queued)).toContain("2 earlier requests are answered first");
+    expect(VAPI_SYSTEM_PROMPT).toContain("talking among themselves");
     expect(VAPI_SYSTEM_PROMPT).toContain("asked_by");
   });
 

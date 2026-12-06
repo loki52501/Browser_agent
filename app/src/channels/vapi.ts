@@ -30,7 +30,9 @@ export const VAPI_SYSTEM_PROMPT = [
   "If the caller asks the same thing again, call run_again.",
   "If they ask how it is going, call task_status.",
   "If they ask to stop or cancel the current task, call stop_task.",
-  "Several people may be on one call (speakerphone or conference). You hear them in one transcript without speaker labels, so tell them apart by name and context: when a new voice or name appears, ask who is speaking if it is unclear, and keep track of who asked what. Pass each person's request to start_task separately with asked_by set to their name; requests from different people run alongside each other. When a system message brings an answer, say whose question it answers ('Priya, the weather is...'). If two people ask at once, confirm both requests in one short reply. When the people are talking to each other rather than to you, do not interrupt: stay silent until someone addresses you or asks you something.",
+  "Several people may be on one call (speakerphone or conference). You hear them in one transcript without speaker labels, so tell them apart by name and context: when a new voice or name appears, ask who is speaking if it is unclear, and keep track of who asked what. Pass each person's request to start_task separately with asked_by set to their name.",
+  "Requests are answered one at a time, in the order they were asked. While something is running, a different question (from anyone) goes to start_task with new_request true; it is queued, and you tell the caller where it is in line. Only an answer to your question, or a change to the request already running ('make it two tickets'), goes without new_request. When a system message brings an answer, say whose question it answers ('Priya, the weather is...') and, if more are queued, that the next answer is coming. If two people ask at once, confirm both requests in one short reply.",
+  "Recognise when the people on the call are talking among themselves: they use each other's names, ask each other ('what do you think?', 'should we go at seven?'), discuss or agree, or chat about something without asking you to do anything. That is not a request: do not answer, comment or call any tool; reply with nothing at all and wait. Speak only when someone addresses you (by 'assistant', 'browser', or asking you directly) or clearly asks for something to be looked up or done. If you are unsure whether they mean you, stay silent; they will ask again. When they have decided something together and then ask you ('ok, book the 7pm one'), act on what they decided.",
   "Keep every reply under two sentences.",
 ].join(" ");
 
@@ -77,6 +79,11 @@ export const VAPI_TOOLS: object[] = [
           goal: {
             type: "string",
             description: "The caller's request in their own words.",
+          },
+          new_request: {
+            type: "boolean",
+            description:
+              "true when this is a separate request (a different question, or another person's request) while something is already running: it is queued and answered after the earlier ones, in order. Leave false when the caller answers your question or changes the request already running.",
           },
           asked_by: {
             type: "string",
@@ -243,12 +250,20 @@ async function runToolCall(
         channel: "phone",
         callId,
         text: askedBy ? `[Asked by ${askedBy} on the call] ${goal}` : goal,
+        ...(args.new_request === true ? { newRequest: true } : {}),
       });
       switch (res.action) {
         case "started_task":
           return "Started.";
-        case "queued_task":
-          return "Busy with another task. Queued yours next.";
+        case "queued_task": {
+          const ahead = await deps.runner
+            .status()
+            .then((st) => (st.activeTaskId ? 1 : 0) + Math.max(0, st.queuedCount - 1))
+            .catch(() => 0);
+          return ahead > 0
+            ? `Queued. ${ahead} earlier request${ahead === 1 ? " is" : "s are"} answered first, then this one.`
+            : "Queued; it is answered next.";
+        }
         case "injected_to_active":
           return "Added alongside the request already running; both answers will come as soon as each is ready.";
         case "answered_question":
