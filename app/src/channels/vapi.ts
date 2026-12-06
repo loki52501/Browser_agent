@@ -270,11 +270,12 @@ async function runToolCall(
       if (!goal) {
         return "Please tell me what you want me to do.";
       }
-      const askedBy = typeof args.asked_by === "string" ? args.asked_by.replace(/[\[\]\n]/g, " ").trim().slice(0, 60) : "";
+      const askedBy = typeof args.asked_by === "string" ? args.asked_by.trim() : "";
       const res = await deps.runner.submitMessage({
         channel: "phone",
         callId,
-        text: askedBy ? `[Asked by ${askedBy} on the call] ${goal}` : goal,
+        text: goal,
+        ...(askedBy ? { askedBy } : {}),
         ...(args.new_request === true ? { newRequest: true } : {}),
       });
       switch (res.action) {
@@ -290,7 +291,7 @@ async function runToolCall(
             : "Queued; it is answered next.";
         }
         case "injected_to_active":
-          return "Added alongside the request already running; both answers will come as soon as each is ready.";
+          return "Sent to the request already running.";
         case "answered_question":
           return "Got your answer, continuing.";
         case "replayed_skill":

@@ -378,7 +378,7 @@ async function main(): Promise<void> {
     }
   });
 
-  const phoneCoordinator = new PhoneCallCoordinator({ store, runner });
+  const phoneCoordinator = new PhoneCallCoordinator({ store, runner, telegramConfigured });
 
   const approvalRouter = createApprovalRouter({ auth, store });
   const portalRouter = createPortalRouter({ handoffs, engine });

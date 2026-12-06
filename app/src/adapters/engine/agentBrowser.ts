@@ -522,6 +522,8 @@ export class AgentBrowserEngine implements Engine {
   private probeGeneration = 0;
   /** Set by the first open(): only that one opens a blank tab first. */
   private openedOnce = false;
+  /** In a shared browser (cdp): a command has bound this session to a tab, to close on stop(). */
+  private boundTab = false;
 
   private clearProbeCache(): void {
     this.probeGeneration++;
@@ -588,6 +590,8 @@ export class AgentBrowserEngine implements Engine {
    */
   private async execHealingTab(args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
     const res = await this.exec([...this.baseArgs(), ...args]);
+    // Under --pin-tab any command binds this session to a tab, not just open().
+    if (this.cdp && args[0] !== "close" && !(args[0] === "tab" && args[1] === "close")) this.boundTab = true;
     if (!this.cdp || res.code === 0 || !/tab_gone/.test(res.stderr + res.stdout)) return res;
     if (args[0] === "close" || (args[0] === "tab" && args[1] === "close")) return res;
     const fresh = await this.exec([...this.baseArgs(), "tab", "new", "about:blank"]);
@@ -627,7 +631,7 @@ export class AgentBrowserEngine implements Engine {
   }
 
   async stop(): Promise<void> {
-    if (this.cdp && this.openedOnce) {
+    if (this.cdp && this.boundTab) {
       // The browser is not ours: close only this session's tab, then detach.
       try {
         await this.run(["tab", "close"]);

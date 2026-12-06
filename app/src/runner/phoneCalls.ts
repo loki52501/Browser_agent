@@ -33,6 +33,8 @@ export interface PhoneCallCoordinatorDeps {
   now?: () => Date;
   /** Optional threshold override in milliseconds (used mainly by tests). */
   thresholdMs?: number;
+  /** False when no Telegram bot is set up: nothing is then queued for Telegram. */
+  telegramConfigured?: () => boolean;
 }
 
 interface TrackedCall {
@@ -42,7 +44,6 @@ interface TrackedCall {
   taskId: string | null;
   conversationId: string | null;
   ended: boolean;
-  endedByThreshold: boolean;
   /** The call-back promise was already spoken on this call (it is said once per call). */
   callbackPromised: boolean;
   /** Threshold timers per task: several requests on one call are queued and answered in order. */
@@ -81,10 +82,24 @@ async function defaultPostControl(
 export function speakableSummary(summary: string): string {
   return summary
     .replace(/^\s*Unconfirmed:\s*/i, "")
-    .replace(/\s*\(Not confirmed:[\s\S]*\)\s*$/i, "")
+    .replace(/[\s\S]*/, dropFinalNotConfirmedNote)
     .replace(/\*\*|__|`/g, "")
     .replace(/^\s*[-*]\s+/gm, "")
     .trim();
+}
+
+/** Removes the checker's "(Not confirmed: ...)" note only when it closes the summary. */
+function dropFinalNotConfirmedNote(text: string): string {
+  const start = text.lastIndexOf("(Not confirmed:");
+  if (start < 0) return text;
+  let depth = 0;
+  for (let i = start; i < text.length; i += 1) {
+    if (text[i] === "(") depth += 1;
+    else if (text[i] === ")" && --depth === 0) {
+      return text.slice(i + 1).trim() === "" ? text.slice(0, start).trimEnd() : text;
+    }
+  }
+  return text;
 }
 
 function formatFinishedSpeech(
@@ -128,6 +143,7 @@ export class PhoneCallCoordinator {
   ) => Promise<void>;
   private readonly now: () => Date;
   private readonly thresholdMs?: number;
+  private readonly telegramConfigured?: () => boolean;
 
   private readonly calls = new Map<string, TrackedCall>();
   private readonly taskToCallId = new Map<string, string>();
@@ -140,6 +156,7 @@ export class PhoneCallCoordinator {
     this.postControl = deps.postControl ?? defaultPostControl;
     this.now = deps.now ?? (() => new Date());
     this.thresholdMs = deps.thresholdMs;
+    this.telegramConfigured = deps.telegramConfigured;
     this.unsubscribe = deps.runner.onEvent((event) => {
       void this.enqueueWork(() => this.handleRunnerEvent(event));
     });
@@ -231,29 +248,32 @@ export class PhoneCallCoordinator {
       this.taskToCallId.set(taskId, callId);
       this.clearTaskTimer(tracked, taskId);
 
-      if (this.disposed || tracked.ended || tracked.endedByThreshold || tracked.callbackPromised) {
-        return;
-      }
-
-      const settings = await this.store.settings.get();
-      const delayMs =
-        this.thresholdMs ??
-        Math.max(1, settings.phoneCallbackThresholdSeconds * 1000);
-
-      const timer = setTimeout(() => {
-        tracked.timers.delete(taskId);
-        void this.enqueueWork(() => this.handleThresholdTimeout(callId, taskId));
-      }, delayMs);
-      timer.unref?.();
-      tracked.timers.set(taskId, timer);
+      // A queued request's wait starts when it starts running (task-started), not now.
+      if ((await this.store.tasks.get(taskId))?.status === "queued") return;
+      await this.armThresholdTimer(tracked, taskId);
     });
+  }
+
+  /** Starts the call-back promise timer for one request on a live call. */
+  private async armThresholdTimer(tracked: TrackedCall, taskId: string): Promise<void> {
+    if (this.disposed || tracked.ended || tracked.callbackPromised) return;
+    const settings = await this.store.settings.get();
+    const delayMs =
+      this.thresholdMs ?? Math.max(1, settings.phoneCallbackThresholdSeconds * 1000);
+    const callId = tracked.callId;
+    const timer = setTimeout(() => {
+      tracked.timers.delete(taskId);
+      void this.enqueueWork(() => this.handleThresholdTimeout(callId, taskId));
+    }, delayMs);
+    timer.unref?.();
+    tracked.timers.set(taskId, timer);
   }
 
   /** Returns the `controlUrl` of the currently live call, if any. */
   getActiveControlUrl(): string | undefined {
     let activeUrl: string | undefined;
     for (const tracked of this.calls.values()) {
-      if (!tracked.ended && !tracked.endedByThreshold && tracked.controlUrl) {
+      if (!tracked.ended && tracked.controlUrl) {
         activeUrl = tracked.controlUrl;
       }
     }
@@ -312,8 +332,8 @@ export class PhoneCallCoordinator {
       taskId: record?.taskId ?? null,
       conversationId: record?.conversationId ?? null,
       ended: Boolean(record?.endedAt) || record?.status === "ended",
-      endedByThreshold: record?.status === "handed-off",
-      callbackPromised: false,
+      // Said once per call, across restarts too.
+      callbackPromised: record?.status === "callback-promised",
       timers: new Map(),
     };
     this.calls.set(callId, created);
@@ -340,7 +360,7 @@ export class PhoneCallCoordinator {
   ): Promise<void> {
     if (this.disposed) return;
     const tracked = this.calls.get(callId);
-    if (!tracked || tracked.ended || tracked.endedByThreshold || tracked.callbackPromised) {
+    if (!tracked || tracked.ended || tracked.callbackPromised) {
       return;
     }
 
@@ -384,6 +404,15 @@ export class PhoneCallCoordinator {
     }
 
     switch (event.type) {
+      case "task-started": {
+        // A queued request on a call has just begun: its wait counts from now.
+        const callId = this.taskToCallId.get(event.taskId);
+        const tracked = callId ? this.calls.get(callId) : undefined;
+        if (tracked && !tracked.timers.has(event.taskId)) {
+          await this.armThresholdTimer(tracked, event.taskId);
+        }
+        return;
+      }
       case "task-finished":
         await this.handlePhoneTaskFinished(event);
         return;
@@ -419,7 +448,6 @@ export class PhoneCallCoordinator {
     const isLive =
       tracked !== null &&
       !tracked.ended &&
-      !tracked.endedByThreshold &&
       Boolean(controlUrl);
 
     return { tracked, controlUrl, conversationId, isLive };
@@ -443,11 +471,17 @@ export class PhoneCallCoordinator {
     }
   }
 
+  /**
+   * Queues a call-back. A call-back can land on voicemail, whose message points the owner to
+   * Telegram, so `telegramCopy` is sent there up front (not as a fallback, which would only
+   * fire when the call cannot be placed at all, and would duplicate the copy). Pass null when
+   * Telegram already has what the owner needs (a hand-off's portal link).
+   */
   private async enqueuePhoneCallback(
     taskId: string,
     conversationId: string | null,
     payload: Record<string, unknown>,
-    telegramFallback = true
+    telegramCopy: string | null
   ): Promise<void> {
     await this.store.outbox.enqueue({
       taskId,
@@ -455,13 +489,19 @@ export class PhoneCallCoordinator {
       channel: "phone",
       kind: "callback",
       maxAttempts: 2,
-      payload: {
-        ...payload,
-        taskId,
-        ...(telegramFallback ? { fallbackChannel: "telegram" } : {}),
-      },
+      payload: { ...payload, taskId },
       nextAttemptAt: this.now(),
     });
+    if (telegramCopy && this.telegramConfigured?.() !== false) {
+      await this.store.outbox.enqueue({
+        taskId,
+        conversationId,
+        channel: "telegram",
+        kind: "text",
+        payload: { text: telegramCopy },
+        nextAttemptAt: this.now(),
+      });
+    }
   }
 
   private async handlePhoneTaskFinished(
@@ -490,23 +530,13 @@ export class PhoneCallCoordinator {
       }
     }
 
-    // No Telegram fallback: the full answer goes to Telegram right below, so a failed
-    // call-back must not send it a second time.
+    // The full answer, caveats included, goes to Telegram in writing.
     await this.enqueuePhoneCallback(
       event.taskId,
       conversationId,
       { text: speakableSummary(event.summary), status: event.status },
-      false
+      event.summary
     );
-    // The full answer in writing too: a call-back can land on voicemail.
-    await this.store.outbox.enqueue({
-      taskId: event.taskId,
-      conversationId,
-      channel: "telegram",
-      kind: "text",
-      payload: { text: event.summary },
-      nextAttemptAt: this.now(),
-    });
   }
 
   private async handlePhoneQuestionAsked(
@@ -535,10 +565,12 @@ export class PhoneCallCoordinator {
       }
     }
 
-    await this.enqueuePhoneCallback(event.taskId, conversationId, {
-      text: event.question,
-      kind: "question",
-    });
+    await this.enqueuePhoneCallback(
+      event.taskId,
+      conversationId,
+      { text: event.question, kind: "question" },
+      event.question
+    );
   }
 
   private async handlePhoneApprovalRequested(
@@ -591,9 +623,12 @@ export class PhoneCallCoordinator {
     }
 
     // Nobody is on the line: call the owner, or the check expires unseen.
-    await this.enqueuePhoneCallback(event.taskId, conversationId, {
-      text: HANDOFF_CALLBACK_TEXT,
-      kind: "handoff",
-    });
+    // The runner has already sent the portal link to Telegram.
+    await this.enqueuePhoneCallback(
+      event.taskId,
+      conversationId,
+      { text: HANDOFF_CALLBACK_TEXT, kind: "handoff" },
+      null
+    );
   }
 }

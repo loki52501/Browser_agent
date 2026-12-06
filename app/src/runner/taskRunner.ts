@@ -593,13 +593,13 @@ export function createDefaultGate(shopUrl: string): Gate {
   };
 }
 
+/** Verification Portal links from phone requests stay open at least this long (20 min). */
+const PHONE_HANDOFF_MIN_SECONDS = 20 * 60;
+
 /**
  * Core task orchestrator implementing the §6 tool loop, transactional checkpointing,
  * waiting-state management, and crash recovery.
  */
-/** Verification Portal links from phone requests stay open at least this long (20 min). */
-const PHONE_HANDOFF_MIN_SECONDS = 20 * 60;
-
 export class TaskRunner implements Runner {
   private readonly store: Store;
   private readonly engine: Engine;
@@ -737,6 +737,9 @@ export class TaskRunner implements Runner {
       );
 
       const trimmed = msg.text.trim();
+      // Commands are matched on the caller's own words; the task sees who asked.
+      const askedBy = msg.askedBy?.replace(/[\[\]\n]/g, " ").trim().slice(0, 60);
+      const request = askedBy ? `[Asked by ${askedBy} on the call] ${trimmed}` : trimmed;
       const active = await this.store.tasks.getActive();
 
       let targetTaskId: string | null = null;
@@ -758,7 +761,7 @@ export class TaskRunner implements Runner {
         channel: msg.channel,
         externalId: msg.externalId ?? null,
         role: "owner",
-        content: msg.text,
+        content: askedBy ? request : msg.text,
         createdAt: msg.receivedAt ?? now,
       });
 
@@ -828,7 +831,7 @@ export class TaskRunner implements Runner {
       }
 
       if (!msg.newRequest && active && active.status === "waiting_user" && active.pendingQuestion !== null) {
-        await this.answerQuestionInternal(active.id, trimmed, true);
+        await this.answerQuestionInternal(active.id, request, true);
         return {
           action: "answered_question",
           taskId: active.id,
@@ -838,9 +841,9 @@ export class TaskRunner implements Runner {
 
       if (!msg.newRequest && active && active.status === "running") {
         const list = this.pendingSteeringByTask.get(active.id) ?? [];
-        list.push({ id: message.id, content: trimmed });
+        list.push({ id: message.id, content: request });
         this.pendingSteeringByTask.set(active.id, list);
-        void this.queueOwnerScopeUpgrade(active.id, trimmed);
+        void this.queueOwnerScopeUpgrade(active.id, request);
         return {
           action: "injected_to_active",
           taskId: active.id,
@@ -849,7 +852,7 @@ export class TaskRunner implements Runner {
       }
 
       // On a live call the voice already tells the caller it is queued.
-      const startRes = await this.createAndMaybeStartTask(trimmed, msg.channel, conv.id, {
+      const startRes = await this.createAndMaybeStartTask(request, msg.channel, conv.id, {
         quietQueue: Boolean(msg.newRequest && msg.callId),
       });
       if (!startRes.ok) {

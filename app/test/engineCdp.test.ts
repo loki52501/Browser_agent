@@ -64,4 +64,18 @@ describe("AgentBrowserEngine with cdp", () => {
     expect(await engine.url()).toBe("https://example.com/");
     expect(calls).toEqual(["get url", "tab new about:blank", "tab keep live", "get url"]);
   });
+
+  it("closes its tab on stop even when it never called open()", async () => {
+    const calls: string[] = [];
+    const exec = async (args: string[]) => {
+      calls.push(args.slice(5).join(" "));
+      return { code: 0, stdout: "about:blank", stderr: "" };
+    };
+    const engine = new AgentBrowserEngine({
+      allowedOrigin: "*", chromePath: "", profileDir: "/x", session: "helper-y", cdp: "9222", exec,
+    });
+    await engine.url();
+    await engine.stop();
+    expect(calls).toEqual(["get url", "tab close", "close"]);
+  });
 });

@@ -580,6 +580,99 @@ describe("§11 phone call-back and live call coordination", () => {
     expect(speakableSummary("Done: 56°F and clear.")).toBe("Done: 56°F and clear.");
   });
 
+  it("keeps a 'Not confirmed' note in the middle and drops it only at the end", () => {
+    const mid = "Seats: row F free (Not confirmed: prices) Showtimes are 7pm and 9pm (IMAX)";
+    expect(speakableSummary(mid)).toBe(mid);
+    expect(speakableSummary("Unconfirmed: 7pm (IMAX). (Not confirmed: no page view (cached).)")).toBe("7pm (IMAX).");
+  });
+
+  it("recognises 'stop' from a named person on a group call and tags their other requests", async () => {
+    const store = new FakeStore();
+    const runner = new TaskRunner({
+      store,
+      engine: new FakeEngine({ initialUrl: "http://127.0.0.1:4100/", pages: {} }),
+      llm: new FakeLlm(),
+      shopUrl: "http://127.0.0.1:4100",
+      allowRealWeb: false,
+    });
+    const conv = await store.conversations.getOrCreateActive("phone", 12, new Date());
+    await store.tasks.create({
+      conversationId: conv.id, channel: "phone", mode: "ai", goal: "tickets", status: "running",
+      checkpoint: { goal: "tickets" } as never,
+    });
+    const queued = await runner.submitMessage({ channel: "phone", callId: "c", text: "weather", askedBy: "Raj", newRequest: true });
+    expect(queued.action).toBe("queued_task");
+    const q = await store.tasks.get((queued as { taskId: string }).taskId);
+    expect(q?.goal).toBe("[Asked by Raj on the call] weather");
+    const stopped = await runner.submitMessage({ channel: "phone", callId: "c", text: "stop", askedBy: "Raj", newRequest: true });
+    expect(stopped.action).toBe("cancelled");
+  });
+
+  it("asks a question by call-back with the question on Telegram, and nothing for Telegram when it is not set up", async () => {
+    for (const configured of [true, false]) {
+      const store = new FakeStore();
+      const runner = new TaskRunner({
+        store,
+        engine: new FakeEngine({ initialUrl: "http://127.0.0.1:4100/", pages: {} }),
+        llm: new FakeLlm(),
+        shopUrl: "http://127.0.0.1:4100",
+        allowRealWeb: false,
+      });
+      const coordinator = new PhoneCallCoordinator({
+        store, runner, thresholdMs: 60_000, postControl: async () => {}, telegramConfigured: () => configured,
+      });
+      disposers.push(() => coordinator.dispose());
+      const conv = await store.conversations.getOrCreateActive("phone", 12, new Date());
+      const task = await store.tasks.create({
+        conversationId: conv.id, channel: "phone", mode: "ai", goal: "tickets", status: "running",
+        checkpoint: { goal: "tickets" } as never,
+      });
+      await coordinator.attachTaskToCall(task.id, "call-q", conv.id);
+      await coordinator.handleCallEvent({ kind: "status-update", callId: "call-q", status: "ended" });
+      (runner as unknown as { emit(e: unknown): void }).emit({
+        type: "question-asked", taskId: task.id, question: "Which showtime?", channel: "phone", at: Date.now(),
+      });
+      await coordinator.waitForPending();
+      const rows = await store.outbox.listByTask(task.id);
+      expect(rows.find((r) => r.kind === "callback")?.payload.fallbackChannel).toBeUndefined();
+      const tg = rows.filter((r) => r.channel === "telegram");
+      expect(tg.map((r) => r.payload.text)).toEqual(configured ? ["Which showtime?"] : []);
+    }
+  });
+
+  it("starts a queued request's call-back timer when it starts running, not when it is queued", async () => {
+    const store = new FakeStore();
+    const runner = new TaskRunner({
+      store,
+      engine: new FakeEngine({ initialUrl: "http://127.0.0.1:4100/", pages: {} }),
+      llm: new FakeLlm(),
+      shopUrl: "http://127.0.0.1:4100",
+      allowRealWeb: false,
+    });
+    const controlCalls: VapiControlPayload[] = [];
+    const coordinator = new PhoneCallCoordinator({
+      store, runner, thresholdMs: 40, postControl: async (_u, p) => { controlCalls.push(p); },
+    });
+    disposers.push(() => coordinator.dispose());
+    await coordinator.handleCallEvent({ kind: "status-update", callId: "call-q2", status: "in-progress", controlUrl: "https://c" });
+    const conv = await store.conversations.getOrCreateActive("phone", 12, new Date());
+    const task = await store.tasks.create({
+      conversationId: conv.id, channel: "phone", mode: "ai", goal: "later", status: "queued",
+      checkpoint: { goal: "later" } as never,
+    });
+    await coordinator.attachTaskToCall(task.id, "call-q2", conv.id);
+    await new Promise((r) => setTimeout(r, 120));
+    await coordinator.waitForPending();
+    expect(controlCalls).toHaveLength(0);
+
+    await store.tasks.updateStatus(task.id, "running");
+    (runner as unknown as { emit(e: unknown): void }).emit({
+      type: "task-started", taskId: task.id, conversationId: conv.id, goal: "later", channel: "phone", mode: "ai", at: Date.now(),
+    });
+    await waitForCondition(() => controlCalls.length === 1);
+    expect(JSON.stringify(controlCalls[0])).toContain("any other questions");
+  });
+
   it("calls the owner when a site needs a security check and nobody is on the line", async () => {
     const store = new FakeStore();
     const runner = new TaskRunner({

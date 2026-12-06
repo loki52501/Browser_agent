@@ -531,7 +531,8 @@ describe("vapi channel", () => {
     expect(mocks.submitMessage).toHaveBeenNthCalledWith(1, {
       channel: "phone",
       callId: "call-2",
-      text: "[Asked by Priya on the call] weather in Edison",
+      text: "weather in Edison",
+      askedBy: "Priya",
     });
     expect(mocks.submitMessage).toHaveBeenNthCalledWith(2, { channel: "phone", callId: "call-2", text: "movies tonight" });
 
