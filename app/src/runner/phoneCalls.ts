@@ -55,7 +55,7 @@ const TERMINAL_TASK_STATUSES = new Set<string>([
 ]);
 
 const CALLBACK_NOTICE_PROMPT =
-  "This is taking a little longer. Tell the caller you will call them back when it is ready and end the call now.";
+  "This is taking a little longer. Tell the caller you will call them back with the answer when it is ready, and ask whether they have any other questions. Do not end the call: if they ask for something else, call start_task with it (it runs alongside the first request); if they have nothing else, say goodbye and end the call. If the answer arrives while they are still on the line, a system message will give it to you.";
 
 async function defaultPostControl(
   controlUrl: string,
@@ -97,7 +97,7 @@ function isTerminalStatus(status: string): status is TerminalTaskStatus {
 }
 
 /**
- * Coordinates live Vapi phone calls, 45-second call-back handoff timers,
+ * Coordinates live Vapi phone calls, call-back promise timers (the call stays open),
  * end-of-call transcript persistence, and outbound `callback` outbox enqueueing.
  */
 export class PhoneCallCoordinator {
@@ -328,8 +328,9 @@ export class PhoneCallCoordinator {
       return;
     }
 
-    tracked.endedByThreshold = true;
-    tracked.status = "handed-off";
+    // The call stays open: the caller is promised a call-back and may ask other things, which
+    // reach the running task as extra requests. The answer is spoken live if they are still on
+    // the line when it is ready, otherwise it comes as a call-back.
     this.clearCallTimer(tracked);
 
     const dbCall = await this.store.calls.getByVapiCallId(callId);
@@ -342,16 +343,16 @@ export class PhoneCallCoordinator {
           message: { role: "system", content: CALLBACK_NOTICE_PROMPT },
           triggerResponseEnabled: true,
         });
-        await this.postControl(controlUrl, { type: "end-call" });
       } catch {
         // Call may already have closed; callback enqueue on task finish still proceeds.
+        tracked.ended = true;
       }
     }
 
     await this.store.calls.upsertCall({
       vapiCallId: callId,
       direction: dbCall?.direction ?? "inbound",
-      status: "handed-off",
+      status: "callback-promised",
     });
   }
 

@@ -222,7 +222,7 @@ describe("§11 phone call-back and live call coordination", () => {
     expect(outboundCalls).toHaveLength(0);
   });
 
-  it("hands off long tasks past threshold via controlUrl and delivers result via outbound Vapi callback", async () => {
+  it("past the threshold promises a call-back without hanging up, and calls back if the caller left", async () => {
     const store = new FakeStore();
     await store.settings.update({ phoneCallbackThresholdSeconds: 0.05 });
 
@@ -316,33 +316,28 @@ describe("§11 phone call-back and live call coordination", () => {
     await coordinator.attachTaskToCall(taskId, "call-long", conversationId);
     await stepStarted.promise;
 
-    // Wait for the 50ms threshold timer to speak callback notice and end the call.
-    await waitForCondition(() => controlCalls.length >= 2);
-    expect(controlCalls[0]).toEqual({
-      url: "https://control.vapi/call-long",
-      payload: {
-        type: "add-message",
-        message: {
-          role: "system",
-          content:
-            "This is taking a little longer. Tell the caller you will call them back when it is ready and end the call now.",
-        },
-        triggerResponseEnabled: true,
-      },
+    // The 50ms threshold promises a call-back and asks for more questions; the call stays open.
+    await waitForCondition(() => controlCalls.length >= 1);
+    expect(controlCalls[0].url).toBe("https://control.vapi/call-long");
+    expect(controlCalls[0].payload).toMatchObject({
+      type: "add-message",
+      triggerResponseEnabled: true,
+      message: { role: "system", content: expect.stringContaining("any other questions") },
     });
-    expect(controlCalls[1]).toEqual({
-      url: "https://control.vapi/call-long",
-      payload: { type: "end-call" },
-    });
+    expect((controlCalls[0].payload as { message: { content: string } }).message.content).toContain("Do not end the call");
+    expect(controlCalls.some((c) => c.payload.type === "end-call")).toBe(false);
+    expect(coordinator.getActiveControlUrl()).toBe("https://control.vapi/call-long");
+
+    // The caller hangs up before the answer is ready.
+    await coordinator.handleCallEvent({ kind: "status-update", callId: "call-long", status: "ended" });
     expect(coordinator.getActiveControlUrl()).toBeUndefined();
 
-    // Let the task finish now that the original call was ended at the threshold.
     releaseStep.resolve();
     await runner.waitForIdle();
     await coordinator.waitForPending();
 
-    // No extra control POSTs on the already-ended call.
-    expect(controlCalls).toHaveLength(2);
+    // No extra control POSTs on the ended call.
+    expect(controlCalls).toHaveLength(1);
 
     const outboxRows = await store.outbox.listByTask(taskId);
     const callbackRow = outboxRows.find((r) => r.kind === "callback");
@@ -362,6 +357,117 @@ describe("§11 phone call-back and live call coordination", () => {
         firstMessage: "Order check finished: Grade-A Bat costs ₹18,500.",
       },
     });
+  });
+
+  it("past the threshold keeps the call open and speaks the answer live when the caller stayed on", async () => {
+    const store = new FakeStore();
+    await store.settings.update({ phoneCallbackThresholdSeconds: 0.05 });
+
+    const shopUrl = "http://127.0.0.1:4100";
+    const stepStarted = createDeferred<void>();
+    const releaseStep = createDeferred<void>();
+
+    const engine = new FakeEngine({
+      initialUrl: `${shopUrl}/`,
+      pages: {
+        "/": {
+          title: "Cricket Shop",
+          elements: [{ ref: "e1", role: "button", name: "Search" }],
+          pageText: "Grade-A Bat — ₹18,500",
+        },
+      },
+      stepHandler: async (step) => {
+        stepStarted.resolve();
+        await releaseStep.promise;
+        return { step, ok: true, status: "ok", ms: 60 };
+      },
+    });
+    const llm = new FakeLlm();
+    llm.queueToolCall("act", {
+      steps: [{ action: "click", role: "button", name: "Search" }],
+    });
+    queueSimpleLookAndFinish(
+      llm,
+      "Order check finished: Grade-A Bat costs ₹18,500.",
+      "Grade-A Bat — ₹18,500"
+    );
+
+    const runner = new TaskRunner({
+      store,
+      engine,
+      llm,
+      shopUrl,
+      allowRealWeb: false,
+    });
+
+    const controlCalls: Array<{ url: string; payload: VapiControlPayload }> = [];
+    const coordinator = new PhoneCallCoordinator({
+      store,
+      runner,
+      thresholdMs: 50,
+      postControl: async (url, payload) => {
+        controlCalls.push({ url, payload });
+      },
+    });
+    disposers.push(() => coordinator.dispose());
+
+    const outboundCalls: Array<{ url: string; body: Record<string, unknown> }> =
+      [];
+    const outbox = new OutboxWorker({ store });
+    outbox.registerSender(
+      createVapiSender({
+        getControlUrl: () => coordinator.getActiveControlUrl(),
+        vapiApiKey: "vapi-key",
+        vapiAssistantId: "asst-1",
+        vapiPhoneNumberId: "num-1",
+        ownerPhoneNumber: "+15550001111",
+        fetchFn: (async (url, init) => {
+          outboundCalls.push({
+            url: String(url),
+            body: JSON.parse(String(init?.body ?? "{}")),
+          });
+          return new Response(JSON.stringify({ id: "vapi-cb-1" }), {
+            status: 201,
+          });
+        }) as typeof fetch,
+      })
+    );
+
+    await coordinator.handleCallEvent({
+      kind: "status-update",
+      callId: "call-long",
+      status: "in-progress",
+      controlUrl: "https://control.vapi/call-long",
+    });
+
+    const submitted = await runner.submitMessage({
+      channel: "phone",
+      callId: "call-long",
+      text: "Check bat listing slowly",
+    });
+    const { taskId, conversationId } = submitted as {
+      taskId: string;
+      conversationId: string;
+    };
+
+    await coordinator.attachTaskToCall(taskId, "call-long", conversationId);
+    await stepStarted.promise;
+
+    // The threshold promises a call-back, but the caller stays on the line.
+    await waitForCondition(() => controlCalls.length >= 1);
+    expect(controlCalls.some((c) => c.payload.type === "end-call")).toBe(false);
+
+    releaseStep.resolve();
+    await runner.waitForIdle();
+    await coordinator.waitForPending();
+
+    // The answer is spoken on the open call, so no call-back is placed.
+    expect(controlCalls).toHaveLength(2);
+    expect(controlCalls[1].payload).toMatchObject({
+      type: "add-message",
+      message: { content: expect.stringContaining("Grade-A Bat costs ₹18,500") },
+    });
+    expect((await store.outbox.listByTask(taskId)).some((r) => r.kind === "callback")).toBe(false);
   });
 
   it("retries unanswered outbound callback once (maxAttempts=2) and then falls back to Telegram", async () => {

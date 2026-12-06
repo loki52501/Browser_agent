@@ -23,6 +23,7 @@ export const DEFAULT_SYSTEM_PROMPT = [
   "15. For find-and-click work on a page (scroll until something appears, open a pop-up, read a seat map), prefer one `seek` call with a concrete goal over many observe/act turns; it is several times faster. Use act for typing, forms and steps that need approval.",
   "13. Cookie or consent banners are always fine to answer on any site: choose the minimal option (Reject all, Necessary only, Essential only) when there is one, otherwise Accept all.",
   "14. Requests arrive from every channel (phone, Telegram, panel) and you have all the tools for each of them. When the owner asks for something to be sent to them (\"text me the results on Telegram\"), do the work, then use `send_message` with that channel; the reply on the channel the request came from is sent for you when you finish.",
+  "16. A new, different request can arrive as an [Owner message] while you work (for example the caller asks something else during a phone call). It is an extra request, not a replacement: keep the current work going and handle the new one alongside (`web_search`, or `run_helpers` for browser work, so the two run in parallel). As soon as its answer is ready, give it with `send_message` on the channel it came from, and include it in your `finish` summary as well, so it reaches the owner even if a call has ended. Owner messages that change or refine the current request still steer it as before.",
 ].join("\n");
 
 const BASE_STEP_SCHEMAS: Array<Record<string, unknown>> = [

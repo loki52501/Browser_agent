@@ -498,12 +498,13 @@ describe("terminal channel", () => {
 });
 
 describe("vapi channel", () => {
-  it("exports prompt and all 7 Vapi tool definitions", () => {
+  it("exports prompt and all 8 Vapi tool definitions (7 functions + endCall)", () => {
     expect(VAPI_FIRST_MESSAGE).toBe(
       "Hi, your browser is ready. What should I do?"
     );
     expect(VAPI_SYSTEM_PROMPT).toContain("stop_task");
-    expect(VAPI_TOOLS).toHaveLength(7);
+    expect(VAPI_TOOLS).toHaveLength(8);
+    expect(VAPI_TOOLS).toContainEqual({ type: "endCall" });
   });
 
   it("handles tool-calls, status-update, end-of-call-report, and auth in handleVapiWebhook", async () => {
