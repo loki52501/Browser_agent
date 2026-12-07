@@ -802,6 +802,7 @@ describe.skipIf(!pgAvailable)("PgStore live Postgres integration", () => {
       "002_memory.sql",
       "003_auth_channels.sql",
       "004_scope_gate_facts.sql",
+      "005_tool_call_parent.sql",
     ]);
 
     const second = await runMigrations(pool);
@@ -880,6 +881,21 @@ describe.skipIf(!pgAvailable)("PgStore live Postgres integration", () => {
       isError: false,
       durationMs: 50,
     });
+
+    const child = await store.toolCalls.append({
+      taskId: task.id,
+      llmCallId: llm.id,
+      turn: 1,
+      toolName: "observe",
+      args: {},
+      resultText: "Weather 61F",
+      isError: false,
+      durationMs: 10,
+      parentToolCallId: tool.id,
+    });
+    expect(child.parentToolCallId).toBe(tool.id);
+    expect((await store.toolCalls.get(child.id))?.parentToolCallId).toBe(tool.id);
+    expect((await store.toolCalls.get(tool.id))?.parentToolCallId ?? null).toBeNull();
 
     const ret = await store.retrievalLogs.append({
       taskId: task.id,
