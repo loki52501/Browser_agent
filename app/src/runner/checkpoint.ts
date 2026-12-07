@@ -213,6 +213,10 @@ export function renderCheckpointText(cp: Checkpoint): string {
 
   lines.push(`Next intention: ${cp.next.length > 0 ? cp.next : "(none)"}`);
 
+  if (cp.composed) {
+    lines.push(`Composed text for the owner (type it exactly): ${cp.composed.text}`);
+  }
+
   if (cp.inflightStep !== null) {
     lines.push(
       `WARNING - Interrupted inflight step (outcome unknown; do NOT re-run blindly): ${formatStepSummary(cp.inflightStep.step)} [toolCallId=${cp.inflightStep.toolCallId}, startedAt=${cp.inflightStep.startedAt}]`,

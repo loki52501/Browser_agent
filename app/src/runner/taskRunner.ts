@@ -90,6 +90,7 @@ import type { HelperRunner } from "./helpers";
 import { MAX_HELPER_ROUNDS, orchestratorRoundNote, previousTaskContext, toolsForTurn } from "./orchestration";
 import { RUNNER_TOOLS } from "./tools";
 import { seek } from "./seek";
+import { COMPOSE_MIN_FILL_CHARS, composedApprovalNote, composeOwnerText, uncomposedLongFill } from "./compose";
 import { isConsentDismissal } from "./consent";
 import { formatSnapshotText } from "./snapshotText";
 import { clickWasCovered, resolveClickPoint, type ScreenshotStamp } from "./visualView";
@@ -2365,6 +2366,8 @@ export class TaskRunner implements Runner {
         return this.handleSendMessageTool(task, turn, llmCallId, toolCallId, args, startMs);
       case "seek":
         return this.handleSeekTool(task, control, turn, llmCallId, toolCallId, args, startMs);
+      case "compose":
+        return this.handleComposeTool(task, turn, llmCallId, toolCallId, args, startMs);
       case "finish":
         return this.handleFinishTool(
           task,
@@ -2600,6 +2603,21 @@ export class TaskRunner implements Runner {
     }
 
     const steps = rawSteps as Step[];
+    if (uncomposedLongFill(steps, task.checkpoint.composed)) {
+      await this.store.toolCalls.append({
+        id: toolCallId,
+        taskId: task.id,
+        llmCallId,
+        turn,
+        toolName: "act",
+        args,
+        resultText: `Refused: a fill of ${COMPOSE_MIN_FILL_CHARS}+ characters must be the exact text compose wrote. For text written for the owner, call compose with the owner's exact words, then fill the text it returns. No steps were run.`,
+        resultJson: { error: "uncomposed_text" },
+        isError: true,
+        durationMs: 0,
+      });
+      return { isError: true, terminated: false, cancelled: false };
+    }
     return this.runActSteps(
       task,
       control,
@@ -3819,6 +3837,100 @@ export class TaskRunner implements Runner {
     return { isError, terminated: false, cancelled: false };
   }
 
+  /**
+   * compose: text the owner wants posted in their name, from their exact words, with names
+   * checked against the page and the web. The text is kept on the checkpoint: act only
+   * types long text that matches it, and approvals show it to the owner.
+   */
+  private async handleComposeTool(
+    task: TaskRecord,
+    turn: number,
+    llmCallId: string,
+    toolCallId: string,
+    args: Record<string, unknown>,
+    startMs: number
+  ): Promise<{ isError: boolean; terminated: boolean; cancelled: boolean }> {
+    const field = (key: string) => (typeof args[key] === "string" ? (args[key] as string).trim() : "");
+    const request = {
+      ownerWords: field("ownerWords"),
+      purpose: field("purpose"),
+      subject: field("subject"),
+      language: field("language") || undefined,
+    };
+    let resultText: string;
+    let resultJson: Record<string, unknown>;
+    let isError = true;
+    let checkpoint = task.checkpoint;
+    if (!request.ownerWords || !request.purpose || !request.subject) {
+      resultText = "Invalid compose arguments: give ownerWords (the owner's exact words), purpose and subject.";
+      resultJson = { error: "invalid_args" };
+    } else {
+      try {
+        const webTools = this.webTools;
+        const { facts, result, firstProblems } = await composeOwnerText(request, {
+          llm: this.llm,
+          checkModel: process.env.HELPER_MODEL?.trim() || "claude-haiku-5-5",
+          readPage: async () => {
+            try {
+              const snap = await this.engine.snapshot({ screenshot: "never" });
+              return `${snap.title}\n${snap.pageText ?? ""}`;
+            } catch {
+              return null;
+            }
+          },
+          search: webTools ? (input) => webTools.search(input) : null,
+        });
+        resultJson = { facts, result, firstProblems };
+        const corrections = result.corrections.map((c) => `- ${c.said} -> ${c.used}`);
+        if (result.problems.length > 0) {
+          resultText = [
+            "compose could not write text that says only what the owner said:",
+            ...result.problems.map((p) => `- ${p}`),
+            "",
+            "Last draft (do not type it):",
+            result.text,
+            "",
+            "Ask the owner with ask_user how to word it, then call compose again with their words.",
+          ].join("\n");
+        } else {
+          isError = false;
+          checkpoint = { ...task.checkpoint, composed: { text: result.text, corrections: result.corrections } };
+          resultText = [
+            "Type this text exactly, character for character, with one act fill step:",
+            result.text,
+            "",
+            ...(corrections.length > 0
+              ? [
+                  "Name corrections (the owner said -> used):",
+                  ...corrections,
+                  "List every correction in your finish summary to the owner.",
+                ]
+              : ["Name corrections: none."]),
+          ].join("\n");
+        }
+      } catch (err) {
+        resultText = `compose failed: ${errorText(err)}`;
+        resultJson = { error: "compose_failed" };
+      }
+    }
+    await this.store.transaction(async (tx) => {
+      if (checkpoint !== task.checkpoint) await tx.tasks.updateCheckpoint(task.id, checkpoint);
+      await tx.toolCalls.append({
+        id: toolCallId,
+        taskId: task.id,
+        llmCallId,
+        turn,
+        toolName: "compose",
+        args,
+        resultText,
+        resultJson,
+        isError,
+        durationMs: Date.now() - startMs,
+      });
+    });
+    return { isError, terminated: false, cancelled: false };
+  }
+
   /** Helper rounds this task has already run (refused calls do not count). */
   private async helperRoundsSoFar(taskId: string): Promise<number> {
     const calls = await this.store.toolCalls.listByTask(taskId);
@@ -4782,6 +4894,9 @@ export class TaskRunner implements Runner {
   ): Promise<{ approval: ApprovalRecord; rawToken: string; approvalUrl?: string }> {
     let approval: ApprovalRecord;
     let rawToken: string;
+    // The owner sees the exact text going out under their name before approving.
+    const composed = task.checkpoint.composed;
+    if (composed) summary = `${summary}\n\n${composedApprovalNote(composed)}`;
 
     if (this.auth) {
       const created = await this.auth.createApprovalRequest({
