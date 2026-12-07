@@ -236,7 +236,8 @@ export type ToolName =
   | "web_decide"
   | "run_helpers"
   | "send_message"
-  | "seek";
+  | "seek"
+  | "compose";
 
 /** Tool names from before the primitives, still dispatched for old histories. */
 export type LegacyToolName = "look" | "navigate" | "note" | "run_skill";

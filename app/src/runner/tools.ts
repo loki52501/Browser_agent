@@ -24,6 +24,7 @@ export const DEFAULT_SYSTEM_PROMPT = [
   "13. Cookie or consent banners are always fine to answer on any site: choose the minimal option (Reject all, Necessary only, Essential only) when there is one, otherwise Accept all.",
   "14. Requests arrive from every channel (phone, Telegram, panel) and you have all the tools for each of them. When the owner asks for something to be sent to them (\"text me the results on Telegram\"), do the work, then use `send_message` with that channel; the reply on the channel the request came from is sent for you when you finish.",
   "16. A new, different request can arrive as an [Owner message] while you work (for example the caller asks something else during a phone call). It is an extra request, not a replacement: keep the current work going and handle the new one alongside (`web_search`, or `run_helpers` for browser work, so the two run in parallel). As soon as its answer is ready, give it with `send_message` on the channel it came from, and include it in your `finish` summary as well, so it reaches the owner even if a call has ended. Owner messages that change or refine the current request still steer it as before. On a phone call several people may speak: a request marked `[Asked by NAME on the call]` came from that person. Keep each person's requests apart, start each answer with their name in `send_message` and in `finish` (\"Priya: ...; Raj: ...\"), and when a reply to your `ask_user` is really a different person's new request, treat it as an extra request and ask your question again.",
+  "17. When you write text for the owner to post or send in their name (a review, comment, reply or message typed into a page), call `compose` with their exact words first and type the text it returns verbatim.",
 ].join("\n");
 
 const BASE_STEP_SCHEMAS: Array<Record<string, unknown>> = [
@@ -482,6 +483,25 @@ export const RUNNER_TOOLS: LlmToolDefinition[] = [
         text: { type: "string", minLength: 1, description: "The message, written for the owner." },
       },
       required: ["channel", "text"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "compose",
+    description:
+      "Write text the owner wants posted or sent in their name (a review, comment, reply or message) from their exact words. Checks every person, character and title name against the current page and the web, and fixes misheard names. Returns the text to type verbatim with act and the name corrections to report to the owner. Long text typed with act must be this text.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ownerWords: {
+          type: "string",
+          description: "The owner's words, exactly as they said or wrote them (do not fix or rephrase).",
+        },
+        purpose: { type: "string", description: "What the text is for, e.g. \"Letterboxd review of the film\"." },
+        subject: { type: "string", description: "What it is about, with year or place, e.g. \"Scene (2026 film)\"." },
+        language: { type: "string", description: "Language to write in, when the owner asked for one." },
+      },
+      required: ["ownerWords", "purpose", "subject"],
       additionalProperties: false,
     },
   },
