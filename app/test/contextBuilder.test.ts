@@ -175,7 +175,7 @@ describe("checkpoint manager", () => {
 });
 
 describe("runner tool definitions", () => {
-  it("defines the 14 runner tools with no pay or approve tool", () => {
+  it("defines the 15 runner tools with no pay or approve tool", () => {
     const names = RUNNER_TOOLS.map((t) => t.name);
     expect(names).toEqual([
       "observe",
@@ -191,9 +191,10 @@ describe("runner tool definitions", () => {
       "seek",
       "send_message",
       "compose",
+      "run_script",
       "finish",
     ]);
-    expect(names).toHaveLength(14);
+    expect(names).toHaveLength(15);
     expect(names).not.toContain("pay");
     expect(names).not.toContain("approve");
 
