@@ -44,12 +44,19 @@ The orchestrator can answer one turn with a short JavaScript script instead of o
 | Call | Runs |
 |---|---|
 | `search(queries)`, `decide(question, options?)` | `web_search`, `web_decide` |
+| `read(urls, objective?, { full, fresh }?)` | `read_page` |
 | `open(url)`, `act(steps)`, `observe()`, `seek(goal, maxMoves?)` | the same tools; `open` is an act with one navigate step |
 | `note(item, result)` | a checked item in the task checkpoint |
-| `parallel(...fns)` | up to 4 functions at once, which may call only `search`, `decide` and `observe` |
+| `parallel(...fns)` | up to 4 functions at once, which may call only `search`, `decide`, `read` and `observe` |
 | `sleep(ms)` | a pause of at most 5 s |
 
-Every call goes through the same handler as the orchestrator's own tool call, so every click still passes the safety gate. Each call is stored as its own tool call with `parent_tool_call_id` set to the script's call, and `finish` can cite it. A step that needs your approval, a step the gate blocks, and a CAPTCHA or login all stop the script there: the orchestrator then runs that step with a normal `act` (or `hand_off`), so approvals work exactly as before. Browser calls wait until the task has made a web search. A script stops after 90 s, 40 calls or 64 MB, and keeps at most 8,000 characters of its returned value. If the app restarts during a script, the script is marked "outcome unknown" and is not run again.
+Every call goes through the same handler as the orchestrator's own tool call, so every click still passes the safety gate. Each call is stored as its own tool call with `parent_tool_call_id` set to the script's call, and `finish` can cite it. A step that needs your approval, a step the gate blocks, and a CAPTCHA or login all stop the script there: the orchestrator then runs that step with a normal `act` (or `hand_off`), so approvals work exactly as before. Browser calls and `read` wait until the task has made a web search. A script stops after 90 s, 40 calls or 64 MB, and keeps at most 8,000 characters of its returned value. If the app restarts during a script, the script is marked "outcome unknown" and is not run again.
+
+## Reading without the browser
+
+When the agent only needs to read a page, it reads it through Parallel's Extract API instead of opening a Chrome tab: `read_page` for the orchestrator and helpers, `read(urls, objective?, { full, fresh }?)` inside a script. With an objective it gets the relevant excerpts; with `full`, or with no objective, it gets the page text. `fresh: true` asks for a copy at most 10 minutes old, for live data. Chrome stays for clicks, logins, JavaScript-rendered pages and screenshots. A page that came back with an error, with under 300 characters, or as a "enable JavaScript" or bot-check page is marked `needs_browser`, and the agent opens it with `open` and `observe`.
+
+Reading is unlocked by the first web search, like the browser tools. It refuses non-http(s) URLs, localhost, private and link-local addresses, `.local` and `.internal` names, the app's own pages (the panel, the phone webhook, `/approve`, `/portal`) and any URL with a `token`, and strips secret-looking query parameters (`key`, `sig`, `session`, `code`, ...) before a URL is sent or saved. Extract fetches pages from Parallel's servers, not this one. A helper that only reads never opens a tab, so it does not wait for memory.
 
 ## Requirements
 
