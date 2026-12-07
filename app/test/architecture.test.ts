@@ -435,6 +435,18 @@ function checkRelativeImportForLayer(
     return null;
   }
 
+  if (isUnder(file, "runner/script")) {
+    if (!isUnder(target, "runner/script") && !isUnder(target, "model/types")) {
+      return {
+        file,
+        line,
+        rule: "script-sandbox-boundary",
+        message: `runner/script/ may only import runner/script/ and model/types (found "${specifier}" -> "${target}")`,
+      };
+    }
+    return null;
+  }
+
   if (isUnder(file, "runner")) {
     if (isUnder(target, "channels") || target === "main") {
       return {
@@ -690,6 +702,22 @@ describe("architecture checker self-tests", () => {
       import type { AuthService } from "../auth/Auth";
     `;
     expect(checkFileArchitecture("runner/Loop.ts", goodCode)).toEqual([]);
+  });
+
+  it("keeps the run_script sandbox away from the runner, store and SDK", () => {
+    for (const code of [
+      `import { TaskRunner } from "../taskRunner";`,
+      `import type { Store } from "../../model/store/Store";`,
+      `import Anthropic from "@anthropic-ai/sdk";`,
+    ]) {
+      expect(checkFileArchitecture("runner/script/sandbox.ts", code)).toHaveLength(1);
+    }
+    expect(
+      checkFileArchitecture(
+        "runner/script/sandbox.ts",
+        `import { PRIMITIVES } from "./types";\nimport type { Step } from "../../model/types";`,
+      ),
+    ).toEqual([]);
   });
 
   it("detects raw SQL outside model/store/ while ignoring comments and normal UI prose", () => {
