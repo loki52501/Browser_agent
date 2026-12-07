@@ -345,6 +345,7 @@ async function main(): Promise<void> {
     llm,
     gate,
     webTools,
+    readOwnHosts,
     memory,
     makeEngine: (session, profileDir, tabGroup) =>
       // With BROWSER_CDP: a tab of its own in the one shared browser (shared cookies, so a bot
