@@ -18,9 +18,9 @@ const castSearch: WebSearchResponse = {
 };
 
 const realCast: NamedEntity[] = [
-  { name: "Suriya", role: "actor as Vikram", source: CAST_URL },
-  { name: "Nazriya Nazim", role: "actor as Meera", source: CAST_URL },
-  { name: "Arun Matheswaran", role: "director", source: CAST_URL },
+  { name: "Suriya", role: "actor as Vikram", source: "s1" },
+  { name: "Nazriya Nazim", role: "actor as Meera", source: "s1" },
+  { name: "Arun Matheswaran", role: "director", source: "s1" },
 ];
 
 type Draft = { text: string; corrections: NameCorrection[] };
@@ -151,7 +151,7 @@ describe("compose: text written for the owner", () => {
   it("drops a cast member the model names but no source contains", async () => {
     const entities: NamedEntity[] = [
       ...realCast,
-      { name: "Vijay Sethupathi", role: "actor", source: CAST_URL },
+      { name: "Vijay Sethupathi", role: "actor", source: "s1" },
       { name: "Fahadh Faasil", role: "actor", source: "page" },
     ];
     const asVijay: Draft = {
@@ -166,6 +166,8 @@ describe("compose: text written for the owner", () => {
     const { facts, result } = await composeOwnerText(request, deps(llm, "Scene (2026). Now showing."));
 
     expect(facts.entities.map((e) => e.name)).toEqual(["Suriya", "Nazriya Nazim", "Arun Matheswaran"]);
+    // The model cites the short id s1; the fact sheet keeps the search result's URL.
+    expect(facts.entities.map((e) => e.source)).toEqual([CAST_URL, CAST_URL, CAST_URL]);
     expect(draftPrompts(llm)[0]).not.toContain("Vijay Sethupathi");
     expect(result.problems.join("\n")).toContain("Vijay Sethupathi");
   });

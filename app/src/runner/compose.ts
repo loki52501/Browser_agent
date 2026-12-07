@@ -69,9 +69,12 @@ const APPROVAL_TEXT_MAX_CHARS = 1_500;
 const PAGE_SOURCE_MAX_CHARS = 15_000;
 const SEARCH_SOURCE_MAX_CHARS = 4_000;
 const MAX_SEARCH_SOURCES = 6;
+const MAX_ENTITIES = 40;
 
 interface Source {
   id: string;
+  /** Where a search source came from; the page has none. */
+  url?: string;
   text: string;
 }
 
@@ -80,6 +83,7 @@ const EXTRACT_SYSTEM = [
   "List cast members with the character each plays (role \"actor as CHARACTER\"), characters, directors, writers, composers and other crew, and the subject's own title.",
   "Copy every name exactly as the cited source writes it. `source` is the id of the source the name is written in, exactly as given in brackets.",
   "List only names written in the sources; never add a name from memory.",
+  `List at most ${MAX_ENTITIES} names, the most prominent first (title, director, lead cast).`,
 ].join("\n");
 
 const DRAFT_SYSTEM = [
@@ -174,9 +178,10 @@ async function gatherFacts(subject: string, deps: ComposeDeps): Promise<FactShee
         objective: `The real names connected with ${subject}: full cast and the characters they play, director, writers and crew.`,
         queries: [`${subject} cast characters`, `${subject} director crew`],
       });
-      for (const r of res.results.slice(0, MAX_SEARCH_SOURCES)) {
-        sources.push({ id: r.url, text: [r.title, ...r.excerpts].join("\n").slice(0, SEARCH_SOURCE_MAX_CHARS) });
-      }
+      // Short ids, not URLs: the model repeats the id for every name it lists.
+      res.results.slice(0, MAX_SEARCH_SOURCES).forEach((r, i) => {
+        sources.push({ id: `s${i + 1}`, url: r.url, text: [r.title, ...r.excerpts].join("\n").slice(0, SEARCH_SOURCE_MAX_CHARS) });
+      });
     } catch {
       // A failed search leaves the page as the only source; the draft then keeps unmatched names.
     }
@@ -190,7 +195,7 @@ async function gatherFacts(subject: string, deps: ComposeDeps): Promise<FactShee
     schemaName: "FactSheet",
     schema: ENTITIES_SCHEMA,
     effort: "low",
-    maxTokens: 2_000,
+    maxTokens: 6_000,
   });
   return { subject, entities: groundedEntities(res.data.entities, sources) };
 }
@@ -205,7 +210,8 @@ function groundedEntities(entities: NamedEntity[], sources: Source[]): NamedEnti
     const sourceText = textById.get(e.source);
     if (!name || !sourceText?.includes(name) || seen.has(name)) continue;
     seen.add(name);
-    kept.push({ name: e.name.trim(), role: e.role.trim(), source: e.source });
+    const url = sources.find((s) => s.id === e.source)?.url;
+    kept.push({ name: e.name.trim(), role: e.role.trim(), source: url ?? e.source });
   }
   return kept;
 }
