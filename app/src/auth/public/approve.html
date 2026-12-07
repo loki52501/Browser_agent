@@ -318,6 +318,12 @@
     (function () {
       const state = {{APPROVAL_BOOTSTRAP_JSON}};
       const token = new URLSearchParams(window.location.search).get("token") || "";
+      // The page is served at <mount>/<id> (the panel and the phone server mount it at /approve),
+      // so its API calls hang off the page's own path.
+      const pagePath = window.location.pathname.replace(/\/+$/, "");
+      function apiUrl(action) {
+        return pagePath + "/" + action + "?token=" + encodeURIComponent(token);
+      }
       let useFallbackEmailCode = false;
       let busy = false;
 
@@ -404,7 +410,7 @@
           }
 
           const res = await fetch(
-            "/" + encodeURIComponent(state.approvalId) + "/decision?token=" + encodeURIComponent(token),
+            apiUrl("decision"),
             {
               method: "POST",
               headers: {
@@ -442,7 +448,7 @@
         renderState(state);
         try {
           const res = await fetch(
-            "/" + encodeURIComponent(state.approvalId) + "/email-code?token=" + encodeURIComponent(token),
+            apiUrl("email-code"),
             {
               method: "POST",
               headers: {
@@ -493,7 +499,7 @@
           }
           try {
             const res = await fetch(
-              "/" + encodeURIComponent(state.approvalId) + "/status?token=" + encodeURIComponent(token),
+              apiUrl("status"),
               { headers: { "x-approval-token": token } }
             );
             if (res.ok) {
