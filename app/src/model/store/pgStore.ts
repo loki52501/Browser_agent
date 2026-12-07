@@ -321,6 +321,7 @@ function mapToolCall(row: DbRow): ToolCallRecord {
         : null,
     durationMs: Number(row.duration_ms),
     createdAt: toIso(row.created_at),
+    ...(row.parent_tool_call_id ? { parentToolCallId: String(row.parent_tool_call_id) } : {}),
   };
 }
 
@@ -1221,11 +1222,12 @@ export class PgStore implements Store {
 
       const res = await this.query<DbRow>(
         `INSERT INTO tool_calls (
-           id, task_id, turn, tool_name, args_json, result_json, status, screenshot_path, duration_ms
+           id, task_id, turn, tool_name, args_json, result_json, status, screenshot_path, duration_ms,
+           parent_tool_call_id
          )
          VALUES (
            COALESCE($1::uuid, gen_random_uuid()),
-           $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8, $9
+           $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8, $9, $10
          )
          RETURNING *`,
         [
@@ -1238,6 +1240,7 @@ export class PgStore implements Store {
           input.isError ? "error" : "ok",
           input.screenshotPath ?? null,
           input.durationMs,
+          input.parentToolCallId ?? null,
         ],
       );
       return mapToolCall(res.rows[0]);

@@ -123,6 +123,7 @@ describe("SQL migrations", () => {
       "002_memory.sql",
       "003_auth_channels.sql",
       "004_scope_gate_facts.sql",
+      "005_tool_call_parent.sql",
     ]);
     expect(DEFAULT_MIGRATIONS_DIR).toBe(MIGRATIONS_DIR);
   });
@@ -250,6 +251,7 @@ describe("migrator", () => {
       "002_memory.sql",
       "003_auth_channels.sql",
       "004_scope_gate_facts.sql",
+      "005_tool_call_parent.sql",
     ]);
     expect(mock.released).toBe(true);
 
@@ -259,8 +261,8 @@ describe("migrator", () => {
 
     const beginCount = sqlTexts.filter((s) => s === "BEGIN").length;
     const commitCount = sqlTexts.filter((s) => s === "COMMIT").length;
-    expect(beginCount).toBe(3);
-    expect(commitCount).toBe(3);
+    expect(beginCount).toBe(4);
+    expect(commitCount).toBe(4);
 
     const insertParams = mock.queries
       .filter((q) => q.sql.startsWith("INSERT INTO schema_migrations"))
@@ -269,6 +271,7 @@ describe("migrator", () => {
       "002_memory.sql",
       "003_auth_channels.sql",
       "004_scope_gate_facts.sql",
+      "005_tool_call_parent.sql",
     ]);
   });
 

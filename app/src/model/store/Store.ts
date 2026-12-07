@@ -104,6 +104,8 @@ export interface AppendToolCallInput {
   isError: boolean;
   screenshotPath?: string | null;
   durationMs: number;
+  /** The run_script call this primitive ran inside. */
+  parentToolCallId?: string | null;
 }
 
 /** Input for creating a pending approval request. */

@@ -125,6 +125,17 @@ export function clearInflightStep(cp: Checkpoint): Checkpoint {
   };
 }
 
+/** Write-ahead for a whole run_script: recorded before its first primitive runs. */
+export function setInflightScript(cp: Checkpoint, toolCallId: string, purpose: string, now?: Date): Checkpoint {
+  return { ...cp, inflightScript: { toolCallId, purpose, startedAt: (now ?? new Date()).toISOString() } };
+}
+
+/** Clears the run_script marker once the script's row is written. */
+export function clearInflightScript(cp: Checkpoint): Checkpoint {
+  const { inflightScript: _done, ...rest } = cp;
+  return rest;
+}
+
 /**
  * Increment the count of rejected `finish` claims for this task.
  */
