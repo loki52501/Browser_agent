@@ -5113,9 +5113,15 @@ export class TaskRunner implements Runner {
     const loopCalls = llmCalls.filter((c) => c.purpose === "loop");
     const toolsByLlmId = new Map<string, ToolCallRecord[]>();
     const orphanTools: ToolCallRecord[] = [];
+    // A run_script's primitives are not tool calls of their own: they go under its result.
+    const childrenByParent = new Map<string, ToolCallRecord[]>();
 
     for (const tc of toolCalls) {
-      if (tc.llmCallId) {
+      if (tc.parentToolCallId) {
+        const arr = childrenByParent.get(tc.parentToolCallId) ?? [];
+        arr.push(tc);
+        childrenByParent.set(tc.parentToolCallId, arr);
+      } else if (tc.llmCallId) {
         const arr = toolsByLlmId.get(tc.llmCallId) ?? [];
         arr.push(tc);
         toolsByLlmId.set(tc.llmCallId, arr);
@@ -5135,8 +5141,9 @@ export class TaskRunner implements Runner {
       if ((isObserveTool(tc.toolName) || tc.resultJson?.pageView !== undefined) && snap) {
         latestSnapshot = snap;
       }
+      const children = (childrenByParent.get(tc.id) ?? []).map((child) => toContextTool(child).result);
       return {
-        call: { id: tc.id, name: tc.toolName, input: tc.args },
+        call: { id: tc.id, name: tc.toolName, input: tc.args, ...(children.length > 0 ? { children } : {}) },
         result: {
           toolCallId: tc.id,
           toolName: tc.toolName,

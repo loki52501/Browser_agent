@@ -21,6 +21,8 @@ export interface ContextToolCall {
   id: string;
   name: ToolName | string;
   input: Record<string, unknown>;
+  /** For run_script: the primitives it ran, shown as one-line stubs under its result. */
+  children?: ContextToolResult[];
 }
 
 /** Result returned for a tool call during a completed turn. */
@@ -215,6 +217,15 @@ function formatToolStub(
   return `${call.name}: ${errorPrefix}${summary}`;
 }
 
+/** A run_script's primitives as stubs with their ids, so `finish` can cite them. */
+function withChildStubs(text: string, children: ContextToolResult[] | undefined): string {
+  if (!children || children.length === 0) return text;
+  const lines = children.map(
+    (r) => `- [toolCallId: ${r.toolCallId}] ${formatToolStub({ id: r.toolCallId, name: r.toolName, input: {} }, r)}`,
+  );
+  return `${text}\nCalls this script made:\n${lines.join("\n")}`;
+}
+
 function formatFullLookText(result: ContextToolResult): string {
   const snapshot = result.snapshot;
   if (!snapshot) {
@@ -354,10 +365,11 @@ function buildToolResultBlockBody(
 
   // An act's page view stays only while no later look or act shows the page.
   const cut = result.resultText.indexOf(ACT_PAGE_VIEW_MARKER);
-  const text =
+  const ownText =
     cut >= 0 && !isNewestLook
       ? `${result.resultText.slice(0, cut)}\n(page view left out: a newer one shows the page)`
       : result.resultText;
+  const text = withChildStubs(ownText, call.children);
   return {
     type: "tool_result",
     toolUseId: call.id,
