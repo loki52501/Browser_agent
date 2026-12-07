@@ -526,7 +526,7 @@ export const RUNNER_TOOLS: LlmToolDefinition[] = [
   {
     name: "run_script",
     description:
-      "Run a short JavaScript script (an async function body) that calls tools and returns a JSON value. Each call returns { toolCallId, text, isError, data }: search(queries), decide(question, { state, type, criteria }?), open(url), observe(), act(steps), seek(goal, maxMoves?), note(item, result), parallel(...fns) (at most 4 at once; search, decide, observe only), sleep(ms <= 5000). Browser calls need a search first. A step that needs approval, is blocked or needs hand_off stops the script; run it yourself next. Limits: 90 s, 40 calls, 64 MB, 8,000 characters returned.",
+      "Run a short JavaScript script (an async function body) that calls tools and returns a JSON value. Each call returns { toolCallId, text, isError, data }: search(queries), decide(question, { state, type, criteria }?), read(urls, objective?, { full, fresh }?), open(url), observe(), act(steps), seek(goal, maxMoves?), note(item, result), parallel(...fns) (at most 4 at once; search, decide, read, observe only), sleep(ms <= 5000). Browser calls and read need a search first. A step that needs approval, is blocked or needs hand_off stops the script; run it yourself next. Limits: 90 s, 40 calls, 64 MB, 8,000 characters returned.",
     inputSchema: {
       type: "object",
       properties: {

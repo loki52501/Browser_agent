@@ -163,4 +163,66 @@ describe("read_page in the runner", () => {
     expect(all).toContain(`read_page: read · ${WEATHER_URL} · \\"Paris weather\\" · ${WEATHER_TEXT.length} chars`);
     expect(all).not.toContain("Light winds");
   });
+
+});
+
+describe("read() in run_script", () => {
+  it("reads after search(), in parallel(), as child rows of the script", async () => {
+    const { store, llm, web, runner, engineCalls } = setup();
+    llm.queueCall(
+      response([
+        toolUse("run_script", {
+          purpose: "Read the forecast twice",
+          code: `const s = await search(["paris weather"]);
+                 const one = await read(s.data.urls[0], "today's temperature", { fresh: true });
+                 const [a, b] = await parallel(() => read([s.data.urls[0]], { full: true }), () => read("https://missing.example.com/"));
+                 return { one: one.text, a: a.data.reads[0].status, b: b.data.reads[0].status };`,
+        }),
+      ])
+    );
+    llm.queueCall(response([toolUse("finish", { status: "could_not", summary: "x", evidence: [] })]));
+    llm.queueJsonData({ verdict: "not_met", reason: "x" });
+
+    const taskId = await startTask(runner, "Paris weather");
+    await runner.waitForIdle();
+
+    const rows = await store.toolCalls.listByTask(taskId);
+    const script = rows.find((r) => r.toolName === "run_script")!;
+    expect(script.resultJson?.status).toBe("ok");
+    expect(script.resultJson?.primitiveCount).toBe(4);
+    const value = JSON.parse(String(script.resultJson?.valueText));
+    expect(value.one).toContain("Paris today: 18°C, sunny.");
+    expect([value.a, value.b]).toEqual(["read", "needs_browser"]);
+    const reads = rows.filter((r) => r.toolName === "read_page");
+    expect(reads).toHaveLength(3);
+    for (const r of reads) expect(r.parentToolCallId).toBe(script.id);
+    expect(web.extractCalls.map((c) => [c.objective ?? null, c.mode.kind, c.fresh ?? false])).toEqual(
+      expect.arrayContaining([
+        ["today's temperature", "excerpts", true],
+        [null, "full", false],
+      ])
+    );
+    expect(engineCalls.filter((c) => c !== "url")).toEqual([]);
+  });
+
+  it("refuses read() until the task has searched", async () => {
+    const { store, llm, web, runner } = setup();
+    llm.queueCall(
+      response([
+        toolUse("run_script", {
+          purpose: "Read without searching",
+          code: `try { await read("${WEATHER_URL}"); return "read"; } catch (e) { return String(e.message); }`,
+        }),
+      ])
+    );
+    llm.queueCall(response([toolUse("finish", { status: "could_not", summary: "x", evidence: [] })]));
+    llm.queueJsonData({ verdict: "not_met", reason: "x" });
+
+    const taskId = await startTask(runner, "Paris weather");
+    await runner.waitForIdle();
+
+    const script = (await store.toolCalls.listByTask(taskId)).find((r) => r.toolName === "run_script")!;
+    expect(String(script.resultJson?.valueText)).toContain("read() needs a web search first");
+    expect(web.extractCalls).toHaveLength(0);
+  });
 });
