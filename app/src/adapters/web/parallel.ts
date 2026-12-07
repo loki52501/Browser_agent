@@ -1,6 +1,6 @@
 /**
- * Parallel Web Systems APIs used as agent tools: Search (`POST /v1/search`) and
- * Decisions (`POST /v1/decisions`). Plain fetch; the key comes from PARALLEL_API_KEY.
+ * Parallel Web Systems APIs used as agent tools: Search (`POST /v1/search`), Extract
+ * (`POST /v1/extract`) and Decisions (`POST /v1/decisions`). Plain fetch; the key comes from PARALLEL_API_KEY.
  * Results are returned as data for the model; page text is never treated as instructions.
  */
 
@@ -26,9 +26,43 @@ export interface WebDecisionResponse {
   citations: Array<{ url: string; title?: string }>;
 }
 
+/** One Extract call: pages read on Parallel's servers, without our browser. */
+export interface ExtractInput {
+  /** 1-20 URLs (read_page allows 1-5). */
+  urls: string[];
+  objective?: string;
+  mode: { kind: "excerpts"; maxChars: number } | { kind: "full"; maxChars: number };
+  /** Live data: a cached copy may be at most 10 minutes old. */
+  fresh?: boolean;
+}
+
+export interface ExtractResult {
+  url: string;
+  title: string | null;
+  publishDate: string | null;
+  excerpts: string[];
+  fullContent: string | null;
+}
+
+export interface ExtractError {
+  url: string;
+  errorType: string;
+  httpStatus: number | null;
+  content: string | null;
+}
+
+export interface ExtractResponse {
+  extractId: string;
+  results: ExtractResult[];
+  errors: ExtractError[];
+  warnings: Array<{ type: string; message: string }>;
+  usage: Array<{ name: string; count: number }>;
+}
+
 /** What the runner and helpers need from a web search/decision provider. */
 export interface WebTools {
   search(input: { objective?: string; queries: string[]; mode?: "turbo" | "fast" | "basic" | "advanced" }): Promise<WebSearchResponse>;
+  extract(input: ExtractInput): Promise<ExtractResponse>;
   decide(input: { state: unknown; questions: Record<string, DecisionQuestion> }): Promise<WebDecisionResponse>;
 }
 
@@ -98,6 +132,46 @@ export class ParallelWebTools implements WebTools {
         publishDate: r.publish_date ?? null,
         excerpts: Array.isArray(r.excerpts) ? r.excerpts.map(String) : [],
       })),
+    };
+  }
+
+  /**
+   * The body takes only `urls`, `objective` and `advanced_settings` at the top level: Extract
+   * answers 422 to a top-level `full_content`, `excerpts` or `fetch_policy`.
+   */
+  async extract(input: ExtractInput): Promise<ExtractResponse> {
+    const settings: Record<string, unknown> =
+      input.mode.kind === "full"
+        ? { full_content: { max_chars_per_result: input.mode.maxChars } }
+        : { excerpt_settings: { max_chars_per_result: input.mode.maxChars } };
+    if (input.fresh) settings.fetch_policy = { max_age_seconds: 600, timeout_seconds: 20 };
+    const body: Record<string, unknown> = { urls: input.urls };
+    if (input.objective) body.objective = input.objective;
+    body.advanced_settings = settings;
+    const raw = (await this.post("/v1/extract", body)) as {
+      extract_id?: string;
+      results?: Array<{ url?: string; title?: string | null; publish_date?: string | null; excerpts?: unknown; full_content?: string | null }>;
+      errors?: Array<{ url?: string; error_type?: string; http_status_code?: number | null; content?: string | null }>;
+      warnings?: Array<{ type?: string; message?: string }> | null;
+      usage?: Array<{ name?: string; count?: number }> | null;
+    };
+    return {
+      extractId: String(raw.extract_id ?? ""),
+      results: (raw.results ?? []).map((r) => ({
+        url: String(r.url ?? ""),
+        title: typeof r.title === "string" ? r.title : null,
+        publishDate: typeof r.publish_date === "string" ? r.publish_date : null,
+        excerpts: Array.isArray(r.excerpts) ? r.excerpts.map(String) : [],
+        fullContent: typeof r.full_content === "string" ? r.full_content : null,
+      })),
+      errors: (raw.errors ?? []).map((e) => ({
+        url: String(e.url ?? ""),
+        errorType: String(e.error_type ?? "error"),
+        httpStatus: typeof e.http_status_code === "number" ? e.http_status_code : null,
+        content: typeof e.content === "string" ? e.content : null,
+      })),
+      warnings: (raw.warnings ?? []).map((w) => ({ type: String(w.type ?? ""), message: String(w.message ?? "") })),
+      usage: (raw.usage ?? []).map((u) => ({ name: String(u.name ?? ""), count: Number(u.count ?? 0) })),
     };
   }
 

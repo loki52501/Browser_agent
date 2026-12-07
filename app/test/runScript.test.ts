@@ -26,6 +26,7 @@ const webTools: WebTools = {
     results: [{ url: `${shopUrl}/weather`, title: `Weather for ${queries[0]}`, excerpts: ["Forecast for Paris"] }],
   }),
   decide: async () => ({ answers: {}, citations: [] }),
+  extract: async () => ({ extractId: "x1", results: [], errors: [], warnings: [], usage: [] }),
 };
 
 function setup(opts: { engine?: Partial<FakeEngineOptions>; scopeModel?: string; store?: FakeStore } = {}) {
