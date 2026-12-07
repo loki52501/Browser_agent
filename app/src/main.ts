@@ -39,6 +39,7 @@ import { createPgStore } from "./model/store/pgStore";
 import type { TaskEvent } from "./model/types";
 import { DeterministicGate } from "./runner/gate";
 import { detectVerificationGate, HandoffManager } from "./runner/handoff";
+import { createMemoryGuard, watchMemory } from "./runner/memoryGuard";
 import { OutboxWorker } from "./runner/outbox";
 import { PhoneCallCoordinator } from "./runner/phoneCalls";
 import { createPortalRouter } from "./runner/portal/router";
@@ -266,6 +267,7 @@ async function main(): Promise<void> {
     profileDir: path.resolve(APP_ROOT, config.profileDir),
     session: "agent-app",
     cdp: config.browserCdp,
+    tabGroup: "lead",
   });
   await engine.start();
 
@@ -327,19 +329,22 @@ async function main(): Promise<void> {
     `http://127.0.0.1:${config.panelPort}`;
 
   const webTools = webToolsFromEnv();
+  const memory = createMemoryGuard({ floorMb: config.memoryFloorMb, tabMb: config.memoryTabMb });
+  watchMemory(memory);
   const helpers = new ParallelHelperRunner({
     llm,
     gate,
     webTools,
-    makeEngine: (session, profileDir) =>
+    memory,
+    makeEngine: (session, profileDir, tabGroup) =>
       // With BROWSER_CDP: a tab of its own in the one shared browser (shared cookies, so a bot
       // check solved once helps every helper). Without: agent-browser's own Chromium per helper.
-      new AgentBrowserEngine({ allowedOrigin: "*", chromePath: "", profileDir, session, cdp: config.browserCdp }),
+      new AgentBrowserEngine({ allowedOrigin: "*", chromePath: "", profileDir, session, cdp: config.browserCdp, tabGroup }),
     model: process.env.HELPER_MODEL?.trim() || "claude-haiku-5-5",
     seekModel: process.env.SEEK_MODEL?.trim() || "claude-haiku-5-5",
     screenshotDir: path.resolve(APP_ROOT, config.screenshotDir),
   });
-  console.log(`Web tools (Parallel): ${webTools ? "enabled" : "disabled (no PARALLEL_API_KEY)"}; helpers: up to 4 in parallel`);
+  console.log(`Web tools (Parallel): ${webTools ? "enabled" : "disabled (no PARALLEL_API_KEY)"}; helpers: up to 4 in parallel, each when a tab fits above ${config.memoryFloorMb} MB free (now ${memory.freeMb()} MB)`);
   console.log(
     config.browserCdp
       ? `Browser: one shared browser at CDP ${config.browserCdp}; the orchestrator and each helper work in their own tab`

@@ -1,0 +1,8 @@
+{
+  "manifest_version": 3,
+  "name": "Agent tab groups",
+  "version": "1",
+  "description": "Groups the agent app's tabs in the shared browser: one Chrome tab group per agent.",
+  "permissions": ["tabs", "tabGroups", "debugger"],
+  "background": { "service_worker": "agent-tab-groups.js" }
+}

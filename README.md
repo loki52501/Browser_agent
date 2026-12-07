@@ -80,7 +80,9 @@ npx -y playwright install-deps chromium
 
 Leave `CHROME_PATH` empty in `.env` on Linux: the app then uses agent-browser's Chromium.
 
-**One shared browser (optional).** To watch the agent in a browser you can see (e.g. over noVNC), start Chromium yourself with `--remote-debugging-port=9222` and set `BROWSER_CDP=9222`. The app then launches no browsers: the orchestrator and every helper each work in their own tab of that one window, sharing its cookies (a bot check solved once helps every tab). Helper tabs close when the helper finishes.
+**One shared browser (optional).** To watch the agent in a browser you can see (e.g. over noVNC), start Chromium yourself with `--remote-debugging-port=9222` and set `BROWSER_CDP=9222`. The app then launches no browsers: the orchestrator and every helper each work in their own tab of that one window, sharing its cookies (a bot check solved once helps every tab). Helper tabs close when the helper finishes. Add `--load-extension=<repo>/app/browser-ext/tab-groups` to that Chromium and each agent's tabs sit in their own Chrome tab group: `lead` for the orchestrator, `task <id>` for one task's helpers.
+
+**Memory.** A helper opens its tab only while one more tab (`MEMORY_TAB_MB`, default 250) fits above `MEMORY_FLOOR_MB` free (default 400). Otherwise it waits up to a minute, then reports that it was blocked. Running helpers stop early when free memory falls under the floor, and the app logs when that starts and ends.
 
 ### 4. Postgres
 
@@ -110,6 +112,8 @@ nano .env
 | `PARALLEL_API_KEY` | strongly recommended | Parallel Search and Decisions; without it there is no web-search-first step |
 | `CHROME_PATH` | no | Leave empty on Linux |
 | `BROWSER_CDP` | no | CDP port/URL of a Chrome you started (e.g. `9222`): work in tabs of that one browser instead of launching Chromium |
+| `MEMORY_FLOOR_MB` | no | Free memory (MB) helpers never plan to go under (default 400) |
+| `MEMORY_TAB_MB` | no | Expected memory of one agent tab (MB, default 250) |
 | `PROFILE_DIR` | no | The orchestrator's browser profile folder (default `.profile`); sites you sign into stay signed in |
 | `ALLOW_REAL_WEB` | no | `true` to browse the real web (default) |
 | `PANEL_PORT` / `VAPI_PORT` | no | 4200 (panel) and 4300 (Vapi webhook, approvals, portal) |

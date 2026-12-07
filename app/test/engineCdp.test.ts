@@ -78,4 +78,33 @@ describe("AgentBrowserEngine with cdp", () => {
     await engine.stop();
     expect(calls).toEqual(["get url", "tab close", "close"]);
   });
+
+  it("puts its tab in its tab group, and a replacement tab too", async () => {
+    const calls: string[] = [];
+    const joined: string[] = [];
+    let gone = false;
+    const exec = async (args: string[]) => {
+      const cmd = args.slice(5).join(" ");
+      calls.push(cmd);
+      if (cmd === "open about:blank --json") return { code: 0, stdout: '{"success":true,"data":{"targetId":"T1"}}', stderr: "" };
+      if (cmd === "tab new about:blank --json") {
+        gone = false;
+        return { code: 0, stdout: '{"success":true,"data":{"targetId":"T2"}}', stderr: "" };
+      }
+      if (gone) return { code: 1, stdout: "", stderr: "tab_gone" };
+      return { code: 0, stdout: "https://example.com/", stderr: "" };
+    };
+    const engine = new AgentBrowserEngine({
+      allowedOrigin: "*", chromePath: "", profileDir: "/x", session: "helper-z", cdp: "9222", exec,
+      tabGroup: "task ab12",
+      joinTabGroup: async (targetId, title) => {
+        joined.push(`${targetId} ${title}`);
+      },
+    });
+    await engine.open("https://example.com/");
+    gone = true;
+    await engine.url();
+    expect(joined).toEqual(["T1 task ab12", "T2 task ab12"]);
+    expect(calls.slice(0, 3)).toEqual(["open about:blank --json", "tab keep live", "open https://example.com/"]);
+  });
 });
