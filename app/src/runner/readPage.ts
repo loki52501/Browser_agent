@@ -43,7 +43,10 @@ export function checkReadUrl(raw: string, ownHosts: readonly string[]): UrlVerdi
   } catch {
     return { ok: false, url: raw.split(/[?#]/)[0].slice(0, 200), reason: "not a valid URL" };
   }
-  const carriesToken = u.searchParams.has("token");
+  // A fragment never reaches the page's server, so Extract does not need it; it may hold a token.
+  const fragmentToken = /(?:^#|[#&;?])token=/i.test(u.hash);
+  u.hash = "";
+  const carriesToken = u.searchParams.has("token") || fragmentToken;
   for (const name of [...u.searchParams.keys()]) {
     if (SENSITIVE_PARAMS.test(name)) u.searchParams.delete(name);
   }
@@ -57,12 +60,12 @@ export function checkReadUrl(raw: string, ownHosts: readonly string[]): UrlVerdi
   if (hadCredentials) return refuse("the URL carries a user name or password");
   if (carriesToken) return refuse("the URL carries a token");
   const host = u.hostname.toLowerCase().replace(/\.$/, "");
-  if (host === "localhost" || host.endsWith(".localhost")) return refuse("localhost is not readable");
+  if (host === "localhost" || host.endsWith(".localhost") || host === "localhost.localdomain") return refuse("localhost is not readable");
   if (host.endsWith(".local") || host.endsWith(".internal")) return refuse("a local network name is not readable");
   const ipReason = privateIpReason(host);
   if (ipReason) return refuse(ipReason);
   if (!host.includes(".") && !host.startsWith("[")) return refuse("not a public host name");
-  if (isOwnHost(u, ownHosts) || /^\/(?:approve|portal)(?:\/|$)/i.test(u.pathname)) {
+  if (isOwnHost(host, u, ownHosts) || /^\/(?:approve|portal)(?:\/|$)/i.test(u.pathname)) {
     return refuse("this is the app's own page");
   }
   return { ok: true, url };
@@ -92,12 +95,13 @@ function privateIpReason(host: string): string | null {
   return isPrivate ? "a private, loopback or link-local address is not readable" : null;
 }
 
-function isOwnHost(u: URL, ownHosts: readonly string[]): boolean {
+/** `host`: lower case, without a trailing dot, so "Example.COM." matches "example.com". */
+function isOwnHost(host: string, u: URL, ownHosts: readonly string[]): boolean {
   const port = u.port || (u.protocol === "https:" ? "443" : "80");
   return ownHosts.some((entry) => {
-    const e = entry.toLowerCase();
+    const e = entry.toLowerCase().replace(/\.(?=:|$)/, "");
     if (e.startsWith(":")) return e.slice(1) === port;
-    return e.includes(":") ? e === `${u.hostname}:${port}` : e === u.hostname;
+    return e.includes(":") ? e === `${host}:${port}` : e === host;
   });
 }
 
