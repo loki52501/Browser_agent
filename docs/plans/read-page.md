@@ -83,8 +83,10 @@ Only `urls` and `objective` sit at the top level. Anything else there gets a 422
 | `runner/orchestration.ts` | `read_page` joins the tools hidden until the first search |
 | `runner/script/types.ts` | `read` primitive: toolName `read_page`, `readOnly: true`, `browser: false`, and a new `needsSearch: true`. Today the search-first check keys on `browser`; it moves to `needsSearch`, which is true for every browser primitive and for `read` |
 | `runner/helpers.ts` | `read_page` in `HELPER_TOOLS`. Reading needs no tab, so it doesn't go through the memory guard. Helper prompt says read first, open a tab only if the read fails |
-| `runner/contextBuilder.ts` | older `read_page` results compact to `url · title · N chars` stubs, like observe |
-| `test/fakes/` | fake `extract` |
+| `runner/contextBuilder.ts` | `read_page` results compact to `status · url · title · N chars` stubs once their turn is older than `fullTurnsKept`. Unlike observe, the newest read does not replace older ones while they are kept: each read is a different page the lead may still quote |
+| `runner/completion.ts` | the second-opinion judge is told read_page quotes come from pages the final page view will not show, as for run_helpers |
+| `main.ts` | `readOwnHosts()`: the panel and vapi ports and the public base URL's host, read at call time so a new tunnel host counts |
+| `test/fakes/` | `FakeWebTools` with a recorded `extract` |
 
 ## Out of scope
 

@@ -49,6 +49,7 @@ const SECOND_OPINION_SYSTEM = [
   'Return verdict "cannot_tell" if the evidence is ambiguous or insufficient to confirm either way.',
   'Evidence with source "screenshot" is the agent\'s description of a screenshot that code confirmed was taken on that page (seat maps and other drawn content have no text). Treat it as observed unless the page view or other evidence contradicts it.',
   "Evidence citing run_helpers quotes reports from helper agents that browsed other pages in their own browsers; the final page view will not show those pages.",
+  "Evidence citing read_page quotes page text read without the browser; the final page view will not show those pages.",
   "Keep reason concise and factual.",
 ].join(" ");
 

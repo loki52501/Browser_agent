@@ -72,6 +72,7 @@ describe("primitive-era tool vocabulary", () => {
       "hand_off",
       "web_search",
       "web_decide",
+      "read_page",
       "run_helpers",
       "seek",
       "send_message",
