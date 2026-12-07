@@ -255,6 +255,18 @@ export interface InflightStep {
   startedAt: string;
 }
 
+/** A name the owner said, and the real name the composed text uses instead. */
+export interface NameCorrection {
+  said: string;
+  used: string;
+}
+
+/** Text written for the owner by `compose`, checked against their words and the real names. */
+export interface ComposedText {
+  text: string;
+  corrections: NameCorrection[];
+}
+
 /** Code-owned task checkpoint persisted after every turn. */
 export interface Checkpoint {
   goal: string;
@@ -263,6 +275,8 @@ export interface Checkpoint {
   next: string;
   inflightStep: InflightStep | null;
   finishRejections: number;
+  /** The newest text `compose` wrote for the owner; absent until compose succeeds. */
+  composed?: ComposedText;
 }
 
 /** Persisted conversation record (one active per channel, closed after idle timeout). */
