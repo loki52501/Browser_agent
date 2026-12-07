@@ -90,7 +90,7 @@ import type { HelperRunner } from "./helpers";
 import { MAX_HELPER_ROUNDS, orchestratorRoundNote, previousTaskContext, toolsForTurn } from "./orchestration";
 import { RUNNER_TOOLS } from "./tools";
 import { seek } from "./seek";
-import { COMPOSE_MIN_FILL_CHARS, composeOwnerText, uncomposedLongFill } from "./compose";
+import { COMPOSE_MIN_FILL_CHARS, composedApprovalNote, composeOwnerText, uncomposedLongFill } from "./compose";
 import { isConsentDismissal } from "./consent";
 import { formatSnapshotText } from "./snapshotText";
 import { clickWasCovered, resolveClickPoint, type ScreenshotStamp } from "./visualView";
@@ -4894,6 +4894,9 @@ export class TaskRunner implements Runner {
   ): Promise<{ approval: ApprovalRecord; rawToken: string; approvalUrl?: string }> {
     let approval: ApprovalRecord;
     let rawToken: string;
+    // The owner sees the exact text going out under their name before approving.
+    const composed = task.checkpoint.composed;
+    if (composed) summary = `${summary}\n\n${composedApprovalNote(composed)}`;
 
     if (this.auth) {
       const created = await this.auth.createApprovalRequest({

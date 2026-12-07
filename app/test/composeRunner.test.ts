@@ -124,4 +124,33 @@ describe("compose tool in the runner", () => {
     const typed = ctx.engine.ran.filter((s) => s.action === "fill").map((s) => (s as { value: string }).value);
     expect(typed).toEqual([REVIEW]);
   });
+
+  it("shows the owner the composed text and the name corrections before publishing", async () => {
+    const ctx = setup();
+    ctx.llm.queueToolCall("compose", composeCall);
+    ctx.llm.queueToolCall("act", {
+      steps: [
+        { action: "fill", role: "textbox", name: "Review", value: REVIEW },
+        { action: "click", role: "button", name: "Publish review" },
+      ],
+    });
+
+    const taskId = await runTask(ctx);
+    const deadline = Date.now() + 3_000;
+    while ((await ctx.runner.status()).status !== "waiting_approval") {
+      if (Date.now() > deadline) throw new Error("no approval was requested");
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    const [approval] = ctx.store.snapshotState().approvals.filter((a) => a.taskId === taskId);
+    expect(approval.summary).toContain("Publish review");
+    expect(approval.summary).toContain(REVIEW);
+    expect(approval.summary).toContain("Surya -> Suriya");
+    expect(approval.summary).toContain("Nasirya -> Nazriya Nazim");
+    const [request] = ctx.store.snapshotState().outbox.filter((o) => o.kind === "approval_request");
+    expect((request.payload as { summary: string }).summary).toBe(approval.summary);
+
+    await ctx.runner.cancelActive();
+    await ctx.runner.waitForIdle();
+  });
 });

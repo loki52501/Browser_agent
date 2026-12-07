@@ -65,6 +65,7 @@ export interface ComposeOutcome {
 /** A fill this long is owner text: act types it only when it is the text compose wrote. */
 export const COMPOSE_MIN_FILL_CHARS = 120;
 
+const APPROVAL_TEXT_MAX_CHARS = 1_500;
 const PAGE_SOURCE_MAX_CHARS = 15_000;
 const SEARCH_SOURCE_MAX_CHARS = 4_000;
 const MAX_SEARCH_SOURCES = 6;
@@ -396,4 +397,15 @@ export function uncomposedLongFill(steps: Step[], composed: ComposedText | undef
     return step;
   }
   return null;
+}
+
+/** The composed text and its name corrections, for the owner's approval message. */
+export function composedApprovalNote(composed: ComposedText): string {
+  const extra = composed.text.length - APPROVAL_TEXT_MAX_CHARS;
+  const text = extra > 0 ? `${composed.text.slice(0, APPROVAL_TEXT_MAX_CHARS)}… (${extra} more characters)` : composed.text;
+  const corrections =
+    composed.corrections.length > 0
+      ? ["Name corrections (you said -> used):", ...composed.corrections.map((c) => `- ${c.said} -> ${c.used}`)]
+      : ["Name corrections: none"];
+  return ["Text to be posted:", text, "", ...corrections].join("\n");
 }
