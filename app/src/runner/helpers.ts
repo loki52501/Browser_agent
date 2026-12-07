@@ -2,9 +2,10 @@
  * Helper agents: run_helpers starts 1-4 of them in parallel. Each helper has its own
  * agent-browser session with a fresh temporary profile (no owner logins), a small tool
  * loop (observe, act, web_search, read_page, report), and a time budget. With web tools a
- * helper opens its tab on its first browser tool, so one that only reads never takes one. Helpers only look things up:
- * every step goes through the gate as a helper session, and any step the gate would pause
- * for approval is refused instead, so a helper can never buy, book, sign in or submit.
+ * helper opens its tab on its first browser tool, so one that only reads never takes one.
+ * Helpers only look things up: every step goes through the gate as a helper session, and
+ * any step the gate would pause for approval is refused instead, so a helper can never
+ * buy, book, sign in or submit.
  */
 import fs from "node:fs";
 import os from "node:os";
