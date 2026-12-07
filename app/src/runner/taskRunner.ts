@@ -90,7 +90,7 @@ import type { HelperRunner } from "./helpers";
 import { MAX_HELPER_ROUNDS, orchestratorRoundNote, previousTaskContext, toolsForTurn } from "./orchestration";
 import { RUNNER_TOOLS } from "./tools";
 import { seek } from "./seek";
-import { composeOwnerText } from "./compose";
+import { COMPOSE_MIN_FILL_CHARS, composeOwnerText, uncomposedLongFill } from "./compose";
 import { isConsentDismissal } from "./consent";
 import { formatSnapshotText } from "./snapshotText";
 import { clickWasCovered, resolveClickPoint, type ScreenshotStamp } from "./visualView";
@@ -2603,6 +2603,21 @@ export class TaskRunner implements Runner {
     }
 
     const steps = rawSteps as Step[];
+    if (uncomposedLongFill(steps, task.checkpoint.composed)) {
+      await this.store.toolCalls.append({
+        id: toolCallId,
+        taskId: task.id,
+        llmCallId,
+        turn,
+        toolName: "act",
+        args,
+        resultText: `Refused: a fill of ${COMPOSE_MIN_FILL_CHARS}+ characters must be the exact text compose wrote. For text written for the owner, call compose with the owner's exact words, then fill the text it returns. No steps were run.`,
+        resultJson: { error: "uncomposed_text" },
+        isError: true,
+        durationMs: 0,
+      });
+      return { isError: true, terminated: false, cancelled: false };
+    }
     return this.runActSteps(
       task,
       control,

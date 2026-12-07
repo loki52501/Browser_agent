@@ -10,7 +10,7 @@
  */
 import type { LlmAdapter } from "../adapters/llm/Llm";
 import type { WebSearchResponse } from "../adapters/web/parallel";
-import type { NameCorrection } from "../model/types";
+import type { ComposedText, NameCorrection, Step } from "../model/types";
 
 export interface NamedEntity {
   name: string;
@@ -61,6 +61,9 @@ export interface ComposeOutcome {
   /** Problems found in the first draft (empty when it passed). */
   firstProblems: string[];
 }
+
+/** A fill this long is owner text: act types it only when it is the text compose wrote. */
+export const COMPOSE_MIN_FILL_CHARS = 120;
 
 const PAGE_SOURCE_MAX_CHARS = 15_000;
 const SEARCH_SOURCE_MAX_CHARS = 4_000;
@@ -383,4 +386,14 @@ function containsRun(whole: string[], part: string[]): boolean {
     if (part.every((w, j) => whole[i + j] === w)) return true;
   }
   return false;
+}
+
+/** The first fill of owner-length text that is not the composed text, or null. */
+export function uncomposedLongFill(steps: Step[], composed: ComposedText | undefined): Step | null {
+  for (const step of steps) {
+    if (step.action !== "fill" || step.value.trim().length < COMPOSE_MIN_FILL_CHARS) continue;
+    if (composed && step.value.trim() === composed.text.trim()) continue;
+    return step;
+  }
+  return null;
 }

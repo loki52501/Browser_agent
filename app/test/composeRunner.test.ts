@@ -104,4 +104,24 @@ describe("compose tool in the runner", () => {
     expect(compose.resultText).toContain("finish summary");
     expect((await ctx.store.tasks.get(taskId))?.checkpoint.composed).toEqual({ text: REVIEW, corrections: CORRECTIONS });
   });
+
+  it("refuses a long fill that compose did not write and types the composed text", async () => {
+    const ctx = setup();
+    const ownText = `${REVIEW.replace("Suriya, Nazriya Nazim", "Surya Nasirya")}`;
+    const fill = (value: string) => ({ steps: [{ action: "fill", role: "textbox", name: "Review", value }] });
+    ctx.llm.queueToolCall("act", fill(ownText));
+    ctx.llm.queueToolCall("compose", composeCall);
+    ctx.llm.queueToolCall("act", fill(ownText));
+    ctx.llm.queueToolCall("act", fill(REVIEW));
+    ctx.llm.queueToolCall("finish", { status: "could_not", summary: "Stopped.", evidence: [] });
+
+    const taskId = await runTask(ctx);
+    await ctx.runner.waitForIdle();
+
+    const acts = (await ctx.store.toolCalls.listByTask(taskId)).filter((t) => t.toolName === "act");
+    expect(acts.map((a) => a.isError)).toEqual([true, true, false]);
+    expect(acts[0].resultText).toContain("call compose");
+    const typed = ctx.engine.ran.filter((s) => s.action === "fill").map((s) => (s as { value: string }).value);
+    expect(typed).toEqual([REVIEW]);
+  });
 });
