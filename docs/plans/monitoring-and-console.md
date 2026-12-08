@@ -329,6 +329,38 @@ and the owner can edit them. Cost is computed when the span is recorded and stor
 A model without a price gets no cost and a warning on the System screen. Parallel and Vapi
 calls are counted, not priced.
 
+### 6.8 Corrections from the plan review (8 December 2026)
+
+An independent read of this plan against the code found these. They override §6.1-§6.5 where
+they conflict **(call)**:
+
+- **First update** means the first owner-visible message after the inbound one that is not
+  the immediate routing acknowledgement (an outbox row, a line spoken by
+  `PhoneCallCoordinator`, or `send_message`). With none before the answer, it equals the
+  answer time. The runner is not changed to create progress messages.
+- **A kill** loses the spans open at that moment. On resume the same trace continues under a
+  new root marked `resumed`, and finished orphans are re-attached to it. Owner-wait time and
+  approval and hand-off counts come from the `approvals` and `handoffs` tables and the
+  question events, so they survive a restart.
+- **Trace roots** open in all six task launchers (`launchReplayTask` and the four resume paths
+  included), not only `runTaskLoop`. The scope classifier runs in `createAndMaybeStartTask`
+  before the trace exists, and outbox delivery runs from a timer: both get the task id passed in.
+- **Memory model calls** (both episode calls, the learner, the safety filter) use
+  `MemoryJsonCompleter` in `model/`, which needs `purpose` too. `LlmJsonResponse` gains a
+  `stopReason` (`anthropic.ts`).
+- **`messages` holds only inbound owner messages.** On the phone, `PhoneCallCoordinator`
+  marks outbox rows sent itself and speaks through `postControl`: `channel.out` is recorded
+  there. Telegram and Vapi acknowledgements go straight to the channel and are covered by
+  the edge taps.
+- **Full approvals** (`auth/approvalPage.ts`) and portal Resume and Cancel
+  (`runner/portal/router.ts`) write the store directly; the runner sees them by polling every
+  50 ms. Their `wait` spans close where the runner observes the resolution. A question
+  cancelled while waiting closes its `wait` span as `cancelled`.
+- **Helper statuses** are done, blocked, timeout, failed and cancelled. A memory stop is
+  `blocked` with `attrs.reason = "memory"`. Nothing detects bot checks for helpers today
+  (`detectVerificationGate` runs only on the lead's snapshots); helper bot checks are counted
+  only if that check can run cheaply on a helper's snapshot.
+
 ## 7. What the owner sees
 
 One web app on port 4200 with two areas and one design system **(call)**:
