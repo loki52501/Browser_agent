@@ -52,6 +52,7 @@ import type {
   ToolCallRecord,
 } from "../../src/model/types";
 import type { MetricPoint, SpanPayload, SpanRecord, TraceSummary } from "../../src/model/telemetry";
+import { decodeCursor, pageOf } from "../../src/model/store/pgTelemetry";
 
 /** The four telemetry tables (migration 006). */
 export interface FakeTelemetryState {
@@ -1488,6 +1489,21 @@ export class FakeStore implements Store {
     getSummary: async (traceId) => {
       const s = this.state.telemetry.summaries.find((x) => x.traceId === traceId);
       return s ? structuredClone(s) : null;
+    },
+    listSummaries: async (q) => {
+      const cursor = decodeCursor(q.cursor);
+      const words = q.q?.toLowerCase();
+      const rows = this.state.telemetry.summaries
+        .filter((s) => s.startedAt >= q.from && s.startedAt < q.to)
+        .filter((s) => !q.status || s.status === q.status)
+        .filter((s) => !q.channel || s.channel === q.channel)
+        .filter((s) => !q.codeVersion || s.codeVersion === q.codeVersion)
+        .filter((s) => !words || s.goal.toLowerCase().includes(words))
+        .sort((a, b) => b.startedAt - a.startedAt || (b.traceId < a.traceId ? -1 : b.traceId > a.traceId ? 1 : 0))
+        .filter((s) => !cursor || s.startedAt < cursor.startedAt || (s.startedAt === cursor.startedAt && s.traceId < cursor.traceId))
+        .slice(0, q.limit + 1)
+        .map((s) => structuredClone(s));
+      return pageOf(rows, q.limit);
     },
     listMetrics: async ({ from, to }) =>
       this.state.telemetry.metrics

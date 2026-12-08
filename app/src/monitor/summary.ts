@@ -68,7 +68,11 @@ export function summarize(input: SummaryInput): TraceSummary {
     else costUsd += s.costUsd ?? 0;
   }
 
-  const startedAt = ms(task?.createdAt) ?? minOf(spans.map((s) => s.startedAt)) ?? input.now;
+  // The first inbound message: the channel.in that created the task starts a little before its row.
+  const startedAt =
+    minOf([ms(task?.createdAt), ...spans.filter((s) => s.kind === "channel.in").map((s) => s.startedAt)]) ??
+    minOf(spans.map((s) => s.startedAt)) ??
+    input.now;
   const runStart = ms(task?.startedAt) ?? startedAt;
   const finishedAt = ms(task?.finishedAt);
 

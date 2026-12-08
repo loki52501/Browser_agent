@@ -133,6 +133,24 @@ function lastPayloadById(payloads: WriteTelemetryInput["payloads"]): WriteTeleme
   return [...new Map(payloads.map((p) => [p.spanId, p])).values()];
 }
 
+/** A page cursor: the start time and trace id of the last row shown (rows sort newest first). */
+export function encodeCursor(s: Pick<TraceSummary, "startedAt" | "traceId">): string {
+  return `${s.startedAt}~${s.traceId}`;
+}
+
+export function decodeCursor(cursor: string | null | undefined): { startedAt: number; traceId: string } | null {
+  if (!cursor) return null;
+  const i = cursor.indexOf("~");
+  const startedAt = Number(cursor.slice(0, i));
+  return i > 0 && Number.isFinite(startedAt) ? { startedAt, traceId: cursor.slice(i + 1) } : null;
+}
+
+/** `rows` holds up to limit + 1 rows: the extra one says whether there is a next page. */
+export function pageOf(rows: TraceSummary[], limit: number): { items: TraceSummary[]; nextCursor: string | null } {
+  const items = rows.slice(0, limit);
+  return { items, nextCursor: rows.length > limit && items.length > 0 ? encodeCursor(items[items.length - 1]) : null };
+}
+
 export function createPgTelemetry(
   query: Query,
   map: { approval: (row: Row) => ApprovalRecord; handoff: (row: Row) => HandoffRecord },
@@ -216,6 +234,32 @@ export function createPgTelemetry(
     getSummary: async (traceId) => {
       const res = await query(`SELECT summary FROM trace_summaries WHERE trace_id = $1`, [traceId]);
       return res.rows[0] ? (res.rows[0].summary as TraceSummary) : null;
+    },
+
+    listSummaries: async (q) => {
+      const where = ["started_at >= $1", "started_at < $2"];
+      const values: unknown[] = [new Date(q.from), new Date(q.to)];
+      const add = (sql: string, value: unknown) => {
+        values.push(value);
+        where.push(sql.replace("?", `$${values.length}`));
+      };
+      if (q.status) add("status = ?", q.status);
+      if (q.channel) add("channel = ?", q.channel);
+      if (q.codeVersion) add("code_version = ?", q.codeVersion);
+      if (q.q) add("summary->>'goal' ILIKE ?", `%${q.q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`);
+      const cursor = decodeCursor(q.cursor);
+      if (cursor) {
+        values.push(new Date(cursor.startedAt), cursor.traceId);
+        where.push(`(started_at, trace_id) < ($${values.length - 1}, $${values.length})`);
+      }
+      values.push(q.limit + 1);
+      const res = await query(
+        `SELECT summary FROM trace_summaries WHERE ${where.join(" AND ")}
+         ORDER BY started_at DESC, trace_id DESC LIMIT $${values.length}`,
+        values,
+      );
+      const rows = res.rows.map((r) => r.summary as TraceSummary);
+      return pageOf(rows, q.limit);
     },
 
     listMetrics: async ({ from, to }) => {

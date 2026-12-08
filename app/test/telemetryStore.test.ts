@@ -143,6 +143,39 @@ function telemetryContract(name: string, getStore: () => Store) {
       expect(await store.telemetry.getSummary("missing")).toBeNull();
     });
 
+    it("lists summaries newest first, filtered, a page at a time", async () => {
+      const store = getStore();
+      const base = Date.UTC(2032, 5, 1, 9, 0);
+      const tag = randomUUID().slice(0, 8);
+      const rows = [0, 1, 2, 3, 4].map((i) =>
+        summary({
+          traceId: `${tag}-${i}`,
+          taskId: null,
+          startedAt: base + i * 60_000,
+          status: i === 2 ? "failed" : "done",
+          channel: i % 2 === 0 ? "telegram" : "phone",
+          codeVersion: i < 3 ? "v1" : "v2",
+          goal: i === 4 ? `Book a ${tag} court` : "Find seats",
+        })
+      );
+      for (const r of rows) await store.telemetry.upsertSummary(r);
+      const range = { from: base, to: base + 5 * 60_000 };
+
+      const first = await store.telemetry.listSummaries({ ...range, limit: 2 });
+      expect(first.items.map((s) => s.traceId)).toEqual([`${tag}-4`, `${tag}-3`]);
+      const second = await store.telemetry.listSummaries({ ...range, limit: 2, cursor: first.nextCursor });
+      expect(second.items.map((s) => s.traceId)).toEqual([`${tag}-2`, `${tag}-1`]);
+      const third = await store.telemetry.listSummaries({ ...range, limit: 2, cursor: second.nextCursor });
+      expect(third.items.map((s) => s.traceId)).toEqual([`${tag}-0`]);
+      expect(third.nextCursor).toBeNull();
+
+      expect((await store.telemetry.listSummaries({ ...range, limit: 10, status: "failed" })).items.map((s) => s.traceId)).toEqual([`${tag}-2`]);
+      expect((await store.telemetry.listSummaries({ ...range, limit: 10, channel: "phone" })).items).toHaveLength(2);
+      expect((await store.telemetry.listSummaries({ ...range, limit: 10, codeVersion: "v2" })).items).toHaveLength(2);
+      expect((await store.telemetry.listSummaries({ ...range, limit: 10, q: tag.toUpperCase() })).items.map((s) => s.traceId)).toEqual([`${tag}-4`]);
+      expect((await store.telemetry.listSummaries({ from: base + 60_000, to: base + 120_000, limit: 10 })).items.map((s) => s.traceId)).toEqual([`${tag}-1`]);
+    });
+
     it("retention deletes spans, payloads and metrics by age and keeps summaries", async () => {
       const store = getStore();
       const traceId = randomUUID();

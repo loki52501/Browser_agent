@@ -295,6 +295,20 @@ export interface WriteTelemetryInput {
   metrics: MetricPoint[];
 }
 
+/** Trace summaries started in [from, to), newest first, a page at a time. */
+export interface SummaryQuery {
+  from: number;
+  to: number;
+  status?: string;
+  channel?: string;
+  codeVersion?: string;
+  /** Words in the goal, any case. */
+  q?: string;
+  limit: number;
+  /** The `nextCursor` of the previous page. */
+  cursor?: string | null;
+}
+
 /** Rows older than these times are deleted; summaries are kept. */
 export interface TelemetryCutoffs {
   spans: Date;
@@ -525,6 +539,7 @@ export interface Store {
     getPayload(id: string): Promise<SpanPayload | null>;
     upsertSummary(summary: TraceSummary): Promise<void>;
     getSummary(traceId: string): Promise<TraceSummary | null>;
+    listSummaries(query: SummaryQuery): Promise<{ items: TraceSummary[]; nextCursor: string | null }>;
     /** Metric points with `from <= minute < to`, oldest first. */
     listMetrics(range: { from: number; to: number }): Promise<MetricPoint[]>;
     /** A task's approvals and hand-offs, for owner-wait time that survives a restart. */

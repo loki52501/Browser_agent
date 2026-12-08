@@ -349,6 +349,9 @@ const SQL_PATTERNS: Array<{ label: string; regex: RegExp }> = [
   },
 ];
 
+/** The adapter interfaces CATScan wraps from outside; never a concrete adapter. */
+const MONITOR_ADAPTER_INTERFACES = ["adapters/llm/Llm", "adapters/engine/Engine", "adapters/web/parallel"];
+
 function checkRelativeImportForLayer(
   file: string,
   line: number,
@@ -445,6 +448,32 @@ function checkRelativeImportForLayer(
       };
     }
     return null;
+  }
+
+  if (isUnder(file, "monitor")) {
+    const allowed =
+      isUnder(target, "monitor") ||
+      isUnder(target, "model") ||
+      MONITOR_ADAPTER_INTERFACES.includes(target) ||
+      target === "config";
+    if (!allowed) {
+      return {
+        file,
+        line,
+        rule: "monitor-boundary",
+        message: `monitor/ may import only model/, the adapter interfaces it wraps and config (found "${specifier}" -> "${target}")`,
+      };
+    }
+    return null;
+  }
+
+  if (isUnder(file, "runner") && isUnder(target, "monitor") && target !== "monitor/Telemetry") {
+    return {
+      file,
+      line,
+      rule: "monitor-boundary",
+      message: `runner/ may import only monitor/Telemetry from monitor/ (found "${specifier}" -> "${target}")`,
+    };
   }
 
   if (isUnder(file, "runner")) {
@@ -718,6 +747,45 @@ describe("architecture checker self-tests", () => {
         `import { PRIMITIVES } from "./types";\nimport type { Step } from "../../model/types";`,
       ),
     ).toEqual([]);
+  });
+
+  it("keeps monitor/ on the model, the adapter interfaces it wraps and config (monitor-boundary)", () => {
+    for (const code of [
+      `import { TaskRunner } from "../../runner/taskRunner";`,
+      `import type { Runner } from "../../runner/Runner";`,
+      `import { createPanelRouter } from "../../channels/panel/server";`,
+      `import type { AuthService } from "../../auth/Auth";`,
+      `import { AnthropicLlm } from "../../adapters/llm/anthropic";`,
+      `import { AgentBrowserEngine } from "../../adapters/engine/agentBrowser";`,
+      `import "../../main";`,
+    ]) {
+      const violations = checkFileArchitecture("monitor/http/router.ts", code);
+      expect(violations.map((v) => v.rule), code).toEqual(["monitor-boundary"]);
+    }
+    expect(
+      checkFileArchitecture(
+        "monitor/taps/llm.ts",
+        `import type { LlmAdapter } from "../../adapters/llm/Llm";
+         import type { Engine } from "../../adapters/engine/Engine";
+         import type { WebTools } from "../../adapters/web/parallel";
+         import type { Store } from "../../model/store/Store";
+         import type { SpanRecord } from "../../model/telemetry";
+         import type { Telemetry } from "../Telemetry";
+         import { loadConfig } from "../../config";
+         import express from "express";`,
+      ),
+    ).toEqual([]);
+  });
+
+  it("lets runner/ open spans through monitor/Telemetry only, and nothing below the runner see monitor/", () => {
+    expect(checkFileArchitecture("runner/helpers.ts", `import { NOOP_TELEMETRY } from "../monitor/Telemetry";`)).toEqual([]);
+    expect(checkFileArchitecture("runner/helpers.ts", `import { Tracer } from "../monitor/tracer";`).map((v) => v.rule)).toEqual(["monitor-boundary"]);
+    expect(checkFileArchitecture("runner/helpers.ts", `import { createMonitor } from "../monitor";`).map((v) => v.rule)).toEqual(["monitor-boundary"]);
+    expect(checkFileArchitecture("runner/script/sandbox.ts", `import type { Telemetry } from "../../monitor/Telemetry";`)).toHaveLength(1);
+    expect(checkFileArchitecture("channels/telegram.ts", `import type { Telemetry } from "../monitor/Telemetry";`)).toHaveLength(1);
+    expect(checkFileArchitecture("adapters/llm/anthropic.ts", `import type { Telemetry } from "../../monitor/Telemetry";`)).toHaveLength(1);
+    expect(checkFileArchitecture("model/store/pgStore.ts", `import type { Telemetry } from "../../monitor/Telemetry";`)).toHaveLength(1);
+    expect(checkFileArchitecture("auth/service.ts", `import type { Telemetry } from "../monitor/Telemetry";`)).toHaveLength(1);
   });
 
   it("detects raw SQL outside model/store/ while ignoring comments and normal UI prose", () => {
