@@ -3,6 +3,7 @@ import type {
   ApprovalRecord,
   CompletionVerdict,
   FinishClaim,
+  FinishEvidenceItem,
   TaskRecord,
   TerminalTaskStatus,
   ToolCallRecord,
@@ -42,7 +43,8 @@ const COMPLETION_VERDICT_SCHEMA: Record<string, unknown> = {
 
 const SECOND_OPINION_SYSTEM = [
   "You are an independent completion verifier for a browser assistant task.",
-  "You receive only the owner's goal, success criteria, claimed outcome and summary, cited evidence quotes, checked items, and the final observed page view.",
+  "You receive only the current date and time (now), the owner's goal, success criteria, claimed outcome and summary, cited evidence quotes, checked items, and the final observed page view.",
+  "Each evidence item names the tool of the call it cites (tool) and the pages that call read (urls).",
   "Decide whether the success criteria were actually met based strictly on the provided evidence and final page view.",
   'Return verdict "met" only if the evidence and final page view clearly support the claimed outcome.',
   'Return verdict "not_met" if the criteria are clearly not satisfied, contradicted by the final page view, or missing key requirements.',
@@ -62,6 +64,8 @@ export interface VerifyCompletionInput {
   llm: LlmAdapter;
   maxRejections?: number;
   model?: string;
+  /** The runner's clock; the checker gets its date and weekday to judge "today". */
+  now?: Date;
 }
 
 /** Outcome returned by two-stage task completion verification. */
@@ -81,6 +85,40 @@ export type VerifyCompletionResult =
       rejectionReason: string;
       llmResponse?: LlmJsonResponse<CompletionVerdict>;
     };
+
+/** "Tuesday, 8 December 2026 at 10:58 UTC", in the process's time zone. */
+const NOW_FORMAT = new Intl.DateTimeFormat("en-GB", {
+  weekday: "long",
+  day: "numeric",
+  month: "long",
+  year: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  timeZoneName: "short",
+});
+
+/** The id an evidence item cites, without the "[toolCallId: …]" wrapper the model may copy. */
+function citedId(item: FinishEvidenceItem): string {
+  return item.toolCallId.trim().replace(/^\[?toolCallId:\s*/i, "").replace(/\]$/, "");
+}
+
+/** Pages a stored call read: read_page's reads, search result urls, an observe or act's page, and those of run_script's primitives. */
+function pagesRead(call: ToolCallRecord, calls: readonly ToolCallRecord[]): string[] {
+  const result = (call.resultJson ?? {}) as {
+    reads?: Array<{ url?: unknown; status?: unknown }>;
+    urls?: unknown[];
+    snapshot?: { url?: unknown };
+    urlAfter?: unknown;
+  };
+  const urls = [
+    ...(Array.isArray(result.reads) ? result.reads.filter((r) => r?.status === "read").map((r) => r.url) : []),
+    ...(Array.isArray(result.urls) ? result.urls : []),
+    result.snapshot?.url,
+    result.urlAfter,
+    ...calls.filter((c) => c.parentToolCallId === call.id).flatMap((c) => pagesRead(c, calls)),
+  ];
+  return [...new Set(urls.filter((u): u is string => typeof u === "string" && u.length > 0))];
+}
 
 function normalizeWhitespace(value: string): string {
   return value.trim().replace(/\s+/g, " ");
@@ -111,8 +149,8 @@ function validateEvidenceItems(
       return `Evidence for criterion "${item.criterion}" has an empty quote.`;
     }
 
-    const citedId = item.toolCallId.trim().replace(/^\[?toolCallId:\s*/i, "").replace(/\]$/, "");
-    const citedCall = toolCallById.get(citedId);
+    const callId = citedId(item);
+    const citedCall = toolCallById.get(callId);
     if (!citedCall) {
       return `Evidence for criterion "${item.criterion}" cites unknown toolCallId "${item.toolCallId}". Use the id shown as [toolCallId: …] at the top of a tool result.`;
     }
@@ -124,7 +162,7 @@ function validateEvidenceItems(
       const isObserve =
         citedCall.toolName === "observe" || citedCall.toolName === "look" || citedCall.toolName === "seek";
       if (!isObserve || !citedCall.screenshotPath) {
-        return `Screenshot evidence for criterion "${item.criterion}" must cite an observe that had a screenshot; tool call "${citedId}" has none.`;
+        return `Screenshot evidence for criterion "${item.criterion}" must cite an observe that had a screenshot; tool call "${callId}" has none.`;
       }
       continue;
     }
@@ -332,10 +370,14 @@ export async function verifyTaskCompletion(
 
   const finalPageView = extractLatestPageView(taskToolCalls);
   const verificationPayload = {
+    now: NOW_FORMAT.format(input.now ?? new Date()),
     goal: task.goal,
     criteria: task.checkpoint.criteria,
     summary: claim.summary,
-    evidence: claim.evidence,
+    evidence: claim.evidence.map((item) => {
+      const call = taskToolCalls.find((tc) => tc.id === citedId(item));
+      return { ...item, tool: call?.toolName, urls: call ? pagesRead(call, taskToolCalls) : [] };
+    }),
     checked: task.checkpoint.checked,
     finalPageView,
   };
