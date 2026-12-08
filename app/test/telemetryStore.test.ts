@@ -215,6 +215,37 @@ function telemetryContract(name: string, getStore: () => Store) {
       expect(await store.telemetry.getSummary(traceId)).not.toBeNull();
     });
 
+    it("queries spans by time range and kind, oldest first, up to a limit", async () => {
+      const store = getStore();
+      const base = Date.UTC(2033, 0, 1, 8, 0);
+      const traceId = randomUUID();
+      const spans = [0, 1, 2, 3].map((i) => span({ traceId, startedAt: base + i * 1000, kind: i % 2 === 0 ? "llm" : "tool", layer: i % 2 === 0 ? "ai" : "tools", name: `s${i}` }));
+      await store.telemetry.write({ spans: [...spans].reverse(), payloads: [], metrics: [] });
+      const range = { from: base, to: base + 4000 };
+      expect((await store.telemetry.querySpans({ ...range, limit: 10 })).map((s) => s.name)).toEqual(["s0", "s1", "s2", "s3"]);
+      expect((await store.telemetry.querySpans({ ...range, kinds: ["tool"], limit: 10 })).map((s) => s.name)).toEqual(["s1", "s3"]);
+      expect((await store.telemetry.querySpans({ ...range, limit: 2 })).map((s) => s.name)).toEqual(["s0", "s1"]);
+      expect((await store.telemetry.querySpans({ from: base + 1000, to: base + 2000, limit: 10 })).map((s) => s.name)).toEqual(["s1"]);
+    });
+
+    it("reports table sizes, pending deliveries and memory look-ups", async () => {
+      const store = getStore();
+      const conv = await store.conversations.getOrCreateActive("telegram", 6);
+      const task = await store.tasks.create({ conversationId: conv.id, channel: "telegram", mode: "ai", goal: "g", status: "running", checkpoint: checkpoint("g") });
+      await store.outbox.enqueue({ taskId: task.id, channel: "telegram", kind: "text", payload: { text: "hi" } });
+      await store.retrievalLogs.append({ taskId: task.id, turn: 1, mode: "turn", signature: { site: "a.example", url: "https://a.example", pageType: "other", phase: "find", tags: [], goalWords: [], signatureHash: "h" }, topCandidates: [], packedItemIds: ["k1", "k2"], totalTokens: 240 });
+      await store.telemetry.write({ spans: [span({ traceId: task.id })], payloads: [], metrics: [] });
+
+      const stats = await store.telemetry.stats({ from: Date.now() - 60_000, to: Date.now() + 60_000 });
+      const rows = (table: string) => stats.tables.find((t) => t.table === table)?.rows ?? -1;
+      expect(rows("tasks")).toBeGreaterThanOrEqual(1);
+      expect(rows("trace_spans")).toBeGreaterThanOrEqual(1);
+      expect(stats.outboxPending).toBeGreaterThanOrEqual(1);
+      expect(stats.retrievals).toContainEqual({ totalTokens: 240, packed: 2 });
+      expect(stats.telemetry.spans).toBe(rows("trace_spans"));
+      expect(stats.telemetry.oldestSpan).not.toBeNull();
+    });
+
     it("lists a task's approvals and hand-offs for owner-wait time", async () => {
       const store = getStore();
       const conv = await store.conversations.getOrCreateActive("telegram", 6);

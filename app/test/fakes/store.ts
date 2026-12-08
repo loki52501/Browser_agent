@@ -1472,6 +1472,55 @@ export class FakeStore implements Store {
         .filter((s) => s.traceId === traceId)
         .sort((a, b) => a.startedAt - b.startedAt || a.spanId.localeCompare(b.spanId))
         .map((s) => structuredClone(s)),
+    querySpans: async (q) =>
+      this.state.telemetry.spans
+        .filter((s) => s.startedAt >= q.from && s.startedAt < q.to)
+        .filter((s) => !q.kinds || q.kinds.length === 0 || q.kinds.includes(s.kind))
+        .sort((a, b) => a.startedAt - b.startedAt || a.spanId.localeCompare(b.spanId))
+        .slice(0, q.limit)
+        .map((s) => structuredClone(s)),
+    stats: async ({ from, to }) => {
+      const s = this.state;
+      const sized = (table: string, rows: unknown[]) => ({ table, rows: rows.length, bytes: JSON.stringify(rows).length });
+      const tables = [
+        sized("approvals", s.approvals),
+        sized("auth_secrets", s.authSecrets ? [s.authSecrets] : []),
+        sized("calls", s.calls),
+        sized("conversations", s.conversations),
+        sized("episodes", s.episodes),
+        sized("handoffs", s.handoffs),
+        sized("knowledge_entries", s.knowledge),
+        sized("knowledge_history", s.knowledgeHistory),
+        sized("llm_calls", s.llmCalls),
+        sized("messages", s.messages),
+        sized("monitor_metrics", s.telemetry.metrics),
+        sized("outbox", s.outbox),
+        sized("persona_facts", s.personaFacts),
+        sized("persona_preferences", s.personaPreferences),
+        sized("retrieval_logs", s.retrievalLogs),
+        sized("settings", [s.settings]),
+        sized("skills", s.skills),
+        sized("tasks", s.tasks),
+        sized("tool_calls", s.toolCalls),
+        sized("trace_payloads", s.telemetry.payloads),
+        sized("trace_spans", s.telemetry.spans),
+        sized("trace_summaries", s.telemetry.summaries),
+      ];
+      const telemetryBytes = tables.filter((t) => t.table.startsWith("trace_") || t.table === "monitor_metrics").reduce((n, t) => n + t.bytes, 0);
+      return {
+        tables,
+        outboxPending: s.outbox.filter((o) => o.status === "pending").length,
+        retrievals: s.retrievalLogs
+          .filter((r) => Date.parse(r.createdAt) >= from && Date.parse(r.createdAt) < to)
+          .map((r) => ({ totalTokens: r.totalTokens, packed: r.packedItemIds.length })),
+        telemetry: {
+          spans: s.telemetry.spans.length,
+          payloads: s.telemetry.payloads.length,
+          bytes: telemetryBytes,
+          oldestSpan: s.telemetry.spans.length ? Math.min(...s.telemetry.spans.map((x) => x.startedAt)) : null,
+        },
+      };
+    },
     getSpan: async (spanId) => {
       const span = this.state.telemetry.spans.find((s) => s.spanId === spanId);
       return span ? structuredClone(span) : null;

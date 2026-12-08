@@ -427,6 +427,8 @@ async function main(): Promise<void> {
     const panelApp = express();
     panelApp.use("/approve", approvalRouter);
     panelApp.use("/portal", portalRouter);
+    // CATScan's read API: the private panel port only, never the public phone app.
+    panelApp.use("/monitor/api", monitor.router({ status: () => runner.status(), screenshotDir: path.resolve(APP_ROOT, config.screenshotDir) }));
     panelApp.use("/", createPanelRouter(runner));
     panelServer = await startHttpServer(panelApp, config.panelPort);
 

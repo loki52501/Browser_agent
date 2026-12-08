@@ -9,8 +9,12 @@ import os from "node:os";
 import type { Engine } from "../adapters/engine/Engine";
 import type { LlmAdapter } from "../adapters/llm/Llm";
 import type { WebTools } from "../adapters/web/parallel";
+import express from "express";
+import { BUILTIN_PROVIDER_ID, type RoleAssignment } from "../model/providers";
 import type { Store } from "../model/store/Store";
 import { NO_CHANNEL_TAP, type ChannelTap } from "../model/types";
+import { createMonitorRouter } from "./http/router";
+import { LiveHub } from "./liveHub";
 import { MetricBuffer } from "./metrics";
 import { costUsd } from "./pricing";
 import { Recorder } from "./recorder";
@@ -70,6 +74,18 @@ function stableJson(value: unknown): string {
   return JSON.stringify(value) ?? "null";
 }
 
+/**
+ * Until the settings page assigns models per role, the roles follow the env models main.ts
+ * stamps on each trace: the planner model for the lead and everything but helpers and seek.
+ */
+export function rolesFromSettings(settings: Record<string, unknown>): RoleAssignment[] {
+  const model = (key: string) => (typeof settings[key] === "string" ? (settings[key] as string) : null);
+  const planner = model("plannerModel");
+  if (!planner) return [];
+  const of = (role: RoleAssignment["role"], m: string | null): RoleAssignment => ({ role, providerId: BUILTIN_PROVIDER_ID, model: m ?? planner, effort: null, maxTokens: null });
+  return [of("orchestrator", planner), of("helper", model("helperModel")), of("seek", model("seekModel")), of("compose", planner), of("checker", planner), of("memory", planner)];
+}
+
 export interface MonitorOptions {
   env: Record<string, string | undefined>;
   store: Store;
@@ -78,6 +94,14 @@ export interface MonitorOptions {
   settings?: () => Record<string, unknown>;
   /** Extra gauges (free memory, queue lengths) sampled into per-minute points. */
   gauges?: Gauge[];
+  /** The model per role, for the System screen (the settings page fills it in phase 6). */
+  roles?: () => RoleAssignment[];
+}
+
+/** What the read API needs from the app once the runner exists. */
+export interface MonitorRouterOptions {
+  status: () => Promise<{ activeTaskId: string | null; queuedCount: number }>;
+  screenshotDir: string | null;
 }
 
 export interface Monitor {
@@ -88,6 +112,8 @@ export interface Monitor {
   llm(inner: LlmAdapter): LlmAdapter;
   engine<E extends Engine>(inner: E): E;
   web(inner: WebTools | null): WebTools | null;
+  /** The read API and live feed, for /monitor/api on the private panel app only. */
+  router(opts: MonitorRouterOptions): express.Router;
   /** Writes everything queued: spans, metrics and summaries still waiting. */
   flush(): Promise<void>;
   /** Stops the timers and flushes, at most 2 s. */
@@ -105,6 +131,11 @@ export function createMonitor(opts: MonitorOptions): Monitor {
       llm: (inner) => inner,
       engine: (inner) => inner,
       web: (inner) => inner,
+      router: () => {
+        const off = express.Router();
+        off.use((_req, res) => res.status(503).json({ error: "CATScan is off (MONITOR=off)" }));
+        return off;
+      },
       flush: async () => undefined,
       stop: async () => undefined,
     };
@@ -112,11 +143,15 @@ export function createMonitor(opts: MonitorOptions): Monitor {
 
   const { store } = opts;
   const metrics = new MetricBuffer();
+  const hub = new LiveHub();
+  const startedAt = Date.now();
+  metrics.add("monitor.started", 1, 1);
   const recorder = new Recorder({ write: (batch) => store.telemetry.write(batch), metrics });
   const summarizer = new Summarizer({
     store,
     flush: () => recorder.flush(),
     onError: () => metrics.add("monitor.summary_errors", 1, 1),
+    onSummary: (summary) => hub.traceSummarized(summary),
   });
   const tracer = new Tracer({
     metrics,
@@ -134,7 +169,9 @@ export function createMonitor(opts: MonitorOptions): Monitor {
     sink: (span, payload) => {
       recorder.push({ span, payload });
       summarizer.spanRecorded(span);
+      hub.spanEnded(span);
     },
+    onStart: (span) => hub.spanStarted(span),
     onRootEnd: (traceId) => summarizer.rootEnded(traceId),
   });
   instrumentStore(store, tracer);
@@ -159,6 +196,18 @@ export function createMonitor(opts: MonitorOptions): Monitor {
     llm: (inner) => new TracedLlm(inner, tracer),
     engine: (inner) => traceEngine(inner, tracer),
     web: (inner) => (inner ? traceWebTools(inner, tracer) : null),
+    router: (routerOpts) =>
+      createMonitorRouter({
+        store,
+        hub,
+        codeVersion: opts.codeVersion,
+        startedAt,
+        monitor: { mode: "on", payloads: config.payloads, payloadDays: config.days.payloads, spanDays: config.days.spans },
+        screenshotDir: routerOpts.screenshotDir,
+        status: routerOpts.status,
+        roles: opts.roles ?? (() => rolesFromSettings(opts.settings?.() ?? {})),
+        recorder: () => ({ queued: recorder.queued, dropped: recorder.dropped }),
+      }),
     flush,
     stop: async () => {
       stopSampler();

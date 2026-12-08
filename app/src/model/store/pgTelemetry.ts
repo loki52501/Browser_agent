@@ -195,6 +195,54 @@ export function createPgTelemetry(
       return res.rows.map(mapSpan);
     },
 
+    querySpans: async (q) => {
+      const values: unknown[] = [new Date(q.from), new Date(q.to)];
+      let kinds = "";
+      if (q.kinds && q.kinds.length > 0) {
+        values.push(q.kinds);
+        kinds = ` AND kind = ANY($${values.length}::text[])`;
+      }
+      values.push(q.limit);
+      const res = await query(
+        `SELECT * FROM trace_spans WHERE started_at >= $1 AND started_at < $2${kinds}
+         ORDER BY started_at, span_id LIMIT $${values.length}`,
+        values,
+      );
+      return res.rows.map(mapSpan);
+    },
+
+    stats: async ({ from, to }) => {
+      const tables = await query(
+        `SELECT c.relname AS name, pg_total_relation_size(c.oid) AS bytes
+         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE c.relkind = 'r' AND n.nspname = current_schema() ORDER BY c.relname`,
+      );
+      const names = tables.rows.map((r) => String(r.name)).filter((n) => /^[a-z_][a-z0-9_]*$/.test(n));
+      const counts = names.length
+        ? await query(names.map((n) => `SELECT '${n}' AS name, count(*)::bigint AS rows FROM ${n}`).join(" UNION ALL "))
+        : { rows: [] as Row[] };
+      const rowsOf = new Map(counts.rows.map((r) => [String(r.name), Number(r.rows)]));
+      const bytesOf = new Map(tables.rows.map((r) => [String(r.name), Number(r.bytes)]));
+      const pending = await query(`SELECT count(*)::bigint AS n FROM outbox WHERE status = 'pending'`);
+      const retrievals = await query(
+        `SELECT tokens_used, jsonb_array_length(packed_ids) AS packed FROM retrieval_logs
+         WHERE created_at >= $1 AND created_at < $2 ORDER BY created_at DESC LIMIT 5000`,
+        [new Date(from), new Date(to)],
+      );
+      const oldest = await query(`SELECT min(started_at) AS t FROM trace_spans`);
+      return {
+        tables: names.map((n) => ({ table: n, rows: rowsOf.get(n) ?? 0, bytes: bytesOf.get(n) ?? 0 })),
+        outboxPending: Number(pending.rows[0]?.n ?? 0),
+        retrievals: retrievals.rows.map((r) => ({ totalTokens: Number(r.tokens_used), packed: Number(r.packed) })),
+        telemetry: {
+          spans: rowsOf.get("trace_spans") ?? 0,
+          payloads: rowsOf.get("trace_payloads") ?? 0,
+          bytes: ["trace_spans", "trace_payloads", "trace_summaries", "monitor_metrics"].reduce((n, t) => n + (bytesOf.get(t) ?? 0), 0),
+          oldestSpan: oldest.rows[0]?.t ? ms(oldest.rows[0].t) : null,
+        },
+      };
+    },
+
     getSpan: async (spanId) => {
       const res = await query(`SELECT * FROM trace_spans WHERE span_id = $1`, [spanId]);
       return res.rows[0] ? mapSpan(res.rows[0]) : null;

@@ -42,7 +42,7 @@ import type {
   ToolCallRecord,
   ToolName,
 } from "../types";
-import type { MetricPoint, SpanPayload, SpanRecord, TraceSummary } from "../telemetry";
+import type { MetricPoint, SpanKind, SpanPayload, SpanRecord, TraceSummary } from "../telemetry";
 
 /** Input for idempotent message insertion. */
 export interface InsertMessageInput {
@@ -309,6 +309,24 @@ export interface SummaryQuery {
   cursor?: string | null;
 }
 
+/** Spans started in [from, to), oldest first, at most `limit`. */
+export interface SpanQuery {
+  from: number;
+  to: number;
+  kinds?: SpanKind[];
+  limit: number;
+}
+
+/** Sizes and counts for the Store and System screens. */
+export interface TelemetryStats {
+  /** Every table of the app's schema, telemetry included. */
+  tables: Array<{ table: string; rows: number; bytes: number }>;
+  outboxPending: number;
+  /** Memory look-ups in the range: tokens packed into the prompt and items packed. */
+  retrievals: Array<{ totalTokens: number; packed: number }>;
+  telemetry: { spans: number; payloads: number; bytes: number; oldestSpan: number | null };
+}
+
 /** Rows older than these times are deleted; summaries are kept. */
 export interface TelemetryCutoffs {
   spans: Date;
@@ -534,6 +552,8 @@ export interface Store {
     /** Idempotent: a span or payload already stored is left as it is (a shared blob is touched). */
     write(input: WriteTelemetryInput): Promise<void>;
     listSpans(traceId: string): Promise<SpanRecord[]>;
+    querySpans(query: SpanQuery): Promise<SpanRecord[]>;
+    stats(range: { from: number; to: number }): Promise<TelemetryStats>;
     getSpan(spanId: string): Promise<SpanRecord | null>;
     /** A span's payload, or a shared blob by its "sha256:" id. */
     getPayload(id: string): Promise<SpanPayload | null>;

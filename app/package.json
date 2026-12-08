@@ -15,7 +15,8 @@
     "eval:memory": "tsx scripts/eval-memory.ts",
     "smoke": "tsx scripts/smoke.ts",
     "vapi:sync": "tsx scripts/vapi-sync.ts",
-    "monitor:report": "tsx scripts/monitor-report.ts"
+    "monitor:report": "tsx scripts/monitor-report.ts",
+    "seed:monitor": "tsx scripts/seed-monitor.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.15.0",
