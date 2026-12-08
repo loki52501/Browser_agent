@@ -195,11 +195,11 @@ export class Tracer implements Telemetry {
     }
   }
 
-  /** Store time of one outermost store call, charged to the span it ran in and to its method. */
-  storeCall(method: string, ms: number): void {
+  /** Time of one store call, counted for its method; an outermost call is also charged to the span it ran in. */
+  storeCall(method: string, ms: number, outermost: boolean): void {
     try {
       const span = this.als.getStore()?.span;
-      if (span && !span.ended) {
+      if (outermost && span && !span.ended) {
         span.storeMs += ms;
         span.storeCalls += 1;
       }
@@ -304,7 +304,7 @@ export class Tracer implements Telemetry {
       }
       rec.traceId = span.trace.id;
       rec.selfMs = rec.durationMs - unionLength(span.children, rec.startedAt, endedAt);
-      if (span.storeCalls > 0) Object.assign(rec.attrs, { storeMs: span.storeMs, storeCalls: span.storeCalls });
+      if (span.storeCalls > 0) Object.assign(rec.attrs, { storeMs: Math.round(span.storeMs * 10) / 10, storeCalls: span.storeCalls });
       if (span.events.length > 0) rec.attrs.events = span.events;
       if (rec.kind === "llm" && rec.model && rec.tokens && rec.costUsd === null) {
         rec.costUsd = this.opts.price?.(rec.model, rec.tokens) ?? null;
