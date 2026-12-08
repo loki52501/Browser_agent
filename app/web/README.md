@@ -1,16 +1,18 @@
 # CATScan web app
 
-CATScan (`/monitor`) and Settings (`/settings`), served by the panel app on port 4200.
-React, Vite and TypeScript. Response shapes come from `app/src/monitor/api.ts` as types only.
+The CATS Console (`/`), CATScan (`/monitor`) and Settings (`/settings`), served by the panel app
+on port 4200. React, Vite and TypeScript. Response shapes come from `app/src/monitor/api.ts` and
+`app/src/channels/panel/api.ts` as types only. The old single-file panel stays at `/legacy` until
+the owner confirms the console; without a build, `/` is still the old panel.
 
 ## Build and run
 
 - `npm run build:web` in `app/` installs this package and builds `web/dist`. Restart the app
-  afterwards; it serves the build at `/monitor` and `/settings`. Without a build both pages
-  answer 503 with this command, and the app logs the same line at start.
+  afterwards; it serves the build at `/`, `/monitor` and `/settings`. Without a build `/monitor`
+  and `/settings` answer 503 with this command, and the app logs the same line at start.
 - `npm run preview` in `app/web/` serves `dist` on http://127.0.0.1:5190/monitor without the app.
-- `npm run dev` in `app/web/` runs Vite on port 5174 and proxies the APIs to `PANEL_URL`
-  (default http://127.0.0.1:4200).
+- `npm run dev` in `app/web/` runs Vite on port 5174 and proxies the APIs (the panel's too) to
+  `PANEL_URL` (default http://127.0.0.1:4200).
 
 ## Live or mock data
 
@@ -35,3 +37,9 @@ dark theme.
   against the app's real routers over a throwaway Postgres schema seeded by `seed-monitor`
   (`TEST_DATABASE_URL`, else `DATABASE_URL`), and drops the schema after. Without `--smoke` it
   serves that site on port 5191 (`PORT`) until Ctrl-C.
+- `npm run console:live -- --smoke` in `app/` checks the console (`npm run build:web` first)
+  with `scripts/console-smoke.mjs`: a real task runner on the fakes (scripted model, fake
+  browser, in-memory store, no database) runs a task with two helpers, and the test answers its
+  question, taps its approval, and opens the run in CATScan. `--shots <dir>` saves screenshots.
+  Without `--smoke` it serves the console on port 5192 (`PORT`) until Ctrl-C; every request
+  plays the same script.
