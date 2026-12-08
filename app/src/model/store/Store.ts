@@ -42,6 +42,25 @@ import type {
   ToolCallRecord,
   ToolName,
 } from "../types";
+import type { AgentLimits, ProviderConfig, ProviderId, RoleAssignment } from "../providers";
+
+/** A provider as stored: the key only encrypted (AUTH_ENCRYPTION_KEY), with its last characters. */
+export interface StoredProvider extends ProviderConfig {
+  apiKeyEnc: string | null;
+  keyHint: string | null;
+}
+
+export type SaveProviderInput = Omit<StoredProvider, "createdAt" | "updatedAt">;
+
+/** What the owner saved on the settings page. Nothing saved: no providers, no roles, null limits. */
+export interface StoredModelSettings {
+  providers: StoredProvider[];
+  roles: RoleAssignment[];
+  /** Null until the owner saves limits; may lack fields added later. */
+  limits: Partial<AgentLimits> | null;
+  /** The latest change to any of it. */
+  updatedAt: string;
+}
 
 /** Input for idempotent message insertion. */
 export interface InsertMessageInput {
@@ -496,5 +515,16 @@ export interface Store {
   settings: {
     get(): Promise<AppSettings>;
     update(patch: UpdateSettingsPatch): Promise<AppSettings>;
+  };
+
+  /** Providers, the model per role and limits from the settings page (§7.4). */
+  modelSettings: {
+    load(): Promise<StoredModelSettings>;
+    /** Creates or replaces the provider with this id. */
+    saveProvider(input: SaveProviderInput): Promise<StoredProvider>;
+    deleteProvider(id: ProviderId): Promise<boolean>;
+    /** Replaces the whole role list. */
+    saveRoles(roles: RoleAssignment[]): Promise<void>;
+    saveLimits(limits: AgentLimits): Promise<void>;
   };
 }

@@ -32,6 +32,8 @@ const EXPECTED_TABLES = [
   "calls",
   "outbox",
   "auth_secrets",
+  "model_providers",
+  "model_settings",
 ] as const;
 
 const APPEND_ONLY_TABLES = [
@@ -124,11 +126,12 @@ describe("SQL migrations", () => {
       "003_auth_channels.sql",
       "004_scope_gate_facts.sql",
       "005_tool_call_parent.sql",
+      "007_model_settings.sql",
     ]);
     expect(DEFAULT_MIGRATIONS_DIR).toBe(MIGRATIONS_DIR);
   });
 
-  it("defines all 18 required tables across the three migrations", async () => {
+  it("defines every required table across the migrations", async () => {
     const files = await listMigrationFiles(MIGRATIONS_DIR);
     const contents = await Promise.all(
       files.map((file) => fs.readFile(path.join(MIGRATIONS_DIR, file), "utf8")),
@@ -142,7 +145,7 @@ describe("SQL migrations", () => {
       foundTables.push(match[1].toLowerCase());
     }
 
-    expect(foundTables).toHaveLength(18);
+    expect(foundTables).toHaveLength(EXPECTED_TABLES.length);
     for (const table of EXPECTED_TABLES) {
       expect(foundTables).toContain(table);
     }
@@ -252,6 +255,7 @@ describe("migrator", () => {
       "003_auth_channels.sql",
       "004_scope_gate_facts.sql",
       "005_tool_call_parent.sql",
+      "007_model_settings.sql",
     ]);
     expect(mock.released).toBe(true);
 
@@ -261,8 +265,8 @@ describe("migrator", () => {
 
     const beginCount = sqlTexts.filter((s) => s === "BEGIN").length;
     const commitCount = sqlTexts.filter((s) => s === "COMMIT").length;
-    expect(beginCount).toBe(4);
-    expect(commitCount).toBe(4);
+    expect(beginCount).toBe(5);
+    expect(commitCount).toBe(5);
 
     const insertParams = mock.queries
       .filter((q) => q.sql.startsWith("INSERT INTO schema_migrations"))
@@ -272,6 +276,7 @@ describe("migrator", () => {
       "003_auth_channels.sql",
       "004_scope_gate_facts.sql",
       "005_tool_call_parent.sql",
+      "007_model_settings.sql",
     ]);
   });
 
