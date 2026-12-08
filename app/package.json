@@ -19,6 +19,7 @@
     "seed:monitor": "tsx scripts/seed-monitor.ts",
     "monitor:live": "tsx scripts/monitor-live.ts",
     "console:live": "tsx scripts/console-live.ts",
+    "monitor:overhead": "node --expose-gc --import tsx scripts/monitor-overhead.ts",
     "build:web": "npm --prefix web ci --no-audit --no-fund && npm --prefix web run build"
   },
   "dependencies": {
