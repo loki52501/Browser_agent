@@ -67,6 +67,8 @@ export type LlmUsage = {
 
 /** Request for a tool-calling conversation turn. */
 export type LlmCallRequest = {
+  /** Why the call is made (an `LlmPurposeTag`); recorded by telemetry and used to pick the role's model. */
+  purpose?: string;
   model?: string;
   systemBlocks: LlmSystemBlock[];
   tools: LlmToolDefinition[];
@@ -88,6 +90,8 @@ export type LlmCallResponse = {
 
 /** Request for a single-shot structured JSON completion. */
 export type LlmJsonRequest = {
+  /** Why the call is made (an `LlmPurposeTag`); falls back to `schemaName`. */
+  purpose?: string;
   model?: string;
   system: string;
   prompt: string;
