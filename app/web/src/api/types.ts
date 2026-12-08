@@ -64,6 +64,7 @@ export interface Api {
     testProvider(id: string, model: string): Promise<ProviderTestResult>;
     putRoles(roles: RoleAssignment[]): Promise<ModelSettings>;
     putLimits(limits: AgentLimits): Promise<ModelSettings>;
+    putTimeZone(timeZone: string): Promise<ModelSettings>;
   };
 }
 

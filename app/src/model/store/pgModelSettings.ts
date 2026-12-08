@@ -38,13 +38,13 @@ function mapRoles(value: unknown): RoleAssignment[] {
   }));
 }
 
-/** The settings page's tables (migration 007), on the store's connection or transaction. */
+/** The settings page's tables (migrations 007 and 008), on the store's connection or transaction. */
 export function pgModelSettings(query: Query): Store["modelSettings"] {
   return {
     load: async () => {
       const providers = await query(`SELECT * FROM model_providers ORDER BY builtin DESC, created_at, id`);
       const settings = await query(
-        `SELECT roles_json, limits_json,
+        `SELECT roles_json, limits_json, time_zone,
                 GREATEST(updated_at, (SELECT max(updated_at) FROM model_providers)) AS updated_at
          FROM model_settings WHERE id = 1`,
       );
@@ -53,6 +53,7 @@ export function pgModelSettings(query: Query): Store["modelSettings"] {
         providers: providers.rows.map(mapProvider),
         roles: mapRoles(row?.roles_json),
         limits: (row?.limits_json ?? null) as Partial<AgentLimits> | null,
+        timeZone: row?.time_zone == null ? null : String(row.time_zone),
         updatedAt: row ? iso(row.updated_at) : new Date(0).toISOString(),
       };
     },
@@ -121,6 +122,14 @@ export function pgModelSettings(query: Query): Store["modelSettings"] {
         `INSERT INTO model_settings (id, limits_json) VALUES (1, $1::jsonb)
          ON CONFLICT (id) DO UPDATE SET limits_json = EXCLUDED.limits_json, updated_at = clock_timestamp()`,
         [JSON.stringify(limits)],
+      );
+    },
+
+    saveTimeZone: async (timeZone: string) => {
+      await query(
+        `INSERT INTO model_settings (id, time_zone) VALUES (1, $1)
+         ON CONFLICT (id) DO UPDATE SET time_zone = EXCLUDED.time_zone, updated_at = clock_timestamp()`,
+        [timeZone],
       );
     },
   };

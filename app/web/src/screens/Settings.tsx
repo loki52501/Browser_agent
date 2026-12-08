@@ -17,7 +17,7 @@ export function Settings() {
     <>
       <PageHead
         title="Settings"
-        sub="Model providers, the model each role uses, and the limits on helpers. Changes apply on the next model call; no restart. With nothing saved, the app runs on its environment settings."
+        sub="Model providers, the model each role uses, the limits on helpers, and your time zone. Changes apply on the next model call; no restart. With nothing saved, the app runs on its environment settings."
       />
       <Loaded load={load} rows={10}>
         {() =>
@@ -26,6 +26,7 @@ export function Settings() {
               <Roles settings={data} onSaved={setData} />
               <Providers settings={data} onChanged={() => api.settings.get().then(setData)} />
               <Limits settings={data} onSaved={setData} />
+              <TimeZone settings={data} onSaved={setData} />
             </div>
           ) : null
         }
@@ -519,6 +520,47 @@ function Limits({ settings, onSaved }: { settings: ModelSettings; onSaved: (s: M
           </label>
         ))}
       </div>
+      {msg ? (
+        <div className="notice" data-tone={msg.tone} role="status" style={{ marginTop: 10 }}>
+          {msg.text}
+        </div>
+      ) : null}
+    </Sheet>
+  );
+}
+
+/* ---------------- time zone ---------------- */
+
+const ZONES = Intl.supportedValuesOf("timeZone");
+const BROWSER_ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone;
+
+function TimeZone({ settings, onSaved }: { settings: ModelSettings; onSaved: (s: ModelSettings) => void }) {
+  const [draft, setDraft] = useState(settings.timeZone);
+  const [msg, setMsg] = useState<{ tone: "done" | "failed"; text: string } | null>(null);
+  const save = async () => {
+    try {
+      const saved = await api.settings.putTimeZone(draft);
+      onSaved(saved);
+      setDraft(saved.timeZone);
+      setMsg({ tone: "done", text: `Saved. "Today" is the date in ${saved.timeZone} from the next turn.` });
+    } catch (e) {
+      setMsg({ tone: "failed", text: errText(e) });
+    }
+  };
+  return (
+    <Sheet title="Time zone" aside={<button className="btn small primary" onClick={save}>Save time zone</button>}>
+      <label className="field">
+        <span>Your time zone</span>
+        <input className="input mono" list="time-zones" value={draft} aria-invalid={msg?.tone === "failed" ? true : undefined} onChange={(e) => setDraft(e.target.value)} />
+        <datalist id="time-zones">
+          {ZONES.map((z) => (
+            <option key={z} value={z} />
+          ))}
+        </datalist>
+        <span className="muted" style={{ fontSize: 11.5 }}>
+          The agent and its finish check take today's date from this zone. This browser is in {BROWSER_ZONE}.
+        </span>
+      </label>
       {msg ? (
         <div className="notice" data-tone={msg.tone} role="status" style={{ marginTop: 10 }}>
           {msg.text}

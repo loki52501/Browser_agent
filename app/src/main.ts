@@ -288,6 +288,7 @@ async function main(): Promise<void> {
     store,
     encryptionKey: config.authEncryptionKey!,
     builtin: { llm: envLlm, apiKey: config.anthropicApiKey!, models: [config.plannerModel, helperModel, seekModel] },
+    defaultTimeZone: config.ownerTimeZone,
     log: (line) => console.warn(line),
   });
   await modelSettings.load();
@@ -425,7 +426,7 @@ async function main(): Promise<void> {
     log: (line) => console.warn(line),
     telemetry: monitor.telemetry,
     limits: () => modelSettings.limits(),
-    timeZone: () => config.ownerTimeZone,
+    timeZone: () => modelSettings.timeZone(),
   });
 
   const unsubscribeLogs = runner.onEvent((event) => {

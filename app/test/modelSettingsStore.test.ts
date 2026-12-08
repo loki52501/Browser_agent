@@ -77,6 +77,17 @@ function contract(makeStore: () => Promise<Store>) {
     expect(saved.roles).toEqual([role]);
     expect(saved.limits).toEqual(limits);
   });
+
+  it("saves the time zone and moves updatedAt", async () => {
+    const store = await makeStore();
+    const before = await store.modelSettings.load();
+    expect(before.timeZone).toBeNull();
+    await new Promise((r) => setTimeout(r, 5));
+    await store.modelSettings.saveTimeZone("America/New_York");
+    const saved = await store.modelSettings.load();
+    expect(saved.timeZone).toBe("America/New_York");
+    expect(Date.parse(saved.updatedAt)).toBeGreaterThan(Date.parse(before.updatedAt));
+  });
 }
 
 describe("model settings in the fake store", () => contract(async () => new FakeStore()));
@@ -117,8 +128,8 @@ describe.skipIf(!pgAvailable)("model settings in Postgres", () => {
     return { pool, applied: await runMigrations(pool) };
   }
 
-  it("applies 007_model_settings.sql", async () => {
-    expect((await freshPool()).applied).toContain("007_model_settings.sql");
+  it("applies 007_model_settings.sql and 008_owner_time_zone.sql", async () => {
+    expect((await freshPool()).applied).toEqual(expect.arrayContaining(["007_model_settings.sql", "008_owner_time_zone.sql"]));
   });
 
   contract(async () => new PgStore((await freshPool()).pool));

@@ -136,6 +136,8 @@ export interface ModelSettings {
   providers: ProviderView[];
   roles: RoleAssignment[];
   limits: AgentLimits;
+  /** The owner's IANA time zone: the saved one, else the environment's OWNER_TIMEZONE. */
+  timeZone: string;
   updatedAt: string;
 }
 

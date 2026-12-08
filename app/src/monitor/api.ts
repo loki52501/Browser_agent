@@ -277,6 +277,7 @@ export type LiveEvent =
  *   POST   /settings/api/providers/:id/test  { model } -> ProviderTestResult
  *   PUT    /settings/api/roles           RoleAssignment[] -> ModelSettings
  *   PUT    /settings/api/limits          AgentLimits -> ModelSettings
+ *   PUT    /settings/api/timezone        { timeZone } -> ModelSettings   (IANA name, 400 when Intl does not know it)
  * Errors: { error: string, field?: string } with 400/404/409.
  */
 export interface ApiError {
