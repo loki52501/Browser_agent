@@ -7,6 +7,8 @@ import type { LearningProposal } from "./Memory";
  */
 export interface MemoryJsonCompleter {
   completeJson<T>(req: {
+    /** Why the call is made (an `LlmPurposeTag`), so the call goes to the role's model. */
+    purpose?: string;
     model?: string;
     system: string;
     prompt: string;
@@ -354,6 +356,7 @@ export class MemorySafetyFilter {
     try {
       const response =
         await this.completer.completeJson<SafetyClassificationResponse>({
+          purpose: "safety_check",
           model: this.model,
           system: CLASSIFIER_SYSTEM_PROMPT,
           prompt: `Proposed entry text:\n${JSON.stringify(proposedEntryText)}`,

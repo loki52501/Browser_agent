@@ -436,6 +436,25 @@ describe("AnthropicLlm", () => {
     });
   });
 
+  it("sends the same request with or without a purpose tag", async () => {
+    const { client, requests } = createMockClient(() => makeFakeMessage());
+    const llm = new AnthropicLlm({ apiKey: "test-key", model: "claude-opus-5-5", client });
+    const call: LlmCallRequest = {
+      systemBlocks: [{ text: "sys", cache: true }],
+      tools: [{ name: "finish", description: "d", inputSchema: { type: "object" } }],
+      messages: [{ role: "user", content: [{ type: "text", text: "Hello" }] }],
+    };
+    const json: LlmJsonRequest = { system: "s", prompt: "p", schemaName: "X", schema: { type: "object" } };
+
+    await llm.call(call);
+    await llm.call({ ...call, purpose: "loop" });
+    await llm.completeJson(json).catch(() => undefined);
+    await llm.completeJson({ ...json, purpose: "scope" }).catch(() => undefined);
+
+    expect(requests[1]).toEqual(requests[0]);
+    expect(requests[3]).toEqual(requests[2]);
+  });
+
   describe("completeJson", () => {
     const schema = {
       type: "object",
