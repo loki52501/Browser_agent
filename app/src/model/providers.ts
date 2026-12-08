@@ -78,7 +78,11 @@ export interface ProviderInput {
 }
 
 /** Agent roles whose model the owner chooses. */
-export type ModelRole = "orchestrator" | "helper" | "seek" | "compose" | "checker" | "memory";
+export const MODEL_ROLES = ["orchestrator", "helper", "seek", "compose", "checker", "memory"] as const;
+export type ModelRole = (typeof MODEL_ROLES)[number];
+
+/** Roles that work through tool calls: a model without tool calling cannot take them. */
+export const ROLES_NEEDING_TOOLS: readonly ModelRole[] = ["orchestrator", "helper", "seek"];
 
 /** Which role a model call belongs to, by its purpose tag. One table, read by the router. */
 export const ROLE_OF_PURPOSE: Record<string, ModelRole> = {
@@ -108,12 +112,15 @@ export interface RoleAssignment {
   maxTokens: number | null;
 }
 
-/** Limits the owner can tune, read at run time. */
+/** Limits the owner can tune, read at run time. The defaults are the app's behaviour before settings. */
 export interface AgentLimits {
-  maxHelpers: number; // 1-4 at once
+  /** Helpers running at once (1-4); a run_helpers call with more briefs runs the rest as others finish. */
+  maxHelpers: number;
   helperBudgetSeconds: number;
   helperMaxTurns: number;
+  /** run_helpers calls per task. */
   helperMaxRounds: number;
+  /** Most moves one seek may take (1-15); a seek that names no number takes up to 8 of them. */
   seekMaxMoves: number;
 }
 
@@ -122,7 +129,7 @@ export const DEFAULT_AGENT_LIMITS: AgentLimits = {
   helperBudgetSeconds: 180,
   helperMaxTurns: 16,
   helperMaxRounds: 3,
-  seekMaxMoves: 10,
+  seekMaxMoves: 15,
 };
 
 export interface ModelSettings {
