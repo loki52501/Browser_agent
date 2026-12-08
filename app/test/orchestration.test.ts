@@ -101,4 +101,11 @@ describe("toolsForTurn (web search first)", () => {
   it("offers every tool when web tools are not configured", () => {
     expect(toolsForTurn(all, [], false)).toHaveLength(all.length);
   });
+
+  it("counts a run_script that called search() as searched", () => {
+    const searchedInScript = [{ toolCalls: [{ name: "run_script", children: [{ toolName: "web_search" }] }] }];
+    expect(toolsForTurn(all, searchedInScript, true)).toHaveLength(all.length);
+    const noSearch = [{ toolCalls: [{ name: "run_script", children: [{ toolName: "web_decide" }] }] }];
+    expect(toolsForTurn(all, noSearch, true).map((t) => t.name)).not.toContain("act");
+  });
 });

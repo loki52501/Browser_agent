@@ -237,7 +237,8 @@ export type ToolName =
   | "run_helpers"
   | "send_message"
   | "seek"
-  | "compose";
+  | "compose"
+  | "run_script";
 
 /** Tool names from before the primitives, still dispatched for old histories. */
 export type LegacyToolName = "look" | "navigate" | "note" | "run_skill";
@@ -247,6 +248,13 @@ export interface CheckedItem {
   item: string;
   result: string;
   addedAt: string;
+}
+
+/** A run_script call in progress, written before its first primitive runs. */
+export interface InflightScript {
+  toolCallId: string;
+  purpose: string;
+  startedAt: string;
 }
 
 /** Step currently executing or interrupted by a process crash. */
@@ -275,6 +283,8 @@ export interface Checkpoint {
   checked: CheckedItem[];
   next: string;
   inflightStep: InflightStep | null;
+  /** Present while a run_script runs; a restart that finds it records the script as outcome_unknown. */
+  inflightScript?: InflightScript;
   finishRejections: number;
   /** The newest text `compose` wrote for the owner; absent until compose succeeds. */
   composed?: ComposedText;
@@ -366,6 +376,8 @@ export interface ToolCallRecord {
   screenshotPath: string | null;
   durationMs: number;
   createdAt: string;
+  /** The run_script call this primitive ran inside; absent for a call the model made itself. */
+  parentToolCallId?: string;
 }
 
 /** Security tier required to execute a gated step. */

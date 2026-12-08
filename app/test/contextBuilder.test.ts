@@ -175,7 +175,7 @@ describe("checkpoint manager", () => {
 });
 
 describe("runner tool definitions", () => {
-  it("defines the 14 runner tools with no pay or approve tool", () => {
+  it("defines the 15 runner tools with no pay or approve tool", () => {
     const names = RUNNER_TOOLS.map((t) => t.name);
     expect(names).toEqual([
       "observe",
@@ -191,9 +191,10 @@ describe("runner tool definitions", () => {
       "seek",
       "send_message",
       "compose",
+      "run_script",
       "finish",
     ]);
-    expect(names).toHaveLength(14);
+    expect(names).toHaveLength(15);
     expect(names).not.toContain("pay");
     expect(names).not.toContain("approve");
 
@@ -236,6 +237,42 @@ describe("runner tool definitions", () => {
 });
 
 describe("contextBuilder", () => {
+  it("shows a run_script result in full with its primitives as stubs, not as tool results", () => {
+    const cp = createInitialCheckpoint("Weather in Paris");
+    const out = buildLlmContext({
+      goal: cp.goal,
+      checkpoint: cp,
+      fullTurnsKept: 4,
+      turns: [
+        {
+          turn: 1,
+          assistantText: "",
+          toolCalls: [
+            {
+              id: "script-1",
+              name: "run_script",
+              input: { code: "return 1", purpose: "weather" },
+              children: [
+                { toolCallId: "child-search", toolName: "web_search", resultText: "1. Paris weather" },
+                { toolCallId: "child-observe", toolName: "observe", resultText: "Paris 18°C sunny" },
+              ],
+            },
+          ],
+          toolResults: [{ toolCallId: "script-1", toolName: "run_script", resultText: "run_script ok\nReturned: 18" }],
+        },
+      ],
+    });
+    const blocks = out.messages.flatMap((m) => m.content);
+    const uses = blocks.filter((b) => b.type === "tool_use");
+    const results = blocks.filter((b) => b.type === "tool_result");
+    expect(uses.map((b) => (b as { id: string }).id)).toEqual(["script-1"]);
+    expect(results).toHaveLength(1);
+    const text = (results[0] as { content: string }).content;
+    expect(text).toContain("Returned: 18");
+    expect(text).toContain("- [toolCallId: child-search] web_search: 1. Paris weather");
+    expect(text).toContain("- [toolCallId: child-observe] look: Paris 18°C sunny");
+  });
+
   it("keeps systemBlocks and tools byte-identical across turns when checkpoint, turns, and memory change", () => {
     let cp1 = createInitialCheckpoint("Order coffee beans");
     const out1 = buildLlmContext({

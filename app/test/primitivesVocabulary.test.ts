@@ -76,6 +76,7 @@ describe("primitive-era tool vocabulary", () => {
       "seek",
       "send_message",
       "compose",
+      "run_script",
       "finish",
     ]);
   });

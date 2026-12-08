@@ -12,6 +12,7 @@ The app lives in [`app/`](app/). (`demo/` is an older prototype; `docs/superpowe
 | **Web search first** | Every task starts with `web_search` ([Parallel](https://parallel.ai) Search API); browser tools unlock only after it. `web_decide` (Parallel Decisions API) makes web-grounded judgements (yes/no, pick one, score). |
 | **Parallel helpers (subagents)** | `run_helpers` starts 1-4 helpers at once, each in its own tab of the shared browser (`BROWSER_CDP`) or its own clean Chromium, with a link the orchestrator chose from the search results. Helpers only look things up. After each round the orchestrator checks your criteria and sends helpers again for what is missing (at most 3 rounds). |
 | **Fast screen moves** | `seek` lets a small vision model (`claude-haiku-5-5`) scroll and click towards a concrete goal ("open the seat preview for 4:45p") one move at a time, without a full orchestrator turn per scroll. |
+| **Code as action** | `run_script` lets the orchestrator write one short JavaScript script for predictable work (search and read several sources, compare, repeat a known site routine, scroll until found), so it takes one turn instead of many. See [run_script](#run_script). |
 | **Reads what text cannot show** | Pop-ups are listed first, a screenshot is attached automatically for canvases, seat maps and embedded frames, and findings seen only in a screenshot can be cited as evidence. |
 | **Safety gate** | Every click, including those made by helpers and `seek`, passes a deterministic gate. Real purchases, payments, account changes and messages need your approval (one tap, or passcode + authenticator for money). Plain "Buy tickets" links that only open showtimes, and cookie/privacy banners, are allowed. Helpers can never pass an approval. |
 | **Screen takeover** | When a CAPTCHA, login or 2FA appears, the agent pauses and sends you a one-time portal link: you see the live browser and click, type and scroll in it, then press Resume. |
@@ -35,6 +36,20 @@ phone / Telegram / panel
         │        CAPTCHA/login ──► portal link (you take over the screen)
         └── finish (evidence checked) ──► reply + send_message (Telegram / phone / panel)
 ```
+
+## run_script
+
+The orchestrator can answer one turn with a short JavaScript script instead of one tool call. The script runs in a QuickJS sandbox ([`app/src/runner/script/`](app/src/runner/script/)) with no `fetch`, `require`, `process` or timers. It can call only these:
+
+| Call | Runs |
+|---|---|
+| `search(queries)`, `decide(question, options?)` | `web_search`, `web_decide` |
+| `open(url)`, `act(steps)`, `observe()`, `seek(goal, maxMoves?)` | the same tools; `open` is an act with one navigate step |
+| `note(item, result)` | a checked item in the task checkpoint |
+| `parallel(...fns)` | up to 4 functions at once, which may call only `search`, `decide` and `observe` |
+| `sleep(ms)` | a pause of at most 5 s |
+
+Every call goes through the same handler as the orchestrator's own tool call, so every click still passes the safety gate. Each call is stored as its own tool call with `parent_tool_call_id` set to the script's call, and `finish` can cite it. A step that needs your approval, a step the gate blocks, and a CAPTCHA or login all stop the script there: the orchestrator then runs that step with a normal `act` (or `hand_off`), so approvals work exactly as before. Browser calls wait until the task has made a web search. A script stops after 90 s, 40 calls or 64 MB, and keeps at most 8,000 characters of its returned value. If the app restarts during a script, the script is marked "outcome unknown" and is not run again.
 
 ## Requirements
 
@@ -229,7 +244,7 @@ TEST_DATABASE_URL="$DATABASE_URL" npm test               # unit and DB tests
 RUN_LIVE_BROWSER_TESTS=1 npm test -- test/*.live.test.ts  # real-site browser tests (own session, temp profile)
 ```
 
-Key code: `app/src/runner/taskRunner.ts` (orchestrator loop), `tools.ts` (tools and rules), `helpers.ts` (parallel helpers), `seek.ts` (fast screen loop), `gate.ts` and `consent.ts` (safety gate), `orchestration.ts` (web-search-first, rounds, follow-ups), `adapters/web/parallel.ts` (Parallel APIs), `channels/` (Vapi, Telegram, panel), `runner/portal/` (screen takeover).
+Key code: `app/src/runner/taskRunner.ts` (orchestrator loop), `tools.ts` (tools and rules), `helpers.ts` (parallel helpers), `seek.ts` (fast screen loop), `script/` (run_script sandbox), `gate.ts` and `consent.ts` (safety gate), `orchestration.ts` (web-search-first, rounds, follow-ups), `adapters/web/parallel.ts` (Parallel APIs), `channels/` (Vapi, Telegram, panel), `runner/portal/` (screen takeover).
 
 ## Known limits
 

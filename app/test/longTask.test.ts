@@ -72,7 +72,8 @@ describe("§11 Long task (105 options)", () => {
     { timeout: 30_000 },
     async () => {
     const store = new FakeStore();
-    const contextTokenBudget = 16_000;
+    // 16,000 plus the run_script tool and rule (about 310 tokens of fixed prompt).
+    const contextTokenBudget = 16_400;
     await store.settings.update({
       maxTurns: 250,
       fullTurnsKept: 4,

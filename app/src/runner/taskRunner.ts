@@ -55,14 +55,19 @@ import { WAIT_FOR_MAX_SECONDS } from "../model/types";
 import {
   addCheckedItem,
   addCriterion,
+  clearInflightScript,
   clearInflightStep,
   createInitialCheckpoint,
   formatStepSummary,
   formatWaitForText,
   incrementFinishRejections,
+  setInflightScript,
   setInflightStep,
   setNextIntention,
 } from "./checkpoint";
+import { runScript } from "./script/sandbox";
+import { formatScriptResult, scriptOutcomeIsError } from "./script/report";
+import { PRIMITIVES, type ScriptHost, type ScriptStop } from "./script/types";
 import { canonicalToolName, isObserveTool } from "./primitives/toolNames";
 import {
   expandComposite,
@@ -164,6 +169,21 @@ interface ActRun {
   pageFresh: boolean;
   anyChanged: boolean;
   stepIndex: number;
+  /** Set when a run_script called this act: gate stops come back as data, never an approval. */
+  script: ScriptCall | null;
+}
+
+/** A primitive running inside a run_script: its row points at the script's row. */
+interface ScriptCall {
+  parentToolCallId: string;
+}
+
+/** What a tool handler reports; `scriptStop` only ever comes from a primitive in a run_script. */
+interface ToolRunResult {
+  isError: boolean;
+  terminated: boolean;
+  cancelled: boolean;
+  scriptStop?: ScriptStop;
 }
 
 /** What the act does after one step: go on, stop (with why), or leave the task. */
@@ -176,6 +196,7 @@ type ActFlow =
       needsReinforce?: boolean;
       missing?: string;
       dialog?: boolean;
+      scriptStop?: ScriptStop;
     }
   | { kind: "exit"; result: { isError: boolean; terminated: boolean; cancelled: boolean } };
 
@@ -1504,6 +1525,7 @@ export class TaskRunner implements Runner {
           },
           isError: true,
           durationMs: 0,
+          parentToolCallId: current.checkpoint.inflightScript?.toolCallId,
         });
 
         const cleared = clearInflightStep(current.checkpoint);
@@ -1531,6 +1553,27 @@ export class TaskRunner implements Runner {
     } else if (lastLoopCall && current.turnCount < lastLoopCall.turn) {
       current =
         (await this.store.tasks.incrementTurns(current.id, 0)) ?? current;
+    }
+
+    // An unfinished run_script is recorded as outcome_unknown and never run again.
+    const script = current.checkpoint.inflightScript;
+    if (script) {
+      current = await this.store.transaction(async (tx) => {
+        await tx.toolCalls.append({
+          id: isUuid(script.toolCallId) ? script.toolCallId : undefined,
+          taskId: current.id,
+          llmCallId: lastLoopCall?.id ?? null,
+          turn: lastLoopCall?.turn ?? Math.max(1, current.turnCount),
+          toolName: "run_script",
+          args: { purpose: script.purpose },
+          resultText: `${OUTCOME_UNKNOWN_TEXT} The script (${script.purpose || "no purpose given"}) was not run again; the calls it made are listed below.`,
+          resultJson: { status: "outcome_unknown", purpose: script.purpose },
+          isError: true,
+          durationMs: 0,
+        });
+        const cleared = clearInflightScript(current.checkpoint);
+        return (await tx.tasks.updateCheckpoint(current.id, cleared)) ?? { ...current, checkpoint: cleared };
+      });
     }
 
     const control = this.createRunControl(current);
@@ -2232,7 +2275,8 @@ export class TaskRunner implements Runner {
           canonical === "web_decide" ||
           canonical === "run_helpers" ||
           canonical === "send_message" ||
-          canonical === "seek"
+          canonical === "seek" ||
+          canonical === "run_script"
         ) {
           anyBrowserProgress = true;
         }
@@ -2251,8 +2295,9 @@ export class TaskRunner implements Runner {
     llmCallId: string,
     toolCallId: string,
     toolUse: LlmToolUse,
-    settings: AppSettings
-  ): Promise<{ isError: boolean; terminated: boolean; cancelled: boolean }> {
+    settings: AppSettings,
+    script: ScriptCall | null = null
+  ): Promise<ToolRunResult> {
     const startMs = Date.now();
     const args = toolUse.input ?? {};
 
@@ -2268,7 +2313,8 @@ export class TaskRunner implements Runner {
           toolCallId,
           args,
           startMs,
-          toolUse.name
+          toolUse.name,
+          script
         );
       case "act":
         if (toolUse.name === "navigate") {
@@ -2300,7 +2346,8 @@ export class TaskRunner implements Runner {
           llmCallId,
           toolCallId,
           args,
-          settings
+          settings,
+          script
         );
       case "reason":
         return this.handleNoteTool(
@@ -2310,7 +2357,8 @@ export class TaskRunner implements Runner {
           toolCallId,
           args,
           startMs,
-          toolUse.name
+          toolUse.name,
+          script
         );
       case "reinforce": {
         // The reinforce primitive lands with its corrections store (plan 2 Task 9).
@@ -2359,15 +2407,17 @@ export class TaskRunner implements Runner {
         );
       case "web_search":
       case "web_decide":
-        return this.handleWebTool(task, turn, llmCallId, toolCallId, toolUse.name, args, startMs);
+        return this.handleWebTool(task, turn, llmCallId, toolCallId, toolUse.name, args, startMs, script);
       case "run_helpers":
         return this.handleRunHelpersTool(task, control, turn, llmCallId, toolCallId, args, startMs);
       case "send_message":
         return this.handleSendMessageTool(task, turn, llmCallId, toolCallId, args, startMs);
       case "seek":
-        return this.handleSeekTool(task, control, turn, llmCallId, toolCallId, args, startMs);
+        return this.handleSeekTool(task, control, turn, llmCallId, toolCallId, args, startMs, script);
       case "compose":
         return this.handleComposeTool(task, turn, llmCallId, toolCallId, args, startMs);
+      case "run_script":
+        return this.handleRunScriptTool(task, control, turn, llmCallId, toolCallId, args, startMs, settings);
       case "finish":
         return this.handleFinishTool(
           task,
@@ -2465,8 +2515,9 @@ export class TaskRunner implements Runner {
     toolCallId: string,
     args: Record<string, unknown>,
     startMs: number,
-    toolName: string = "look"
-  ): Promise<{ isError: boolean; terminated: boolean; cancelled: boolean }> {
+    toolName: string = "look",
+    script: ScriptCall | null = null
+  ): Promise<ToolRunResult> {
     const query = typeof args.query === "string" ? args.query : undefined;
     const screenshot = args.includeScreenshot === true ? "always" : "auto";
     // A covered click is answered by this look's screenshot, once.
@@ -2480,6 +2531,28 @@ export class TaskRunner implements Runner {
     });
 
     const gateReason = this.detectVerificationGate(snap);
+    if (gateReason && script) {
+      // A script never waits for the owner: it stops, and the lead calls hand_off.
+      await this.store.toolCalls.append({
+        id: toolCallId,
+        taskId: task.id,
+        llmCallId,
+        turn,
+        toolName,
+        args,
+        resultText: `The page needs the owner: ${gateReason}. Call hand_off so the owner can solve it.`,
+        resultJson: { gateReason, needsHandoff: true },
+        isError: false,
+        durationMs: Date.now() - startMs,
+        parentToolCallId: script.parentToolCallId,
+      });
+      return {
+        isError: false,
+        terminated: false,
+        cancelled: false,
+        scriptStop: { status: "needs_handoff", toolCallId, reason: gateReason },
+      };
+    }
     if (gateReason) {
       const hoRes = await this.performHandoffPause(
         task,
@@ -2530,6 +2603,7 @@ export class TaskRunner implements Runner {
       isError: false,
       screenshotPath: snap.screenshotPath ?? null,
       durationMs: Date.now() - startMs,
+      parentToolCallId: script?.parentToolCallId,
     });
     this.snapshotCache.set(tc.id, snap);
 
@@ -2583,8 +2657,9 @@ export class TaskRunner implements Runner {
     llmCallId: string,
     toolCallId: string,
     args: Record<string, unknown>,
-    settings: AppSettings
-  ): Promise<{ isError: boolean; terminated: boolean; cancelled: boolean }> {
+    settings: AppSettings,
+    script: ScriptCall | null = null
+  ): Promise<ToolRunResult> {
     const rawSteps = args.steps;
     if (!Array.isArray(rawSteps) || rawSteps.length === 0) {
       await this.store.toolCalls.append({
@@ -2598,6 +2673,7 @@ export class TaskRunner implements Runner {
         resultJson: { error: "invalid_args" },
         isError: true,
         durationMs: 0,
+        parentToolCallId: script?.parentToolCallId,
       });
       return { isError: true, terminated: false, cancelled: false };
     }
@@ -2615,6 +2691,7 @@ export class TaskRunner implements Runner {
         resultJson: { error: "uncomposed_text" },
         isError: true,
         durationMs: 0,
+        parentToolCallId: script?.parentToolCallId,
       });
       return { isError: true, terminated: false, cancelled: false };
     }
@@ -2627,7 +2704,8 @@ export class TaskRunner implements Runner {
       "act",
       args,
       steps,
-      settings
+      settings,
+      script
     );
   }
 
@@ -2650,8 +2728,9 @@ export class TaskRunner implements Runner {
     toolName: string,
     args: Record<string, unknown>,
     steps: Step[],
-    settings: AppSettings
-  ): Promise<{ isError: boolean; terminated: boolean; cancelled: boolean }> {
+    settings: AppSettings,
+    script: ScriptCall | null = null
+  ): Promise<ToolRunResult> {
     const run: ActRun = {
       task: initialTask,
       control,
@@ -2671,6 +2750,7 @@ export class TaskRunner implements Runner {
       pageFresh: false,
       anyChanged: false,
       stepIndex: 0,
+      script,
     };
 
     let stop: Extract<ActFlow, { kind: "stop" }> | null = null;
@@ -2719,6 +2799,10 @@ export class TaskRunner implements Runner {
     const stoppedReason = stop ? stop.reason : null;
     const snapshot = run.anyChanged && !dialogOpen && run.page ? run.page.snap : null;
     const clearedCp = clearInflightStep(task.checkpoint);
+    // A script cannot see the page: a bot check or login the act landed on stops it here.
+    const handoffReason = script && !stop?.scriptStop && snapshot ? this.detectVerificationGate(snapshot) : null;
+    const scriptStop: ScriptStop | undefined =
+      stop?.scriptStop ?? (handoffReason ? { status: "needs_handoff", toolCallId, reason: handoffReason } : undefined);
 
     const tc = await this.store.transaction(async (tx) => {
       await tx.tasks.updateCheckpoint(task.id, clearedCp);
@@ -2740,15 +2824,17 @@ export class TaskRunner implements Runner {
           gateDecisions: run.gateDecisions,
           ...(snapshot ? { snapshot: stripSnapshotBase64(snapshot) } : {}),
           ...(pageView !== undefined ? { pageView } : {}),
+          ...(scriptStop ? { scriptStop } : {}),
         },
         isError: hadError,
         durationMs: Date.now() - run.startMs,
+        parentToolCallId: script?.parentToolCallId,
       });
     });
     // The newest page read is what the next gate check and look-up use.
     if (snapshot) this.snapshotCache.set(tc.id, snapshot);
 
-    return { isError: hadError, terminated: false, cancelled: false };
+    return { isError: hadError, terminated: false, cancelled: false, ...(scriptStop ? { scriptStop } : {}) };
   }
 
   /** One of the agent's steps (or a route's), with its checks, expansion, gate and wait. */
@@ -2785,7 +2871,7 @@ export class TaskRunner implements Runner {
     if (step.action === "navigate") {
       const originCheck = this.gate.checkOrigin(step.url, this.allowRealWeb);
       if (!originCheck.allowed) {
-        return this.failActStep(
+        return this.blockActStep(
           run,
           step,
           originCheck.reason ?? `Navigation to "${step.url}" blocked.`
@@ -3008,7 +3094,8 @@ export class TaskRunner implements Runner {
     const before = run.currentUrl;
     const gated = await this.gateAndRunActStep(run, step, opts);
     if (gated.kind === "exit") return gated;
-    if (gated.kind === "blocked") return this.failActStep(run, step, gated.error);
+    if (gated.kind === "pause") return this.pauseActStep(run, step, gated.reason);
+    if (gated.kind === "blocked") return this.blockActStep(run, step, gated.error);
     if (gated.kind === "skipped") return { kind: "continue" };
     const outcome = gated.outcome;
 
@@ -3161,6 +3248,8 @@ export class TaskRunner implements Runner {
     | { kind: "ran"; outcome: StepOutcome }
     | { kind: "blocked"; error: string }
     | { kind: "skipped" }
+    /** Script mode only: the step needs approval, so the script stops before it. */
+    | { kind: "pause"; reason: string }
     | { kind: "exit"; result: { isError: boolean; terminated: boolean; cancelled: boolean } }
   > {
     const gateStep = opts.gateAs === undefined ? step : opts.gateAs;
@@ -3206,6 +3295,9 @@ export class TaskRunner implements Runner {
           kind: "blocked",
           error: `Blocked in a look-up task: "${formatStepText(step)}" would need the owner's approval (${classification.reason}). Report what you found, or ask the owner whether to go ahead.`,
         };
+      }
+      if (classification.needsApproval && run.script) {
+        return { kind: "pause", reason: classification.reason };
       }
       if (classification.needsApproval) {
         needsApproval = true;
@@ -3323,6 +3415,29 @@ export class TaskRunner implements Runner {
       changed: false,
     });
     return { kind: "stop", reason: error, error: true };
+  }
+
+  /** A step the gate would not let run: the act stops, and in a script so does the script. */
+  private blockActStep(run: ActRun, step: Step, error: string): ActFlow {
+    this.failActStep(run, step, error);
+    return {
+      kind: "stop",
+      reason: error,
+      error: true,
+      ...(run.script ? { scriptStop: { status: "blocked", toolCallId: run.toolCallId, step, reason: error } } : {}),
+    };
+  }
+
+  /** Script mode: a step the gate would ask approval for is not run, and the script stops. */
+  private pauseActStep(run: ActRun, step: Step, reason: string): ActFlow {
+    const error = `needs the owner's approval (${reason}); not run. Run this step with act to ask the owner.`;
+    this.recordActOutcome(run, { step, ok: false, error, ms: 0, status: "failed", line: `paused: ${formatStepText(step)} ${error}`, changed: false });
+    return {
+      kind: "stop",
+      reason: `paused for approval: ${formatStepText(step)}`,
+      error: false,
+      scriptStop: { status: "paused_for_approval", toolCallId: run.toolCallId, step, reason },
+    };
   }
 
   private recordActOutcome(run: ActRun, outcome: StepOutcome): void {
@@ -3586,8 +3701,9 @@ export class TaskRunner implements Runner {
     toolCallId: string,
     args: Record<string, unknown>,
     startMs: number,
-    toolName: string = "note"
-  ): Promise<{ isError: boolean; terminated: boolean; cancelled: boolean }> {
+    toolName: string = "note",
+    script: ScriptCall | null = null
+  ): Promise<ToolRunResult> {
     const kind = args.kind;
     const text = typeof args.text === "string" ? args.text : "";
     const resultArg = typeof args.result === "string" ? args.result : "";
@@ -3607,6 +3723,7 @@ export class TaskRunner implements Runner {
         resultJson: { error: "invalid_args" },
         isError: true,
         durationMs: Date.now() - startMs,
+        parentToolCallId: script?.parentToolCallId,
       });
       return { isError: true, terminated: false, cancelled: false };
     }
@@ -3654,6 +3771,7 @@ export class TaskRunner implements Runner {
         resultJson: { kind, text: text.trim(), result: resultArg.trim() },
         isError: false,
         durationMs: Date.now() - startMs,
+        parentToolCallId: script?.parentToolCallId,
       });
     });
 
@@ -3678,8 +3796,9 @@ export class TaskRunner implements Runner {
     toolCallId: string,
     toolName: string,
     args: Record<string, unknown>,
-    startMs: number
-  ): Promise<{ isError: boolean; terminated: boolean; cancelled: boolean }> {
+    startMs: number,
+    script: ScriptCall | null = null
+  ): Promise<ToolRunResult> {
     const record = async (resultText: string, resultJson: Record<string, unknown>, isError: boolean) => {
       await this.store.toolCalls.append({
         id: toolCallId,
@@ -3692,6 +3811,7 @@ export class TaskRunner implements Runner {
         resultJson,
         isError,
         durationMs: Date.now() - startMs,
+        parentToolCallId: script?.parentToolCallId,
       });
       return { isError, terminated: false, cancelled: false };
     };
@@ -3730,9 +3850,12 @@ export class TaskRunner implements Runner {
     llmCallId: string,
     toolCallId: string,
     args: Record<string, unknown>,
-    startMs: number
-  ): Promise<{ isError: boolean; terminated: boolean; cancelled: boolean }> {
+    startMs: number,
+    script: ScriptCall | null = null
+  ): Promise<ToolRunResult> {
     const goal = typeof args.goal === "string" ? args.goal.trim() : "";
+    // In a script, the click seek stopped before also stops the script.
+    const gateStops: ScriptStop[] = [];
     let resultText: string;
     let resultJson: Record<string, unknown>;
     let screenshotPath: string | null = null;
@@ -3750,15 +3873,25 @@ export class TaskRunner implements Runner {
           screenshotDir: this.screenshotDir ?? "screenshots",
           shotPrefix: `${task.id}-t${turn}`,
           gateCheck: async (step) => {
-            if (control.cancelRequested) return "the task was cancelled";
+            if (control.cancelRequested) {
+              gateStops.push({ status: "cancelled" });
+              return "the task was cancelled";
+            }
             const url = await this.safeEngineUrl();
             const snap = await this.getCurrentSnapshotForGate(url);
             const signature = await this.buildSignatureForState(task, snap, url, false, 1);
             const facts = await this.collectGateFacts(step);
             const judged = this.gate.classifyStep(step, signature, url, facts);
-            if (judged.refused) return judged.reason;
+            if (judged.refused) {
+              gateStops.push({ status: "blocked", toolCallId, step, reason: judged.reason });
+              return judged.reason;
+            }
             if (judged.needsApproval && (await isConsentDismissal(this.engine, step))) return null;
-            if (judged.needsApproval) return `needs the owner's approval (${judged.reason}); use act for this step`;
+            if (judged.needsApproval) {
+              const lookup = (await this.currentScope(task.id)) === "lookup";
+              gateStops.push({ status: lookup ? "blocked" : "paused_for_approval", toolCallId, step, reason: judged.reason });
+              return `needs the owner's approval (${judged.reason}); use act for this step`;
+            }
             return null;
           },
         },
@@ -3785,7 +3918,105 @@ export class TaskRunner implements Runner {
       isError,
       screenshotPath,
       durationMs: Date.now() - startMs,
+      parentToolCallId: script?.parentToolCallId,
     });
+    const scriptStop = script ? gateStops[0] : undefined;
+    return { isError, terminated: false, cancelled: false, ...(scriptStop ? { scriptStop } : {}) };
+  }
+
+  /**
+   * run_script: one script calls the primitives, each through the handler the model's own
+   * call would use (same gate, same write-ahead per step), as a child row of this call. A
+   * step that would need approval, a block or a hand-off stops the script; the lead runs
+   * that step itself next. The script is written ahead in the checkpoint and never re-run.
+   */
+  private async handleRunScriptTool(
+    task: TaskRecord,
+    control: ActiveRunControl,
+    turn: number,
+    llmCallId: string,
+    toolCallId: string,
+    args: Record<string, unknown>,
+    startMs: number,
+    settings: AppSettings
+  ): Promise<ToolRunResult> {
+    const code = typeof args.code === "string" ? args.code : "";
+    const purpose = typeof args.purpose === "string" ? args.purpose.trim() : "";
+    if (!code.trim()) {
+      await this.store.toolCalls.append({
+        id: toolCallId,
+        taskId: task.id,
+        llmCallId,
+        turn,
+        toolName: "run_script",
+        args,
+        resultText: "Invalid run_script arguments: code is required.",
+        resultJson: { error: "invalid_args" },
+        isError: true,
+        durationMs: 0,
+      });
+      return { isError: true, terminated: false, cancelled: false };
+    }
+
+    await this.store.tasks.updateCheckpoint(task.id, setInflightScript(task.checkpoint, toolCallId, purpose, this.now()));
+    const searched =
+      this.webTools === null || (await this.store.toolCalls.listByTask(task.id)).some((tc) => tc.toolName === "web_search");
+    const script: ScriptCall = { parentToolCallId: toolCallId };
+    const host: ScriptHost = {
+      call: async (name, primitiveArgs) => {
+        if (control.cancelRequested) return { kind: "stop", stop: { status: "cancelled" } };
+        const spec = PRIMITIVES[name];
+        const childId = randomUUID();
+        // Fresh each call: a handler writes the checkpoint it is given, inflightScript included.
+        const current = (await this.store.tasks.get(task.id)) ?? task;
+        const res = await this.executeSingleTool(
+          current,
+          control,
+          turn,
+          llmCallId,
+          childId,
+          { id: childId, name: spec.toolName, input: spec.toolInput(primitiveArgs) },
+          settings,
+          script
+        );
+        if (res.terminated || res.cancelled) return { kind: "stop", stop: { status: "cancelled" } };
+        if (res.scriptStop) return { kind: "stop", stop: res.scriptStop };
+        const row = await this.store.toolCalls.get(childId);
+        return { kind: "ok", toolCallId: childId, text: row?.resultText ?? "", isError: res.isError, data: row?.resultJson ?? null };
+      },
+    };
+
+    const result = await runScript(code, host, { searched });
+    const { outcome } = result;
+    const isError = scriptOutcomeIsError(outcome);
+    const latest = (await this.store.tasks.get(task.id)) ?? task;
+    await this.store.transaction(async (tx) => {
+      await tx.tasks.updateCheckpoint(task.id, clearInflightScript(latest.checkpoint));
+      await tx.toolCalls.append({
+        id: toolCallId,
+        taskId: task.id,
+        llmCallId,
+        turn,
+        toolName: "run_script",
+        args,
+        resultText: formatScriptResult(purpose, result),
+        resultJson: {
+          ...outcome,
+          primitiveCount: result.primitiveCount,
+          calls: result.calls.map(({ toolCallId: id, toolName, isError: failed }) => ({ toolCallId: id, toolName, isError: failed })),
+        },
+        isError,
+        durationMs: Date.now() - startMs,
+      });
+    });
+
+    if (outcome.status === "cancelled") {
+      // A primitive that saw the cancel has already closed the task; otherwise close it here.
+      if ((await this.store.tasks.get(task.id))?.status !== "cancelled") {
+        await this.finalizeCancelledTask(latest, "Task cancelled by owner.");
+      }
+      return { isError: true, terminated: true, cancelled: true };
+    }
     return { isError, terminated: false, cancelled: false };
   }
 
@@ -5113,9 +5344,15 @@ export class TaskRunner implements Runner {
     const loopCalls = llmCalls.filter((c) => c.purpose === "loop");
     const toolsByLlmId = new Map<string, ToolCallRecord[]>();
     const orphanTools: ToolCallRecord[] = [];
+    // A run_script's primitives are not tool calls of their own: they go under its result.
+    const childrenByParent = new Map<string, ToolCallRecord[]>();
 
     for (const tc of toolCalls) {
-      if (tc.llmCallId) {
+      if (tc.parentToolCallId) {
+        const arr = childrenByParent.get(tc.parentToolCallId) ?? [];
+        arr.push(tc);
+        childrenByParent.set(tc.parentToolCallId, arr);
+      } else if (tc.llmCallId) {
         const arr = toolsByLlmId.get(tc.llmCallId) ?? [];
         arr.push(tc);
         toolsByLlmId.set(tc.llmCallId, arr);
@@ -5135,8 +5372,9 @@ export class TaskRunner implements Runner {
       if ((isObserveTool(tc.toolName) || tc.resultJson?.pageView !== undefined) && snap) {
         latestSnapshot = snap;
       }
+      const children = (childrenByParent.get(tc.id) ?? []).map((child) => toContextTool(child).result);
       return {
-        call: { id: tc.id, name: tc.toolName, input: tc.args },
+        call: { id: tc.id, name: tc.toolName, input: tc.args, ...(children.length > 0 ? { children } : {}) },
         result: {
           toolCallId: tc.id,
           toolName: tc.toolName,

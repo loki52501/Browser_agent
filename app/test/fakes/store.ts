@@ -566,6 +566,7 @@ export class FakeStore implements Store {
         screenshotPath: input.screenshotPath ?? null,
         durationMs: input.durationMs,
         createdAt: new Date().toISOString(),
+        ...(input.parentToolCallId ? { parentToolCallId: input.parentToolCallId } : {}),
       };
       this.state.toolCalls.push(record);
       return structuredClone(record);

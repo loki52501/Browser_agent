@@ -1,0 +1,133 @@
+import type { Step } from "../../model/types";
+
+/** What a run_script script can call. Nothing else is reachable from inside the sandbox. */
+export type PrimitiveName = "search" | "decide" | "open" | "observe" | "act" | "seek" | "note" | "sleep";
+
+/** A primitive the runner answers with an existing tool handler (`sleep` never leaves the sandbox). */
+export type HostPrimitive = Exclude<PrimitiveName, "sleep">;
+
+export interface PrimitiveSpec {
+  /** Positional parameter names, in call order: `open(url)` gives `{ url }`. */
+  params: readonly string[];
+  /** Allowed while a `parallel()` is running. */
+  readOnly: boolean;
+  /** Touches the live browser: refused until the task has searched (search-first rule). */
+  browser: boolean;
+}
+
+export interface HostPrimitiveSpec extends PrimitiveSpec {
+  /** `tool_calls.tool_name` of the child row, which is also the handler that runs it. */
+  toolName: "web_search" | "web_decide" | "act" | "observe" | "seek" | "reason";
+  /** The handler's input, from the script's arguments. */
+  toolInput: (args: Record<string, unknown>) => Record<string, unknown>;
+}
+
+/** One table drives the sandbox globals, dispatch, the read-only check and the search-first rule. */
+export const PRIMITIVES: { readonly [N in HostPrimitive]: HostPrimitiveSpec } & { readonly sleep: PrimitiveSpec } = {
+  search: {
+    params: ["queries"],
+    readOnly: true,
+    browser: false,
+    toolName: "web_search",
+    toolInput: ({ queries }) => ({ queries: Array.isArray(queries) ? queries : [queries] }),
+  },
+  decide: {
+    params: ["question", "options"],
+    readOnly: true,
+    browser: false,
+    toolName: "web_decide",
+    toolInput: ({ question, options }) => {
+      const o = (options && typeof options === "object" ? options : {}) as Record<string, unknown>;
+      const criteria = o.criteria && typeof o.criteria === "object" ? o.criteria : undefined;
+      return {
+        state: o.state ?? "",
+        questions: {
+          answer: {
+            type: o.type ?? (criteria ? "choice" : "noul"),
+            instructions: String(question ?? ""),
+            ...(criteria ? { criteria } : {}),
+          },
+        },
+      };
+    },
+  },
+  open: {
+    params: ["url"],
+    readOnly: false,
+    browser: true,
+    toolName: "act",
+    toolInput: ({ url }) => ({ steps: [{ action: "navigate", url: String(url ?? "") }] }),
+  },
+  observe: { params: [], readOnly: true, browser: true, toolName: "observe", toolInput: () => ({}) },
+  act: { params: ["steps"], readOnly: false, browser: true, toolName: "act", toolInput: ({ steps }) => ({ steps }) },
+  seek: {
+    params: ["goal", "maxMoves"],
+    readOnly: false,
+    browser: true,
+    toolName: "seek",
+    toolInput: ({ goal, maxMoves }) => ({ goal, ...(maxMoves !== undefined ? { maxMoves } : {}) }),
+  },
+  note: {
+    params: ["item", "result"],
+    readOnly: false,
+    browser: false,
+    toolName: "reason",
+    toolInput: ({ item, result }) => ({ kind: "checked", text: String(item ?? ""), result: String(result ?? "") }),
+  },
+  sleep: { params: ["ms"], readOnly: false, browser: false },
+};
+
+/** What the runner hands the sandbox. The sandbox knows nothing else about the runner. */
+export interface ScriptHost {
+  call(name: HostPrimitive, args: Record<string, unknown>): Promise<PrimitiveReply>;
+}
+
+export type PrimitiveReply =
+  | { kind: "ok"; toolCallId: string; text: string; isError: boolean; data: Record<string, unknown> | null }
+  /** The script ends here: nothing after this call runs. */
+  | { kind: "stop"; stop: ScriptStop };
+
+export type ScriptStop =
+  | { status: "paused_for_approval"; toolCallId: string; step: Step; reason: string }
+  | { status: "blocked"; toolCallId: string; step: Step; reason: string }
+  | { status: "needs_handoff"; toolCallId: string; reason: string }
+  | { status: "cancelled" };
+
+export type ScriptOutcome =
+  /** `valueText`: the returned value as JSON, cut to the result limit with a note. */
+  | { status: "ok"; valueText: string }
+  | ScriptStop
+  | { status: "error" | "timeout" | "call_cap" | "memory"; message: string };
+
+export interface ScriptCallRecord {
+  toolCallId: string;
+  toolName: string;
+  isError: boolean;
+  text: string;
+}
+
+export interface ScriptRunResult {
+  outcome: ScriptOutcome;
+  /** Child calls that ran, in the order they finished. */
+  calls: ScriptCallRecord[];
+  /** Primitive calls the script made, refused ones and sleeps included. */
+  primitiveCount: number;
+}
+
+export interface ScriptLimits {
+  wallMs: number;
+  maxCalls: number;
+  memoryBytes: number;
+  maxResultChars: number;
+  maxParallel: number;
+  maxSleepMs: number;
+}
+
+export const DEFAULT_SCRIPT_LIMITS: ScriptLimits = {
+  wallMs: 90_000,
+  maxCalls: 40,
+  memoryBytes: 64 * 1024 * 1024,
+  maxResultChars: 8_000,
+  maxParallel: 4,
+  maxSleepMs: 5_000,
+};
