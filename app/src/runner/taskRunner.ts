@@ -20,6 +20,7 @@ import type {
   SkillService,
 } from "../model/memory/Memory";
 import type { Store } from "../model/store/Store";
+import { NOOP_TELEMETRY, type Telemetry } from "../monitor/Telemetry";
 import type {
   AppSettings,
   ApprovalDecision,
@@ -43,6 +44,7 @@ import type {
   TaskEvent,
   TaskRecord,
   TaskScope,
+  TaskStatus,
   TerminalTaskStatus,
   ToolCallRecord,
   InputKind,
@@ -311,6 +313,8 @@ export interface TaskRunnerDeps {
   helpers?: HelperRunner | null;
   /** The app's own hosts, which read_page refuses: "host", "host:port" or ":port". */
   readOwnHosts?: () => readonly string[];
+  /** CATScan: spans for tasks, turns, tools, scripts, gates and waits. Default: records nothing. */
+  telemetry?: Telemetry;
 }
 
 interface WaiterEntry<T> {
@@ -651,6 +655,7 @@ export class TaskRunner implements Runner {
   private readonly readOwnHosts: () => readonly string[];
   private readonly helpers: HelperRunner | null;
   private readonly log: (line: string) => void;
+  private readonly telemetry: Telemetry;
 
   /** Pending scope work per task: the start-of-task classification, then any owner upgrades. */
   private readonly scopeWork = new Map<string, Promise<void>>();
@@ -703,6 +708,7 @@ export class TaskRunner implements Runner {
     this.readOwnHosts = deps.readOwnHosts ?? (() => []);
     this.helpers = deps.helpers ?? null;
     this.log = deps.log ?? (() => undefined);
+    this.telemetry = deps.telemetry ?? NOOP_TELEMETRY;
   }
 
   onEvent(cb: (event: TaskEvent) => void): () => void {
@@ -1593,7 +1599,7 @@ export class TaskRunner implements Runner {
       at: this.now().getTime(),
     });
 
-    const promise = (async () => {
+    const promise = this.telemetry.trace(this.traceStart(current, "running"), async () => {
       try {
         const snap = await this.takeLookSnapshot(current.id, current.turnCount + 1, {
           screenshot: "never",
@@ -1626,7 +1632,7 @@ export class TaskRunner implements Runner {
       } finally {
         this.cleanupControl(control);
       }
-    })();
+    });
 
     this.activeRunPromise = promise;
   }
@@ -1670,7 +1676,7 @@ export class TaskRunner implements Runner {
       at: this.now().getTime(),
     });
 
-    const promise = (async () => {
+    const promise = this.telemetry.trace(this.traceStart(task, "waiting_approval"), async () => {
       try {
         const decisionStatus = await this.waitForApproval(
           control,
@@ -1747,7 +1753,7 @@ export class TaskRunner implements Runner {
       } finally {
         this.cleanupControl(control);
       }
-    })();
+    });
 
     this.activeRunPromise = promise;
   }
@@ -1768,7 +1774,7 @@ export class TaskRunner implements Runner {
       at: this.now().getTime(),
     });
 
-    const promise = (async () => {
+    const promise = this.telemetry.trace(this.traceStart(task, "waiting_handoff"), async () => {
       try {
         // A restart left the browser on an empty page: reopen the page the owner was asked to
         // act on, so the portal shows it rather than a blank tab.
@@ -1862,7 +1868,7 @@ export class TaskRunner implements Runner {
       } finally {
         this.cleanupControl(control);
       }
-    })();
+    });
 
     this.activeRunPromise = promise;
   }
@@ -1880,7 +1886,7 @@ export class TaskRunner implements Runner {
       at: this.now().getTime(),
     });
 
-    const promise = (async () => {
+    const promise = this.telemetry.trace(this.traceStart(task, "waiting_user"), async () => {
       try {
         const res = await this.waitForUserAnswer(control);
         if (res.cancelled || control.cancelRequested) {
@@ -1937,9 +1943,18 @@ export class TaskRunner implements Runner {
       } finally {
         this.cleanupControl(control);
       }
-    })();
+    });
 
     this.activeRunPromise = promise;
+  }
+
+  /** A task's trace root: its id is the task id; a resumed task continues the same trace. */
+  private traceStart(task: TaskRecord, resumedFrom?: TaskStatus): { traceId: string; name: string; attrs: Record<string, unknown> } {
+    return {
+      traceId: task.id,
+      name: task.goal,
+      attrs: { channel: task.channel, mode: task.mode, ...(resumedFrom ? { resumed: true, resumedFrom } : {}) },
+    };
   }
 
   private createRunControl(task: TaskRecord): ActiveRunControl {
@@ -1977,7 +1992,7 @@ export class TaskRunner implements Runner {
       at: this.now().getTime(),
     });
 
-    const promise = (async () => {
+    const promise = this.telemetry.trace(this.traceStart(task), async () => {
       try {
         await this.runTaskLoop(task, control);
       } catch (err) {
@@ -1985,7 +2000,7 @@ export class TaskRunner implements Runner {
       } finally {
         this.cleanupControl(control);
       }
-    })();
+    });
 
     this.activeRunPromise = promise;
   }
@@ -2008,7 +2023,7 @@ export class TaskRunner implements Runner {
       at: this.now().getTime(),
     });
 
-    const promise = (async () => {
+    const promise = this.telemetry.trace(this.traceStart(task), async () => {
       try {
         const res = await this.executeSkillSteps(
           task,
@@ -2047,7 +2062,7 @@ export class TaskRunner implements Runner {
       } finally {
         this.cleanupControl(control);
       }
-    })();
+    });
 
     this.activeRunPromise = promise;
   }
@@ -2094,97 +2109,102 @@ export class TaskRunner implements Runner {
       }
 
       const nextTurn = task.turnCount + 1;
-      const { turns, pendingOwnerMessages, latestSnapshot } =
-        await this.buildContextTurnsFromStore(task.id);
+      const turnOutcome = await this.telemetry.span({ kind: "turn", name: `turn ${nextTurn}`, attrs: { turn: nextTurn } }, async (turnSpan) => {
+        const { turns, pendingOwnerMessages, latestSnapshot } =
+          await this.buildContextTurnsFromStore(task.id);
 
-      const currentUrl = await this.safeEngineUrl();
-      if (currentUrl && currentUrl === lastObservedUrl) {
-        samePageTurns += 1;
-      } else {
-        samePageTurns = 1;
-        lastObservedUrl = currentUrl;
-      }
-
-      const retrievedMemoryText = await this.retrieveTurnMemory(
-        task,
-        nextTurn,
-        settings,
-        latestSnapshot ?? { url: currentUrl, title: "", elements: [] },
-        lastStepFailed,
-        samePageTurns,
-        previousSignature,
-        (sig) => {
-          previousSignature = sig;
+        const currentUrl = await this.safeEngineUrl();
+        if (currentUrl && currentUrl === lastObservedUrl) {
+          samePageTurns += 1;
+        } else {
+          samePageTurns = 1;
+          lastObservedUrl = currentUrl;
         }
-      );
 
-      const stablePersonaText = this.persona
-        ? await this.persona.formatStableFactsBlock()
-        : undefined;
+        const retrievedMemoryText = await this.retrieveTurnMemory(
+          task,
+          nextTurn,
+          settings,
+          latestSnapshot ?? { url: currentUrl, title: "", elements: [] },
+          lastStepFailed,
+          samePageTurns,
+          previousSignature,
+          (sig) => {
+            previousSignature = sig;
+          }
+        );
 
-      const context = buildLlmContext({
-        goal: task.goal,
-        checkpoint: task.checkpoint,
-        previousTaskSummary: previousTaskSummary ?? undefined,
-        // Web search first: browser tools unlock after the task's first web_search.
-        tools: toolsForTurn(RUNNER_TOOLS, turns, this.webTools !== null),
-        turns,
-        stablePersonaText,
-        retrievedMemoryText,
-        pendingOwnerMessages,
-        fullTurnsKept: settings.fullTurnsKept,
-        contextTokenBudget: settings.contextTokenBudget,
+        const stablePersonaText = this.persona
+          ? await this.persona.formatStableFactsBlock()
+          : undefined;
+
+        const context = buildLlmContext({
+          goal: task.goal,
+          checkpoint: task.checkpoint,
+          previousTaskSummary: previousTaskSummary ?? undefined,
+          // Web search first: browser tools unlock after the task's first web_search.
+          tools: toolsForTurn(RUNNER_TOOLS, turns, this.webTools !== null),
+          turns,
+          stablePersonaText,
+          retrievedMemoryText,
+          pendingOwnerMessages,
+          fullTurnsKept: settings.fullTurnsKept,
+          contextTokenBudget: settings.contextTokenBudget,
+        });
+
+        const llmResp = await this.llm.call({
+          purpose: "loop",
+          systemBlocks: context.systemBlocks,
+          tools: context.tools,
+          messages: context.messages,
+          effort: "low",
+        });
+
+        this.markSteeringConsumed(task.id, pendingOwnerMessages);
+
+        const llmCall = await this.store.llmCalls.append({
+          taskId: task.id,
+          turn: nextTurn,
+          purpose: "loop",
+          model: llmResp.model,
+          inputTokens: llmResp.usage.inputTokens,
+          outputTokens: llmResp.usage.outputTokens,
+          cacheReadTokens: llmResp.usage.cacheReadTokens,
+          cacheWriteTokens: llmResp.usage.cacheWriteTokens,
+          durationMs: llmResp.durationMs,
+          stopReason: llmResp.stopReason,
+          responseText: llmResp.text,
+        });
+
+        this.emit({
+          type: "ai-call",
+          taskId: task.id,
+          turn: nextTurn,
+          model: llmResp.model,
+          inputTokens: llmResp.usage.inputTokens,
+          outputTokens: llmResp.usage.outputTokens,
+          cacheReadTokens: llmResp.usage.cacheReadTokens,
+          ms: llmResp.durationMs,
+          at: this.now().getTime(),
+        });
+
+        turnSpan.update({ ref: { table: "llm_calls", id: llmCall.id } });
+        if (control.cancelRequested) return null;
+
+        return this.executeTurnTools(
+          task,
+          control,
+          nextTurn,
+          llmCall.id,
+          llmResp,
+          settings
+        );
       });
 
-      const llmResp = await this.llm.call({
-        purpose: "loop",
-        systemBlocks: context.systemBlocks,
-        tools: context.tools,
-        messages: context.messages,
-        effort: "low",
-      });
-
-      this.markSteeringConsumed(task.id, pendingOwnerMessages);
-
-      const llmCall = await this.store.llmCalls.append({
-        taskId: task.id,
-        turn: nextTurn,
-        purpose: "loop",
-        model: llmResp.model,
-        inputTokens: llmResp.usage.inputTokens,
-        outputTokens: llmResp.usage.outputTokens,
-        cacheReadTokens: llmResp.usage.cacheReadTokens,
-        cacheWriteTokens: llmResp.usage.cacheWriteTokens,
-        durationMs: llmResp.durationMs,
-        stopReason: llmResp.stopReason,
-        responseText: llmResp.text,
-      });
-
-      this.emit({
-        type: "ai-call",
-        taskId: task.id,
-        turn: nextTurn,
-        model: llmResp.model,
-        inputTokens: llmResp.usage.inputTokens,
-        outputTokens: llmResp.usage.outputTokens,
-        cacheReadTokens: llmResp.usage.cacheReadTokens,
-        ms: llmResp.durationMs,
-        at: this.now().getTime(),
-      });
-
-      if (control.cancelRequested) {
+      if (turnOutcome === null) {
         await this.finalizeCancelledTask(task, "Task cancelled by owner.");
         return;
       }
-
-      const turnOutcome = await this.executeTurnTools(
-        task,
-        control,
-        nextTurn,
-        llmCall.id,
-        llmResp,
-        settings
-      );
 
       if (turnOutcome.terminated || turnOutcome.cancelled) {
         return;
@@ -2247,14 +2267,16 @@ export class TaskRunner implements Runner {
       }
 
       const toolCallId = isUuid(toolUse.id) ? toolUse.id : randomUUID();
-      const res = await this.executeSingleTool(
-        task,
-        control,
-        turn,
-        llmCallId,
-        toolCallId,
-        toolUse,
-        settings
+      const res = await this.tracedTool(toolCallId, toolUse.name, { turn }, () =>
+        this.executeSingleTool(
+          task,
+          control,
+          turn,
+          llmCallId,
+          toolCallId,
+          toolUse,
+          settings
+        )
       );
 
       task = (await this.store.tasks.get(task.id)) ?? task;
@@ -2293,6 +2315,24 @@ export class TaskRunner implements Runner {
     const turnFailed =
       !anyNonError || (anyError && !anyBrowserProgress);
     return { terminated: false, turnFailed, cancelled: false };
+  }
+
+  /** One tool call as a `tool` span that points at its tool_calls row (input and result live there). */
+  private tracedTool(
+    toolCallId: string,
+    toolName: string,
+    attrs: Record<string, unknown>,
+    run: () => Promise<ToolRunResult>
+  ): Promise<ToolRunResult> {
+    return this.telemetry.span({ kind: "tool", name: toolName, ref: { table: "tool_calls", id: toolCallId }, attrs }, async (span) => {
+      const res = await run();
+      const url = this.snapshotCache.get(toolCallId)?.url;
+      if (url) span.update({ site: safeHostname(url) });
+      if (res.scriptStop) span.set({ scriptStop: res.scriptStop.status });
+      if (res.cancelled) span.status("cancelled");
+      else if (res.isError) span.status("error");
+      return res;
+    });
   }
 
   private async executeSingleTool(
@@ -3265,28 +3305,42 @@ export class TaskRunner implements Runner {
     let needsApproval = false;
     let record: GateDecisionRecord | undefined;
     if (gateStep) {
-      const snapForGate =
-        run.page && run.page.snap.url === run.currentUrl
-          ? run.page.snap
-          : await this.getCurrentSnapshotForGate(run.currentUrl);
-      const signature = await this.buildSignatureForState(
-        run.task,
-        snapForGate,
-        run.currentUrl,
-        run.task.consecutiveFailedTurns > 0,
-        1
+      const { snapForGate, gateFacts, classification } = await this.telemetry.span(
+        { kind: "gate", name: gateStep.action, site: safeHostname(run.currentUrl) || null },
+        async (gateSpan) => {
+          const snapForGate =
+            run.page && run.page.snap.url === run.currentUrl
+              ? run.page.snap
+              : await this.getCurrentSnapshotForGate(run.currentUrl);
+          const signature = await this.buildSignatureForState(
+            run.task,
+            snapForGate,
+            run.currentUrl,
+            run.task.consecutiveFailedTurns > 0,
+            1
+          );
+          const gateFacts = opts.noFacts ? undefined : await this.collectGateFacts(gateStep);
+          const rawJudged = this.gate.classifyStep(gateStep, signature, run.currentUrl, gateFacts);
+          // Owner rule: a cookie/privacy/terms pop-up may always be answered (no money in play).
+          const judged =
+            rawJudged.needsApproval && !rawJudged.refused && !opts.forceApproval && (await isConsentDismissal(this.engine, gateStep))
+              ? { ...rawJudged, needsApproval: false, level: null, reason: "Consent pop-up answered (owner allows cookie/privacy banners)" }
+              : rawJudged;
+          const classification =
+            opts.forceApproval && !judged.refused && !(judged.needsApproval && judged.level === "full")
+              ? { ...judged, needsApproval: true, level: "full" as const, reason: opts.forceApproval }
+              : judged;
+          gateSpan.set({
+            decision: classification.refused ? "refused" : classification.needsApproval ? "approval" : "allowed",
+            rule: classification.record?.rule ?? null,
+            level: classification.level,
+            reason: classification.reason,
+            probeMs: classification.record?.probeMs ?? null,
+          });
+          if (classification.refused) gateSpan.status("blocked", classification.reason);
+          return { snapForGate, gateFacts, classification };
+        }
       );
-      const gateFacts = opts.noFacts ? undefined : await this.collectGateFacts(gateStep);
-      const rawJudged = this.gate.classifyStep(gateStep, signature, run.currentUrl, gateFacts);
-      // Owner rule: a cookie/privacy/terms pop-up may always be answered (no money in play).
-      const judged =
-        rawJudged.needsApproval && !rawJudged.refused && !opts.forceApproval && (await isConsentDismissal(this.engine, gateStep))
-          ? { ...rawJudged, needsApproval: false, level: null, reason: "Consent pop-up answered (owner allows cookie/privacy banners)" }
-          : rawJudged;
-      const classification =
-        opts.forceApproval && !judged.refused && !(judged.needsApproval && judged.level === "full")
-          ? { ...judged, needsApproval: true, level: "full" as const, reason: opts.forceApproval }
-          : judged;
       record = classification.record;
       if (classification.record) run.gateDecisions.push(classification.record);
 
@@ -3914,28 +3968,37 @@ export class TaskRunner implements Runner {
           engine: this.engine,
           screenshotDir: this.screenshotDir ?? "screenshots",
           shotPrefix: `${task.id}-t${turn}`,
-          gateCheck: async (step) => {
-            if (control.cancelRequested) {
-              gateStops.push({ status: "cancelled" });
-              return "the task was cancelled";
-            }
-            const url = await this.safeEngineUrl();
-            const snap = await this.getCurrentSnapshotForGate(url);
-            const signature = await this.buildSignatureForState(task, snap, url, false, 1);
-            const facts = await this.collectGateFacts(step);
-            const judged = this.gate.classifyStep(step, signature, url, facts);
-            if (judged.refused) {
-              gateStops.push({ status: "blocked", toolCallId, step, reason: judged.reason });
-              return judged.reason;
-            }
-            if (judged.needsApproval && (await isConsentDismissal(this.engine, step))) return null;
-            if (judged.needsApproval) {
-              const lookup = (await this.currentScope(task.id)) === "lookup";
-              gateStops.push({ status: lookup ? "blocked" : "paused_for_approval", toolCallId, step, reason: judged.reason });
-              return `needs the owner's approval (${judged.reason}); use act for this step`;
-            }
-            return null;
-          },
+          telemetry: this.telemetry,
+          gateCheck: (step) =>
+            this.telemetry.span({ kind: "gate", name: step.action, attrs: { via: "seek" } }, async (gateSpan) => {
+              const verdict = await (async () => {
+                if (control.cancelRequested) {
+                  gateStops.push({ status: "cancelled" });
+                  return "the task was cancelled";
+                }
+                const url = await this.safeEngineUrl();
+                gateSpan.update({ site: safeHostname(url) || null });
+                const snap = await this.getCurrentSnapshotForGate(url);
+                const signature = await this.buildSignatureForState(task, snap, url, false, 1);
+                const facts = await this.collectGateFacts(step);
+                const judged = this.gate.classifyStep(step, signature, url, facts);
+                gateSpan.set({ rule: judged.record?.rule ?? null, reason: judged.reason });
+                if (judged.refused) {
+                  gateStops.push({ status: "blocked", toolCallId, step, reason: judged.reason });
+                  return judged.reason;
+                }
+                if (judged.needsApproval && (await isConsentDismissal(this.engine, step))) return null;
+                if (judged.needsApproval) {
+                  const lookup = (await this.currentScope(task.id)) === "lookup";
+                  gateStops.push({ status: lookup ? "blocked" : "paused_for_approval", toolCallId, step, reason: judged.reason });
+                  return `needs the owner's approval (${judged.reason}); use act for this step`;
+                }
+                return null;
+              })();
+              gateSpan.set({ decision: verdict ? "refused" : "allowed" });
+              if (verdict) gateSpan.status("blocked", verdict);
+              return verdict;
+            }),
         },
         { goal, maxMoves: typeof args.maxMoves === "number" ? args.maxMoves : undefined }
       );
@@ -4011,15 +4074,17 @@ export class TaskRunner implements Runner {
         const childId = randomUUID();
         // Fresh each call: a handler writes the checkpoint it is given, inflightScript included.
         const current = (await this.store.tasks.get(task.id)) ?? task;
-        const res = await this.executeSingleTool(
-          current,
-          control,
-          turn,
-          llmCallId,
-          childId,
-          { id: childId, name: spec.toolName, input: spec.toolInput(primitiveArgs) },
-          settings,
-          script
+        const res = await this.tracedTool(childId, spec.toolName, { turn, primitive: name }, () =>
+          this.executeSingleTool(
+            current,
+            control,
+            turn,
+            llmCallId,
+            childId,
+            { id: childId, name: spec.toolName, input: spec.toolInput(primitiveArgs) },
+            settings,
+            script
+          )
         );
         if (res.terminated || res.cancelled) return { kind: "stop", stop: { status: "cancelled" } };
         if (res.scriptStop) return { kind: "stop", stop: res.scriptStop };
@@ -4028,7 +4093,30 @@ export class TaskRunner implements Runner {
       },
     };
 
-    const result = await runScript(code, host, { searched });
+    const result = await this.telemetry.span(
+      {
+        kind: "script",
+        name: purpose || "run_script",
+        ref: { table: "tool_calls", id: toolCallId },
+        attrs: { purpose, lines: code.split("\n").length, chars: code.length },
+      },
+      async (span) => {
+        const run = await runScript(code, host, { searched });
+        span.set({
+          outcome: run.outcome.status,
+          calls: run.calls.length,
+          primitiveCount: run.primitiveCount,
+          primitives: run.primitives,
+          usedMs: run.ms,
+          wallMs: run.limits.wallMs,
+          maxCalls: run.limits.maxCalls,
+        });
+        const status = run.outcome.status;
+        if (status === "timeout" || status === "cancelled" || status === "blocked") span.status(status);
+        else if (status === "error" || status === "call_cap" || status === "memory") span.status("error", run.outcome.message);
+        return run;
+      }
+    );
     const { outcome } = result;
     const isError = scriptOutcomeIsError(outcome);
     const latest = (await this.store.tasks.get(task.id)) ?? task;
@@ -5023,7 +5111,7 @@ export class TaskRunner implements Runner {
       at: finishedAt.getTime(),
     });
 
-    await this.runPostTaskHooks(task, terminalStatus);
+    await this.telemetry.phase("after_answer", () => this.runPostTaskHooks(task, terminalStatus));
     this.cleanupControl(control);
     await this.startNextQueuedIfAny();
   }
@@ -5062,7 +5150,7 @@ export class TaskRunner implements Runner {
       at: finishedAt.getTime(),
     });
 
-    await this.runPostTaskHooks(task, "cancelled");
+    await this.telemetry.phase("after_answer", () => this.runPostTaskHooks(task, "cancelled"));
     if (control && control.taskId === task.id) {
       this.cleanupControl(control);
     }

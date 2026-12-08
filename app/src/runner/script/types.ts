@@ -128,6 +128,12 @@ export interface ScriptRunResult {
   calls: ScriptCallRecord[];
   /** Primitive calls the script made, refused ones and sleeps included. */
   primitiveCount: number;
+  /** The same calls by primitive name. */
+  primitives: Partial<Record<PrimitiveName, number>>;
+  /** Time from start to the outcome (calls still running are waited for after). */
+  ms: number;
+  /** The limits it ran under, to show how much of them it used. */
+  limits: { wallMs: number; maxCalls: number };
 }
 
 export interface ScriptLimits {

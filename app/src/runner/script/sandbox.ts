@@ -40,7 +40,8 @@ export async function runScript(code: string, host: ScriptHost, opts: RunScriptO
   runtime.setMaxStackSize(1024 * 1024);
   const vm = runtime.newContext();
 
-  const deadline = Date.now() + limits.wallMs;
+  const startedAt = Date.now();
+  const deadline = startedAt + limits.wallMs;
   let outcome: ScriptOutcome | null = null;
   let resolveDone!: (o: ScriptOutcome) => void;
   const done = new Promise<ScriptOutcome>((r) => (resolveDone = r));
@@ -58,6 +59,7 @@ export async function runScript(code: string, host: ScriptHost, opts: RunScriptO
 
   let searched = opts.searched;
   let primitiveCount = 0;
+  const primitives: Partial<Record<PrimitiveName, number>> = {};
   let parallelRunning = 0;
   const calls: ScriptCallRecord[] = [];
   const running = new Set<Promise<HostAnswer>>();
@@ -135,6 +137,7 @@ export async function runScript(code: string, host: ScriptHost, opts: RunScriptO
   const callPrimitive = async (name: PrimitiveName, args: Record<string, unknown>): Promise<HostAnswer> => {
     if (outcome) return { err: "the script has ended" };
     primitiveCount += 1;
+    primitives[name] = (primitives[name] ?? 0) + 1;
     if (primitiveCount > limits.maxCalls) {
       end({ status: "call_cap", message: `The script made more than ${limits.maxCalls} primitive calls and was stopped.` });
       return { err: "call limit reached" };
@@ -261,7 +264,14 @@ export async function runScript(code: string, host: ScriptHost, opts: RunScriptO
   // A primitive already talking to the engine finishes, so its step is recorded whole.
   while (running.size > 0) await Promise.allSettled([...running]);
   dispose(vm, runtime, liveDeferreds, heldHandles);
-  return { outcome: final, calls, primitiveCount };
+  return {
+    outcome: final,
+    calls,
+    primitiveCount,
+    primitives,
+    ms: Date.now() - startedAt,
+    limits: { wallMs: limits.wallMs, maxCalls: limits.maxCalls },
+  };
 }
 
 function clip(text: string, max: number): string {
