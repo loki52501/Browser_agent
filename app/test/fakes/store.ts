@@ -13,6 +13,9 @@ import type {
   EnqueueOutboxInput,
   InsertMessageInput,
   KnowledgeProposer,
+  SaveProviderInput,
+  StoredModelSettings,
+  StoredProvider,
   KnowledgeStatsDelta,
   SkillStatsDelta,
   Store,
@@ -53,6 +56,7 @@ import type {
 } from "../../src/model/types";
 import type { MetricPoint, SpanPayload, SpanRecord, TraceSummary } from "../../src/model/telemetry";
 import { decodeCursor, pageOf } from "../../src/model/store/pgTelemetry";
+import type { AgentLimits, ProviderId, RoleAssignment } from "../../src/model/providers";
 
 /** The four telemetry tables (migration 006). */
 export interface FakeTelemetryState {
@@ -83,6 +87,8 @@ export interface FakeStoreState {
   retrievalLogs: RetrievalLogRecord[];
   authSecrets: AuthSecretRecord | null;
   settings: AppSettings;
+  modelProviders: StoredProvider[];
+  modelSettings: { roles: RoleAssignment[]; limits: Partial<AgentLimits> | null; updatedAt: string };
 }
 
 const ACTIVE_TASK_STATUSES: ReadonlySet<TaskStatus> = new Set([
@@ -180,6 +186,8 @@ function createDefaultState(): FakeStoreState {
     retrievalLogs: [],
     authSecrets: null,
     settings: createDefaultSettings(),
+    modelProviders: [],
+    modelSettings: { roles: [], limits: null, updatedAt: new Date().toISOString() },
   };
 }
 
@@ -1623,6 +1631,50 @@ export class FakeStore implements Store {
       }
       s.updatedAt = new Date().toISOString();
       return structuredClone(s);
+    },
+  };
+
+  modelSettings: Store["modelSettings"] = {
+    load: async (): Promise<StoredModelSettings> => {
+      const { roles, limits, updatedAt } = this.state.modelSettings;
+      const times = [updatedAt, ...this.state.modelProviders.map((p) => p.updatedAt)];
+      return structuredClone({
+        providers: [...this.state.modelProviders].sort((a, b) => Number(b.builtin) - Number(a.builtin)),
+        roles,
+        limits,
+        updatedAt: times.reduce((a, b) => (Date.parse(b) > Date.parse(a) ? b : a)),
+      });
+    },
+
+    saveProvider: async (input: SaveProviderInput): Promise<StoredProvider> => {
+      const now = new Date().toISOString();
+      const existing = this.state.modelProviders.findIndex((p) => p.id === input.id);
+      const row: StoredProvider = {
+        ...structuredClone(input),
+        createdAt: existing >= 0 ? this.state.modelProviders[existing].createdAt : now,
+        updatedAt: now,
+      };
+      if (existing >= 0) this.state.modelProviders[existing] = row;
+      else this.state.modelProviders.push(row);
+      return structuredClone(row);
+    },
+
+    deleteProvider: async (id: ProviderId): Promise<boolean> => {
+      const before = this.state.modelProviders.length;
+      this.state.modelProviders = this.state.modelProviders.filter((p) => p.id !== id);
+      if (this.state.modelProviders.length === before) return false;
+      this.state.modelSettings.updatedAt = new Date().toISOString();
+      return true;
+    },
+
+    saveRoles: async (roles: RoleAssignment[]): Promise<void> => {
+      this.state.modelSettings.roles = structuredClone(roles);
+      this.state.modelSettings.updatedAt = new Date().toISOString();
+    },
+
+    saveLimits: async (limits: AgentLimits): Promise<void> => {
+      this.state.modelSettings.limits = structuredClone(limits);
+      this.state.modelSettings.updatedAt = new Date().toISOString();
     },
   };
 

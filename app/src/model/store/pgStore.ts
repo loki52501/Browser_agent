@@ -1,4 +1,5 @@
 import { Pool, type PoolClient, type QueryResult, type QueryResultRow } from "pg";
+import { pgModelSettings } from "./pgModelSettings";
 import type {
   AppSettings,
   ApprovalRecord,
@@ -2410,6 +2411,7 @@ export class PgStore implements Store {
     approval: mapApproval,
     handoff: mapHandoff,
   });
+  modelSettings: Store["modelSettings"] = pgModelSettings((text, values) => this.query(text, values));
 
   settings: Store["settings"] = {
     get: async (): Promise<AppSettings> => {

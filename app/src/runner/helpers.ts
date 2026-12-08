@@ -13,6 +13,7 @@ import path from "node:path";
 import type { Engine } from "../adapters/engine/Engine";
 import type { LlmAdapter, LlmContentBlock, LlmMessage, LlmToolDefinition } from "../adapters/llm/Llm";
 import { formatSearchResults, type WebTools } from "../adapters/web/parallel";
+import { DEFAULT_AGENT_LIMITS, type AgentLimits } from "../model/providers";
 import type { GateFacts, PageSignature, Snapshot, Step } from "../model/types";
 import { NOOP_TELEMETRY, type Telemetry } from "../monitor/Telemetry";
 import type { Gate } from "./Runner";
@@ -65,9 +66,8 @@ export interface HelperRunnerDeps {
   /** Fast vision model for seek (default claude-haiku-5-5). */
   seekModel?: string;
   screenshotDir: string;
-  budgetMs?: number;
-  maxTurns?: number;
-  maxConcurrent?: number;
+  /** The owner's limits (helpers at once, time, turns, seek moves), read at each run; default as before settings. */
+  limits?: () => AgentLimits;
   tmpRoot?: string;
   /** Each helper is a `helper` span (agent helper-N) holding its model calls, tools and gate checks. */
   telemetry?: Telemetry;
@@ -252,16 +252,10 @@ function dropOldImages(messages: LlmMessage[]): void {
 }
 
 export class ParallelHelperRunner implements HelperRunner {
-  private readonly budgetMs: number;
-  private readonly maxTurns: number;
-  private readonly maxConcurrent: number;
   private readonly tmpRoot: string;
   private seq = 0;
 
   constructor(private readonly deps: HelperRunnerDeps) {
-    this.budgetMs = deps.budgetMs ?? 180_000;
-    this.maxTurns = deps.maxTurns ?? 16;
-    this.maxConcurrent = deps.maxConcurrent ?? 4;
     this.tmpRoot = deps.tmpRoot ?? os.tmpdir();
   }
 
@@ -269,24 +263,34 @@ export class ParallelHelperRunner implements HelperRunner {
     return this.deps.telemetry ?? NOOP_TELEMETRY;
   }
 
+  /** Every brief gets a helper; at most `maxHelpers` run at once, the rest start as others finish. */
   async run(input: HelperRunInput): Promise<HelperReport[]> {
-    const briefs = input.briefs.slice(0, this.maxConcurrent);
-    return Promise.all(
-      briefs.map((b, i) =>
-        this.telemetry.span(
-          { kind: "helper", name: `helper ${i + 1}`, agent: `helper-${i + 1}`, attrs: { brief: b.brief, startUrl: b.startUrl ?? null } },
-          async (span) => {
-            const report = await this.runOne(input, b, i + 1);
-            span.set({ status: report.status, turns: report.turns, urls: report.urls.length, ...(report.reason ? { reason: report.reason } : {}) });
-            if (report.status !== "done") span.status(report.status === "failed" ? "error" : report.status);
-            return report;
-          },
-        ),
-      ),
-    );
+    const limits = this.deps.limits?.() ?? DEFAULT_AGENT_LIMITS;
+    const reports: HelperReport[] = [];
+    let next = 0;
+    const runTraced = (b: HelperBrief, n: number) =>
+      this.telemetry.span(
+        { kind: "helper", name: `helper ${n}`, agent: `helper-${n}`, attrs: { brief: b.brief, startUrl: b.startUrl ?? null } },
+        async (span) => {
+          const report = await this.runOne(input, b, n, limits);
+          span.set({ status: report.status, turns: report.turns, urls: report.urls.length, ...(report.reason ? { reason: report.reason } : {}) });
+          if (report.status !== "done") span.status(report.status === "failed" ? "error" : report.status);
+          return report;
+        },
+      );
+    const worker = async () => {
+      while (next < input.briefs.length) {
+        const i = next++;
+        reports[i] = await runTraced(input.briefs[i], i + 1);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(limits.maxHelpers, input.briefs.length) }, worker));
+    return reports;
   }
 
-  private async runOne(input: HelperRunInput, brief: HelperBrief, n: number): Promise<HelperReport> {
+  private async runOne(input: HelperRunInput, brief: HelperBrief, n: number, limits: AgentLimits): Promise<HelperReport> {
+    const budgetMs = limits.helperBudgetSeconds * 1000;
+    const maxTurns = limits.helperMaxTurns;
     const started = Date.now();
     const id = `${input.taskId.slice(0, 8)}-${++this.seq}`;
     const urls = new Set<string>();
@@ -353,24 +357,24 @@ export class ParallelHelperRunner implements HelperRunner {
                     ? `\nYour start page: ${brief.startUrl}. Read it with read_page first; the browser opens on it when you first observe, act or seek.`
                     : `\nYour browser is already on ${brief.startUrl}.`
                   : ""
-              }\n\nYou have about ${Math.round(this.budgetMs / 1000)} seconds. Start now.`,
+              }\n\nYou have about ${Math.round(budgetMs / 1000)} seconds. Start now.`,
             },
           ],
         },
       ];
       let lastText = "";
       let searched = false;
-      while (turns < this.maxTurns) {
+      while (turns < maxTurns) {
         if (input.isCancelled?.()) return finish("cancelled", "Cancelled by the lead.");
         // A helper that has only read holds no tab, so low memory does not stop it.
         if (tab.engine && memory?.isLow()) {
           progress(`stopped: only ${memory.freeMb()} MB of memory free`);
           return finish("blocked", `Stopped early: the server ran low on memory.${lastText ? ` Last note: ${lastText}` : ""}`, "memory");
         }
-        const left = this.budgetMs - (Date.now() - started);
+        const left = budgetMs - (Date.now() - started);
         if (left <= 0) break;
         turns++;
-        const lastTurn = left < 25_000 || turns === this.maxTurns;
+        const lastTurn = left < 25_000 || turns === maxTurns;
         if (lastTurn) {
           messages.push({
             role: "user",
@@ -409,7 +413,7 @@ export class ParallelHelperRunner implements HelperRunner {
             return finish(status, report || "(empty report)");
           }
           const out = await this.telemetry.span({ kind: "tool", name: use.name, attrs: { turn: turns } }, async (span) => {
-            const result = await this.runTool(openTab, use.name, use.input, id, turns, urls, progress);
+            const result = await this.runTool(openTab, use.name, use.input, id, turns, urls, progress, limits.seekMaxMoves);
             if (result.isError) span.status("error");
             span.payload({ input: use.input, output: result.content });
             return result;
@@ -436,6 +440,7 @@ export class ParallelHelperRunner implements HelperRunner {
     turn: number,
     urls: Set<string>,
     progress: (line: string) => void,
+    seekMaxMoves: number,
   ): Promise<{ content: string | Array<{ type: "text"; text: string } | { type: "image"; mediaType: "image/png"; base64Data: string }>; isError?: boolean }> {
     try {
       if (name === "read_page") {
@@ -485,6 +490,7 @@ export class ParallelHelperRunner implements HelperRunner {
             engine,
             screenshotDir: this.deps.screenshotDir,
             shotPrefix: `helper-${id}-t${turn}`,
+            maxMoves: seekMaxMoves,
             gateCheck: (step) => this.check(engine, step),
             telemetry: this.telemetry,
           },

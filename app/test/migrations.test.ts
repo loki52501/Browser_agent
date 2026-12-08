@@ -32,6 +32,8 @@ const EXPECTED_TABLES = [
   "calls",
   "outbox",
   "auth_secrets",
+  "model_providers",
+  "model_settings",
 ] as const;
 
 /** CATScan telemetry (006): no foreign keys to the app's tables, deleted on their own schedule. */
@@ -128,11 +130,12 @@ describe("SQL migrations", () => {
       "004_scope_gate_facts.sql",
       "005_tool_call_parent.sql",
       "006_telemetry.sql",
+      "007_model_settings.sql",
     ]);
     expect(DEFAULT_MIGRATIONS_DIR).toBe(MIGRATIONS_DIR);
   });
 
-  it("defines the 18 app tables and the 4 telemetry tables", async () => {
+  it("defines the app tables, the model settings tables and the 4 telemetry tables", async () => {
     const files = await listMigrationFiles(MIGRATIONS_DIR);
     const contents = await Promise.all(
       files.map((file) => fs.readFile(path.join(MIGRATIONS_DIR, file), "utf8")),
@@ -262,6 +265,7 @@ describe("migrator", () => {
       "004_scope_gate_facts.sql",
       "005_tool_call_parent.sql",
       "006_telemetry.sql",
+      "007_model_settings.sql",
     ]);
     expect(mock.released).toBe(true);
 
@@ -271,8 +275,8 @@ describe("migrator", () => {
 
     const beginCount = sqlTexts.filter((s) => s === "BEGIN").length;
     const commitCount = sqlTexts.filter((s) => s === "COMMIT").length;
-    expect(beginCount).toBe(5);
-    expect(commitCount).toBe(5);
+    expect(beginCount).toBe(6);
+    expect(commitCount).toBe(6);
 
     const insertParams = mock.queries
       .filter((q) => q.sql.startsWith("INSERT INTO schema_migrations"))
@@ -283,6 +287,7 @@ describe("migrator", () => {
       "004_scope_gate_facts.sql",
       "005_tool_call_parent.sql",
       "006_telemetry.sql",
+      "007_model_settings.sql",
     ]);
   });
 

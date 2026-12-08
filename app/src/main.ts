@@ -45,6 +45,9 @@ import { OutboxWorker } from "./runner/outbox";
 import { PhoneCallCoordinator } from "./runner/phoneCalls";
 import { createPortalRouter } from "./runner/portal/router";
 import type { Runner } from "./runner/Runner";
+import { createSettingsRouter } from "./runner/settings/router";
+import { RoutingLlm } from "./runner/settings/routingLlm";
+import { ModelSettingsService } from "./runner/settings/service";
 import { TaskRunner } from "./runner/taskRunner";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -272,10 +275,22 @@ async function main(): Promise<void> {
   });
   await engine.start();
 
-  const llm = new AnthropicLlm({
+  // The model per role and the limits from the settings page (§7.4), read at run time. A role with
+  // nothing saved runs on the environment's model (PLANNER_MODEL, HELPER_MODEL, SEEK_MODEL) as before.
+  const helperModel = process.env.HELPER_MODEL?.trim() || "claude-haiku-5-5";
+  const seekModel = process.env.SEEK_MODEL?.trim() || "claude-haiku-5-5";
+  const envLlm = new AnthropicLlm({
     apiKey: config.anthropicApiKey!,
     model: config.plannerModel,
   });
+  const modelSettings = new ModelSettingsService({
+    store,
+    encryptionKey: config.authEncryptionKey!,
+    builtin: { llm: envLlm, apiKey: config.anthropicApiKey!, models: [config.plannerModel, helperModel, seekModel] },
+    log: (line) => console.warn(line),
+  });
+  await modelSettings.load();
+  const llm = new RoutingLlm(envLlm, modelSettings);
 
   // CATScan: every model, browser, web, store and channel call is recorded (MONITOR=off: none).
   // The store is instrumented in place; the other adapters are wrapped where they are handed out.
@@ -285,8 +300,8 @@ async function main(): Promise<void> {
     codeVersion: readCodeVersion(APP_ROOT),
     settings: () => ({
       plannerModel: config.plannerModel,
-      helperModel: process.env.HELPER_MODEL?.trim() || "claude-haiku-5-5",
-      seekModel: process.env.SEEK_MODEL?.trim() || "claude-haiku-5-5",
+      helperModel,
+      seekModel,
       settings,
     }),
     gauges: [{ name: "memory.floor_mb", read: () => config.memoryFloorMb }],
@@ -370,12 +385,13 @@ async function main(): Promise<void> {
       // With BROWSER_CDP: a tab of its own in the one shared browser (shared cookies, so a bot
       // check solved once helps every helper). Without: agent-browser's own Chromium per helper.
       monitor.engine(new AgentBrowserEngine({ allowedOrigin: "*", chromePath: "", profileDir, session, cdp: config.browserCdp, tabGroup })),
-    model: process.env.HELPER_MODEL?.trim() || "claude-haiku-5-5",
-    seekModel: process.env.SEEK_MODEL?.trim() || "claude-haiku-5-5",
+    model: helperModel,
+    seekModel,
     screenshotDir: path.resolve(APP_ROOT, config.screenshotDir),
     telemetry: monitor.telemetry,
+    limits: () => modelSettings.limits(),
   });
-  console.log(`Web tools (Parallel): ${webTools ? "enabled" : "disabled (no PARALLEL_API_KEY)"}; helpers: up to 4 in parallel, each when a tab fits above ${config.memoryFloorMb} MB free (now ${memory.freeMb()} MB)`);
+  console.log(`Web tools (Parallel): ${webTools ? "enabled" : "disabled (no PARALLEL_API_KEY)"}; helpers: up to ${modelSettings.limits().maxHelpers} in parallel, each when a tab fits above ${config.memoryFloorMb} MB free (now ${memory.freeMb()} MB)`);
   console.log(
     config.browserCdp
       ? `Browser: one shared browser at CDP ${config.browserCdp}; the orchestrator and each helper work in their own tab`
@@ -407,6 +423,7 @@ async function main(): Promise<void> {
     scopeModel: config.plannerModel,
     log: (line) => console.warn(line),
     telemetry: monitor.telemetry,
+    limits: () => modelSettings.limits(),
   });
 
   const unsubscribeLogs = runner.onEvent((event) => {
@@ -429,6 +446,8 @@ async function main(): Promise<void> {
     panelApp.use("/portal", portalRouter);
     // CATScan's read API: the private panel port only, never the public phone app.
     panelApp.use("/monitor/api", monitor.router({ status: () => runner.status(), screenshotDir: path.resolve(APP_ROOT, config.screenshotDir) }));
+    // Private port only: the settings API never goes on the public app below.
+    panelApp.use("/settings/api", createSettingsRouter(modelSettings, (line) => console.warn(line)));
     panelApp.use("/", createPanelRouter(runner));
     panelServer = await startHttpServer(panelApp, config.panelPort);
 

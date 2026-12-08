@@ -30,6 +30,7 @@ const NAMESPACES = [
   "retrievalLogs",
   "authSecrets",
   "settings",
+  "modelSettings",
 ] as const satisfies readonly Namespace[];
 
 // A namespace added to Store and not listed here fails to compile.

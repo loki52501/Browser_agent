@@ -7,7 +7,7 @@ import type { LearningProposal } from "./Memory";
  */
 export interface MemoryJsonCompleter {
   completeJson<T>(req: {
-    /** Why the call is made (episode.task, learning, ...); recorded by telemetry. */
+    /** Why the call is made (an `LlmPurposeTag`): telemetry records it and the routing adapter picks the role's model by it. */
     purpose?: string;
     model?: string;
     system: string;
