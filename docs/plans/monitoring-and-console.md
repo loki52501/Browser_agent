@@ -1,6 +1,6 @@
 # CATS monitoring ("CATScan") and the new console
 
-Plan and design, 8 December 2026. Status: **waiting for the owner's approval. Nothing is built.**
+Plan and design, 8 December 2026. Status: **approved by the owner on 8 December 2026 with the answers in §11; building on branch `feat/monitoring`.**
 
 **For whoever builds this.** This file covers a monitoring layer for the app in `app/` and a
 rebuilt web panel. It builds on the code in `app/`, on
@@ -110,7 +110,6 @@ lines of docs; changing it later is cheap.
 - Langfuse, an OpenTelemetry collector or any other new service (§5).
 - Accounts, roles or a login: one owner, the same private port as today's panel (§7.6).
 - Alerts and paging. The data to build them on is there afterwards.
-- Changing settings from the web app (model per role and so on). See §11, question 4.
 - Judging whether an answer was correct. The task status and finish-check verdicts are shown;
   grading is later.
 - Screen recordings (2 December spec §15), the credential vault, other model providers.
@@ -323,12 +322,12 @@ The monitoring API is mounted only on the panel app (port 4200), never on the pu
 
 ### 6.7 Cost
 
-`app/monitor.prices.json` holds the price per million tokens for each model: input, output,
-cache read, cache write, with the source page and date. It is filled from Anthropic's pricing
-page at build time, never from memory, and the owner can edit it. Cost is computed when the
-span is recorded and stored with it. A model without a price gets no cost and a warning on
-the System screen. Parallel and Vapi calls are counted; a flat price per call can be added to
-the same file.
+Prices live with the models on the settings page (§7.4): each model of each provider has a
+price per million tokens for input, output, cache read and cache write. The built-in
+Anthropic models are seeded from Anthropic's pricing page at build time, never from memory,
+and the owner can edit them. Cost is computed when the span is recorded and stored with it.
+A model without a price gets no cost and a warning on the System screen. Parallel and Vapi
+calls are counted, not priced.
 
 ## 7. What the owner sees
 
@@ -445,6 +444,32 @@ server and the screens cannot drift apart. This adds one step to a deploy:
 build is missing. The old single-file panel stays at `/legacy` until the owner confirms the
 new console, then it is deleted.
 
+### 7.4 Settings, at `/settings` **(owner)**
+
+The owner adds third-party models: "a setting page, where I can add third party models, with
+its base URL and API key, and other configuration relevant to it" **(owner)**.
+
+- **Providers.** Name, kind (`anthropic` or `openai_compatible`, which covers OpenAI,
+  OpenRouter, Together, Groq, Ollama, vLLM, LM Studio and most others), base URL, API key,
+  extra headers, timeout, retries, enabled. The key is encrypted with `AUTH_ENCRYPTION_KEY`
+  (AES-256-GCM, `auth/crypto.ts`) and is never sent back; the page shows its last 4
+  characters. The built-in Anthropic provider uses `ANTHROPIC_API_KEY` from the environment
+  and cannot be deleted. A **Test connection** button makes one tiny call.
+- **Models per provider.** Id, label, context window, max output, capabilities (vision, tool
+  calling, JSON schema, effort) and prices. The code adapts to capabilities: no screenshots
+  to a model without vision, JSON asked for in the prompt when there is no JSON schema mode.
+- **Model per role.** Orchestrator, helper, seek, compose, finish checker, memory; each with
+  provider, model, effort and max tokens. Calls are routed by their purpose tag (§6.3), so
+  the runner does not change. A role whose model lacks tool calling cannot be the
+  orchestrator, helper or seek (refused with a message).
+- **Limits.** Helpers at once, helper time and turns, helper rounds, seek moves.
+- Read at run time on the next model call; no restart. With nothing saved, everything runs
+  exactly as today (env `PLANNER_MODEL`, `HELPER_MODEL`, `SEEK_MODEL`).
+- Shapes: `app/src/model/providers.ts`. Code: `adapters/llm/openaiCompat.ts` (the wire
+  protocol, `fetch`, no new SDK), `runner/settings/` (the routing `LlmAdapter`, the service
+  and the `/settings/api` router), migration `007_model_settings.sql`.
+- Like the rest of port 4200, the page has no login; keys never leave the server.
+
 ## 8. Build plan
 
 Branch `feat/monitoring` **(call)**, one commit per task, tests written first for the capture
@@ -459,6 +484,7 @@ Times are rough, for an agent doing the work.
 | 3 | The CATScan site | 5 h |
 | 4 | The console | 3 h |
 | 5 | Ship: docs, deploy, live check, overhead | 1.5 h |
+| 6 | Settings: providers, models per role, limits (§7.4); built beside phase 1 | 3 h |
 
 ### Phase 0: the look
 
@@ -550,17 +576,18 @@ Column types and indexes; the SQL of the aggregates; batch sizes and caps within
 wording in the screens; the shapes of the seeded data; how lists page; how `monitor:report`
 lays out its tree.
 
-## 11. Needed from the owner before building
+## 11. Owner answers, 8 December 2026
 
-1. **Build it into the app instead of Langfuse and react-admin?** This reverses §16 of the
-   2 December spec, which you approved. Recommended: yes (§5).
-2. **Replace the warm paper style with the enterprise look?** This reverses §10 of the same
-   spec. Recommended: yes, and you pick the direction from the phase 0 mockups.
-3. **Stored prompts.** Full prompts and replies are kept 14 days and include your saved
-   details; the numbers are kept 180 days. Fine, shorter, or numbers only?
-4. **A settings page** (model and effort per role, helper count, time budgets) was part of
-   project 1 in the kick-off note and is not in this plan. Add it as phase 6, or leave it?
-5. **The names** CATS, CATScan and CATS Console (§2).
+1. Build it into the app, as long as nothing stops it running on the cloud server **(owner)**.
+   Langfuse and react-admin are dropped.
+2. Keep the warm paper style, with an enterprise look **(owner)**, designed with the
+   frontend-design skill. Direction: the warm palette and Recursive kept; dense, structured
+   screens; one signature element, the CATS strip (four segments sized by each layer's share
+   of time) on the Overview and every trace **(call)**. Phase 0 mockups are folded into
+   phase 3: the owner reviews the built screens on seeded data.
+3. Full prompts kept 14 days **(owner)**.
+4. Add the settings page, with third-party models **(owner)**: §7.4, phase 6.
+5. The names are fine for now **(owner)**.
 
 ## 12. Calls made while writing this
 
