@@ -174,6 +174,11 @@ export class Tracer implements Telemetry {
     return this.als.run(next, fn);
   }
 
+  inTrace<T>(traceId: string, fn: () => Promise<T>): Promise<T> {
+    const ctx = this.als.getStore();
+    return this.als.run({ trace: { id: traceId, provisional: false }, span: null, agent: ctx?.agent ?? "system", phase: ctx?.phase ?? "answer" }, fn);
+  }
+
   event(name: string, attrs?: Attrs): void {
     try {
       this.als.getStore()?.span?.events.push({ name, at: this.now(), ...attrs });

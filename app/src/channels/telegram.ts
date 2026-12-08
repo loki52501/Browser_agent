@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { basename } from "node:path";
+import { NO_CHANNEL_TAP, type ChannelEdge, type ChannelTap } from "../model/types";
 import type { Runner, SubmitMessageResult } from "../runner/Runner";
 import type {
   ChannelApprovalPrompt,
@@ -32,6 +33,8 @@ export interface TelegramUpdateDeps {
   api: TelegramApi;
   ownerChatId: string | undefined;
   runner: Runner;
+  /** Times each update as a CATScan `channel.edge` (main.ts passes it). */
+  tap?: ChannelTap;
 }
 
 /** Dependencies for `startTelegram` polling loop. */
@@ -297,6 +300,15 @@ export async function handleTelegramUpdate(
   update: Record<string, any>,
   deps: TelegramUpdateDeps
 ): Promise<void> {
+  const type = update?.message ? "message" : update?.callback_query ? "callback" : "other";
+  return (deps.tap ?? NO_CHANNEL_TAP)({ channel: "telegram", type }, (edge) => routeTelegramUpdate(update, deps, edge));
+}
+
+async function routeTelegramUpdate(
+  update: Record<string, any>,
+  deps: TelegramUpdateDeps,
+  edge: ChannelEdge
+): Promise<void> {
   const { api, ownerChatId, runner } = deps;
 
   if (update?.message) {
@@ -307,6 +319,7 @@ export async function handleTelegramUpdate(
       typeof update.message.text === "string" ? update.message.text : "";
     const trimmed = text.trim();
 
+    edge.set({ owner: Boolean(ownerChatId) && chatId === ownerChatId });
     if (!ownerChatId || chatId !== ownerChatId) {
       if (trimmed === "/start") {
         await api.sendMessage(
@@ -348,6 +361,7 @@ export async function handleTelegramUpdate(
     if (rawChatId === undefined || rawChatId === null) return;
     const chatId = String(rawChatId);
 
+    edge.set({ owner: Boolean(ownerChatId) && chatId === ownerChatId });
     if (!ownerChatId || chatId !== ownerChatId) {
       return;
     }
@@ -417,7 +431,7 @@ export function startTelegram(deps: StartTelegramDeps): { stop(): void } {
             offset = rec.update_id + 1;
           }
           if (stopped) break;
-          await handleTelegramUpdate(rec, { api, ownerChatId, runner });
+          await handleTelegramUpdate(rec, { api, ownerChatId, runner, tap: deps.tap });
         }
       } catch {
         if (!stopped) {

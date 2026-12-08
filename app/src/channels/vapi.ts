@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import express from "express";
+import { NO_CHANNEL_TAP, type ChannelEdge, type ChannelTap } from "../model/types";
 import type { Runner } from "../runner/Runner";
 import type { PhoneContext } from "./phoneContext";
 import type {
@@ -204,6 +205,8 @@ export interface VapiDeps {
   /** Owner details and recent requests for get_context / remember; without it they say so. */
   context?: PhoneContext;
   onCallEvent?: (event: VapiCallEvent) => Promise<void> | void;
+  /** Times each webhook and voice-assistant tool call as a CATScan `channel.edge` (main.ts passes it). */
+  tap?: ChannelTap;
 }
 
 /** Configuration for the outbound Vapi `ChannelSender`. */
@@ -408,6 +411,22 @@ export async function handleVapiWebhook(
   secretHeader: string | undefined,
   deps: VapiDeps
 ): Promise<{ status: number; json: unknown }> {
+  // The body is never recorded: its type, the call id and the outcome only.
+  const rawType = (body as { message?: { type?: unknown } } | null)?.message?.type;
+  const type = typeof rawType === "string" ? rawType.slice(0, 40) : "unknown";
+  return (deps.tap ?? NO_CHANNEL_TAP)({ channel: "phone", type }, async (edge) => {
+    const res = await routeVapiWebhook(body, secretHeader, deps, edge);
+    edge.set({ status: res.status, ...(res.status === 401 ? { outcome: "unauthorized" } : {}) });
+    return res;
+  });
+}
+
+async function routeVapiWebhook(
+  body: unknown,
+  secretHeader: string | undefined,
+  deps: VapiDeps,
+  edge: ChannelEdge
+): Promise<{ status: number; json: unknown }> {
   if (!secretsEqual(deps.secret, secretHeader)) {
     return { status: 401, json: {} };
   }
@@ -431,6 +450,7 @@ export async function handleVapiWebhook(
       ? message.call.monitor.controlUrl
       : undefined;
 
+  if (callId) edge.set({ callId });
   if (callId && controlUrl && deps.runner.setCallControlUrl) {
     await deps.runner.setCallControlUrl(callId, controlUrl);
   }
@@ -477,11 +497,9 @@ export async function handleVapiWebhook(
 
   for (const call of toolCallList) {
     const toolCallId = typeof call?.id === "string" ? call.id : "";
-    const rawResult = await runToolCall(
-      call?.function?.name,
-      call?.function?.arguments,
-      deps,
-      callId
+    const toolName = typeof call?.function?.name === "string" ? call.function.name.slice(0, 40) : "unknown";
+    const rawResult = await (deps.tap ?? NO_CHANNEL_TAP)({ channel: "phone", type: `tool ${toolName}` }, () =>
+      runToolCall(call?.function?.name, call?.function?.arguments, deps, callId)
     );
     results.push({ toolCallId, result: oneLine(rawResult) });
   }

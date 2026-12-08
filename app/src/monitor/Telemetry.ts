@@ -81,6 +81,8 @@ export interface Telemetry {
   joinTrace(traceId: string): void;
   /** Runs `fn` with spans tagged with this phase. */
   phase<T>(phase: SpanPhase, fn: () => Promise<T>): Promise<T>;
+  /** Runs `fn` at the root of this task's trace (work started before or beside the task's own run). */
+  inTrace<T>(traceId: string, fn: () => Promise<T>): Promise<T>;
   /** A marker on the current span. */
   event(name: string, attrs?: Attrs): void;
   /** Adds to a per-minute counter. */
@@ -101,6 +103,7 @@ export const NOOP_TELEMETRY: Telemetry = {
   record: () => undefined,
   joinTrace: () => undefined,
   phase: (_phase, fn) => fn(),
+  inTrace: (_traceId, fn) => fn(),
   event: () => undefined,
   count: () => undefined,
 };

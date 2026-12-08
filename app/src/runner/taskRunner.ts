@@ -20,7 +20,8 @@ import type {
   SkillService,
 } from "../model/memory/Memory";
 import type { Store } from "../model/store/Store";
-import { NOOP_TELEMETRY, type Telemetry } from "../monitor/Telemetry";
+import type { SpanRef } from "../model/telemetry";
+import { NOOP_TELEMETRY, type ActiveSpan, type Telemetry } from "../monitor/Telemetry";
 import type {
   AppSettings,
   ApprovalDecision,
@@ -737,7 +738,35 @@ export class TaskRunner implements Runner {
     return run;
   }
 
+  /**
+   * An inbound request as a `channel.in` span: how it was routed and, once routing names a task,
+   * in that task's trace. Never the text: its length only (the text is in `messages`).
+   */
+  private inbound<T>(
+    name: string,
+    attrs: Record<string, unknown>,
+    route: (span: ActiveSpan) => Promise<T>,
+    routed: (result: T) => { routing: string; taskId?: string | null }
+  ): Promise<T> {
+    return this.telemetry.span({ kind: "channel.in", name, agent: "system", attrs }, async (span) => {
+      const result = await route(span);
+      const r = routed(result);
+      span.set({ routing: r.routing });
+      if (r.taskId) this.telemetry.joinTrace(r.taskId);
+      return result;
+    });
+  }
+
   async submitMessage(msg: RunnerMessageInput): Promise<SubmitMessageResult> {
+    return this.inbound(
+      msg.channel,
+      { entry: "message", channel: msg.channel, textLength: msg.text.length, newRequest: msg.newRequest === true, callId: msg.callId ?? null },
+      () => this.routeMessage(msg),
+      (res) => ({ routing: res.action, taskId: "taskId" in res ? res.taskId : null })
+    );
+  }
+
+  private async routeMessage(msg: RunnerMessageInput): Promise<SubmitMessageResult> {
     return this.withLock(async () => {
       const now = this.now();
       const settings = await this.store.settings.get();
@@ -910,6 +939,15 @@ export class TaskRunner implements Runner {
   }
 
   async startTask(goal: string, channel: Channel): Promise<StartTaskResult> {
+    return this.inbound(
+      channel,
+      { entry: "start", channel, textLength: goal.length },
+      () => this.routeStartTask(goal, channel),
+      (r) => (r.ok ? { routing: r.status === "queued" ? "queued_task" : "started_task", taskId: r.taskId } : { routing: "replied" })
+    );
+  }
+
+  private async routeStartTask(goal: string, channel: Channel): Promise<StartTaskResult> {
     return this.withLock(async () => {
       const settings = await this.store.settings.get();
       const conv = await this.store.conversations.getOrCreateActive(
@@ -986,6 +1024,15 @@ export class TaskRunner implements Runner {
   }
 
   async replayLastSkill(channel: Channel): Promise<ReplaySkillResult> {
+    return this.inbound(
+      channel,
+      { entry: "replay", channel },
+      () => this.routeReplay(channel),
+      (r) => (r.ok ? { routing: "replayed_skill", taskId: r.taskId } : { routing: "replied" })
+    );
+  }
+
+  private async routeReplay(channel: Channel): Promise<ReplaySkillResult> {
     return this.withLock(async () => {
       const settings = await this.store.settings.get();
       const conv = await this.store.conversations.getOrCreateActive(
@@ -1049,7 +1096,13 @@ export class TaskRunner implements Runner {
   }
 
   async cancelActive(): Promise<boolean> {
-    return this.withLock(() => this.cancelActiveInternal());
+    const taskId = this.activeControl?.taskId ?? null;
+    return this.inbound(
+      "cancel",
+      { entry: "cancel", channel: null },
+      () => this.withLock(() => this.cancelActiveInternal()),
+      (ok) => (ok ? { routing: "cancelled", taskId } : { routing: "replied" })
+    );
   }
 
   private async cancelActiveInternal(): Promise<boolean> {
@@ -1109,7 +1162,12 @@ export class TaskRunner implements Runner {
   }
 
   async answerQuestion(taskId: string, answer: string): Promise<boolean> {
-    return this.answerQuestionInternal(taskId, answer, false);
+    return this.inbound(
+      "answer",
+      { entry: "answer", channel: null, textLength: answer.length },
+      () => this.answerQuestionInternal(taskId, answer, false),
+      (ok) => (ok ? { routing: "answered_question", taskId } : { routing: "replied" })
+    );
   }
 
   private async answerQuestionInternal(
@@ -1156,7 +1214,7 @@ export class TaskRunner implements Runner {
    */
   private startScopeClassification(task: TaskRecord): void {
     if (this.scopeModel === undefined) return;
-    const work = classifyScope(this.llm, task.goal, { model: this.scopeModel })
+    const work = this.telemetry.inTrace(task.id, () => classifyScope(this.llm, task.goal, { model: this.scopeModel }))
       .then(async (decision) => {
         if (decision.scope !== task.scope) {
           await this.store.tasks.updateScope(task.id, decision.scope);
@@ -1182,10 +1240,12 @@ export class TaskRunner implements Runner {
       .then(async () => {
         const task = await this.store.tasks.get(taskId);
         if (!task || task.scope !== "lookup") return;
-        const decision = await classifyScope(this.llm, ownerText, {
-          model: this.scopeModel,
-          question,
-        });
+        const decision = await this.telemetry.inTrace(taskId, () =>
+          classifyScope(this.llm, ownerText, {
+            model: this.scopeModel,
+            question,
+          })
+        );
         if (decision.scope === "action" && decision.confident) {
           await this.store.tasks.updateScope(taskId, "action");
         }
@@ -1264,10 +1324,23 @@ export class TaskRunner implements Runner {
     approvalId: string,
     decision: ApprovalDecision
   ): Promise<boolean> {
+    return this.inbound(
+      "approval",
+      { entry: "approval", channel: null, decision },
+      () => this.routeApproval(approvalId, decision),
+      (ok) => ({ routing: ok ? `approval_${decision}` : "replied" })
+    );
+  }
+
+  private async routeApproval(
+    approvalId: string,
+    decision: ApprovalDecision
+  ): Promise<boolean> {
     const approval = await this.store.approvals.get(approvalId);
     if (!approval || approval.status !== "pending") {
       return false;
     }
+    this.telemetry.joinTrace(approval.taskId);
 
     if (approval.level === "full" && decision === "approve") {
       return false;
@@ -1331,10 +1404,23 @@ export class TaskRunner implements Runner {
     handoffId: string,
     outcome: HandoffOutcome
   ): Promise<boolean> {
+    return this.inbound(
+      "handoff",
+      { entry: "handoff", channel: null, outcome },
+      () => this.routeHandoff(handoffId, outcome),
+      (ok) => ({ routing: ok ? `handoff_${outcome}` : "replied" })
+    );
+  }
+
+  private async routeHandoff(
+    handoffId: string,
+    outcome: HandoffOutcome
+  ): Promise<boolean> {
     const handoff = await this.store.handoffs.get(handoffId);
     if (!handoff || handoff.status !== "pending") {
       return false;
     }
+    this.telemetry.joinTrace(handoff.taskId);
 
     const updated = await this.store.handoffs.resolve(handoffId, outcome);
     if (!updated) return false;
@@ -5334,7 +5420,7 @@ export class TaskRunner implements Runner {
     approvalId: string,
     expiresAtIso: string
   ): Promise<ApprovalStatus | "cancelled"> {
-    return new Promise((resolve) => {
+    return this.ownerWait<ApprovalStatus | "cancelled">("approval", { table: "approvals", id: approvalId }, (s) => s, () => new Promise((resolve) => {
       const entry: WaiterEntry<ApprovalStatus | "cancelled"> = {
         settled: false,
         resolve: () => undefined,
@@ -5375,7 +5461,7 @@ export class TaskRunner implements Runner {
         })();
       }, WAITER_POLL_MS);
       timer.unref?.();
-    });
+    }));
   }
 
   private waitForHandoff(
@@ -5383,7 +5469,7 @@ export class TaskRunner implements Runner {
     handoffId: string,
     expiresAtIso: string
   ): Promise<HandoffOutcome> {
-    return new Promise((resolve) => {
+    return this.ownerWait<HandoffOutcome>("handoff", { table: "handoffs", id: handoffId }, (o) => o, () => new Promise((resolve) => {
       const entry: WaiterEntry<HandoffOutcome> = {
         settled: false,
         resolve: () => undefined,
@@ -5424,13 +5510,13 @@ export class TaskRunner implements Runner {
         })();
       }, WAITER_POLL_MS);
       timer.unref?.();
-    });
+    }));
   }
 
   private waitForUserAnswer(
     control: ActiveRunControl
   ): Promise<{ cancelled: boolean; answer?: string }> {
-    return new Promise((resolve) => {
+    return this.ownerWait<{ cancelled: boolean; answer?: string }>("question", null, (a) => (a.cancelled ? "cancelled" : "answered"), () => new Promise((resolve) => {
       const entry: WaiterEntry<{ cancelled: boolean; answer?: string }> = {
         settled: false,
         resolve: () => undefined,
@@ -5457,6 +5543,24 @@ export class TaskRunner implements Runner {
         }
       }, WAITER_POLL_MS);
       timer.unref?.();
+    }));
+  }
+
+  /** The owner's turn as a `wait` span: its time is waiting for the owner, not the agent's work. */
+  private ownerWait<T>(
+    name: "approval" | "handoff" | "question",
+    ref: SpanRef,
+    outcomeOf: (value: T) => string,
+    wait: () => Promise<T>
+  ): Promise<T> {
+    return this.telemetry.span({ kind: "wait", name, ref }, async (span) => {
+      const value = await wait();
+      const outcome = outcomeOf(value);
+      span.set({ outcome });
+      if (outcome === "cancelled") span.status("cancelled");
+      else if (outcome === "expired") span.status("timeout");
+      else if (outcome !== "approved" && outcome !== "answered" && outcome !== "resumed") span.status("blocked");
+      return value;
     });
   }
 

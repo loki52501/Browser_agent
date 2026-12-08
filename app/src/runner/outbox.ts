@@ -1,5 +1,6 @@
 import type { Store } from "../model/store/Store";
 import type { ApprovalLevel, Channel, OutboxRecord } from "../model/types";
+import { NOOP_TELEMETRY, type Telemetry } from "../monitor/Telemetry";
 
 /** Optional metadata attached to an outbound channel text delivery. */
 export interface OutboxSendOptions {
@@ -62,6 +63,8 @@ export interface OutboxWorkerOptions {
   maxBackoffMs?: number;
   now?: () => Date;
   onError?: (err: unknown, row?: OutboxRecord) => void;
+  /** Each delivery attempt is a `channel.out` span in its task's trace. */
+  telemetry?: Telemetry;
 }
 
 const DEFAULT_BATCH_SIZE = 20;
@@ -119,6 +122,7 @@ export class OutboxWorker {
   private readonly maxBackoffMs: number;
   private readonly clock: () => Date;
   private readonly onError?: (err: unknown, row?: OutboxRecord) => void;
+  private readonly telemetry: Telemetry;
   private readonly senders = new Map<Channel, OutboxSender>();
 
   private running = false;
@@ -133,6 +137,7 @@ export class OutboxWorker {
     this.maxBackoffMs = opts.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
     this.clock = opts.now ?? (() => new Date());
     this.onError = opts.onError;
+    this.telemetry = opts.telemetry ?? NOOP_TELEMETRY;
   }
 
   /** Registers or replaces the outbound sender for a channel. */
@@ -211,21 +216,35 @@ export class OutboxWorker {
     }
   }
 
-  private async dispatchRow(row: OutboxRecord, now: Date): Promise<boolean> {
-    try {
-      const sender = this.senders.get(row.channel);
-      if (!sender || !sender.isConfigured()) {
-        throw new Error(`No configured sender for channel "${row.channel}"`);
-      }
+  private dispatchRow(row: OutboxRecord, now: Date): Promise<boolean> {
+    // The answer itself carries the task's final status; a row with no task is its own trace.
+    const attrs = {
+      channel: row.channel,
+      kind: row.kind,
+      attempt: row.attempts + 1,
+      queueMs: Math.max(0, now.getTime() - Date.parse(row.createdAt)),
+      final: typeof row.payload.status === "string",
+    };
+    return this.telemetry.span(
+      { kind: "channel.out", name: row.channel, traceId: row.taskId ?? row.id, agent: "system", ref: { table: "outbox", id: row.id }, attrs },
+      async (span) => {
+        try {
+          const sender = this.senders.get(row.channel);
+          if (!sender || !sender.isConfigured()) {
+            throw new Error(`No configured sender for channel "${row.channel}"`);
+          }
 
-      await this.deliverToSender(row, sender);
-      await this.store.outbox.markSent(row.id, now);
-      return true;
-    } catch (err) {
-      this.onError?.(err, row);
-      await this.handleFailure(row, now, formatError(err));
-      return false;
-    }
+          await this.deliverToSender(row, sender);
+          await this.store.outbox.markSent(row.id, now);
+          return true;
+        } catch (err) {
+          span.status("error", formatError(err));
+          this.onError?.(err, row);
+          await this.handleFailure(row, now, formatError(err));
+          return false;
+        }
+      }
+    );
   }
 
   private async deliverToSender(
