@@ -630,6 +630,79 @@ describe("verifyTaskCompletion (§6 two-stage completion verifier)", () => {
     expect(req.prompt).toContain("Price: $129.00");
     expect(req.prompt).toContain("finalPageView");
   });
+
+  it("tells the checker which tool and pages each quote came from, and today's date", async () => {
+    const llm = new FakeLlm().queueJsonData<CompletionVerdict>({ verdict: "met", reason: "ok" });
+    const criterion = "Report today's Louvre opening hours from louvre.fr";
+    const louvre = "https://www.louvre.fr/en/visit/hours-admission";
+    const toolCalls = [
+      makeToolCall({
+        id: "tc-read",
+        toolName: "read_page",
+        resultText: `[page 1] read · ${louvre}\nThe museum is closed all day`,
+        resultJson: {
+          reads: [
+            { url: louvre, status: "read", title: "Hours", chars: 30 },
+            { url: "https://app.example/shell", status: "needs_browser", title: null, chars: 0 },
+          ],
+          refused: [],
+        },
+      }),
+      makeToolCall({
+        id: "tc-search",
+        toolName: "web_search",
+        resultText: "Closed Tuesday",
+        resultJson: { urls: [louvre, "https://travel.example/louvre"], results: [] },
+      }),
+      makeToolCall({
+        id: "tc-script",
+        toolName: "run_script",
+        resultText: "Script value: open 9:00 a.m. to 6:00 p.m.",
+        resultJson: { status: "ok", calls: [] },
+      }),
+      makeToolCall({
+        id: "tc-script-read",
+        toolName: "read_page",
+        parentToolCallId: "tc-script",
+        resultText: "9:00 a.m. to 6:00 p.m.",
+        resultJson: { reads: [{ url: "https://www.louvre.fr/en/visit", status: "read", title: "Visit", chars: 22 }] },
+      }),
+      makeToolCall({
+        id: "tc-observe",
+        toolName: "observe",
+        resultText: "Last entry: 1 hour before closing",
+        resultJson: { snapshot: { url: louvre, title: "Hours", elements: [] } },
+      }),
+    ];
+
+    await verifyTaskCompletion({
+      task: makeTask({ scope: "lookup" }),
+      claim: {
+        status: "done",
+        summary: "The Louvre is closed all day today.",
+        evidence: [
+          { criterion, toolCallId: "tc-read", quote: "The museum is closed all day" },
+          { criterion, toolCallId: "tc-search", quote: "Closed Tuesday" },
+          { criterion, toolCallId: "[toolCallId: tc-script]", quote: "open 9:00 a.m. to 6:00 p.m." },
+          { criterion, toolCallId: "tc-observe", quote: "Last entry: 1 hour before closing" },
+        ],
+      },
+      toolCalls,
+      approvals: [],
+      llm,
+      now: new Date("2026-12-08T12:00:00.000Z"),
+    });
+
+    const prompt = llm.jsonRequests[0].prompt;
+    const payload = JSON.parse(prompt.slice(prompt.indexOf("{")));
+    expect(payload.evidence.map((e: { tool: string; urls: string[] }) => [e.tool, e.urls])).toEqual([
+      ["read_page", [louvre]],
+      ["web_search", [louvre, "https://travel.example/louvre"]],
+      ["run_script", ["https://www.louvre.fr/en/visit"]],
+      ["observe", [louvre]],
+    ]);
+    expect(prompt).toMatch(/Tuesday,? 8 December 2026/);
+  });
 });
 
 describe("OutboxWorker (transactional outbox dispatcher)", () => {

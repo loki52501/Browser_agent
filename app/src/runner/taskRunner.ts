@@ -5027,6 +5027,7 @@ export class TaskRunner implements Runner {
       toolCalls: toolCallsForVerification,
       approvals,
       llm: this.llm,
+      now: this.now(),
     });
 
     if (verification.llmResponse) {
