@@ -2,7 +2,7 @@
  * Hand-drawn SVG charts: thin marks, a recessive grid, one y axis, a hover layer on every chart.
  * Clicking a time bucket opens the traces of that bucket.
  */
-import { useRef, useState, type ReactNode } from "react";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type { Bucket } from "../api/types";
 import { Link } from "../lib/router";
 
@@ -13,8 +13,7 @@ export interface Series {
   points: Bucket[];
 }
 
-const W = 640;
-const PAD = { l: 44, r: 10, t: 8, b: 22 };
+const PAD = { l: 58, r: 10, t: 8, b: 22 };
 
 function niceMax(v: number): number {
   if (v <= 0) return 1;
@@ -29,8 +28,22 @@ function timeLabel(t: number, step: number): string {
   return d.toLocaleTimeString("en-US", { hour: "numeric", minute: step < 3_600_000 ? "2-digit" : undefined });
 }
 
+/** The chart's drawn width in CSS pixels, so text and marks keep their size at any width. */
+function useWidth(): [React.RefObject<HTMLDivElement | null>, number] {
+  const ref = useRef<HTMLDivElement>(null);
+  const [w, setW] = useState(640);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => setW(Math.max(240, Math.round(el.clientWidth))));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  return [ref, w];
+}
+
 /** Hover index from the pointer: `toIndex` maps an x in chart units to an item, or null. */
-function useHover(toIndex: (x: number) => number | null) {
+function useHover(W: number, toIndex: (x: number) => number | null) {
   const ref = useRef<SVGSVGElement>(null);
   const [i, setI] = useState<number | null>(null);
   const onMove = (e: React.MouseEvent<SVGSVGElement>) => {
@@ -42,10 +55,10 @@ function useHover(toIndex: (x: number) => number | null) {
 
 const clampIndex = (k: number, n: number) => (n === 0 ? null : Math.max(0, Math.min(n - 1, k)));
 
-function Axes({ ymax, h, fmt, xs, step }: { ymax: number; h: number; fmt: (v: number) => string; xs: number[]; step: number }) {
+function Axes({ W, ymax, h, fmt, xs, step }: { W: number; ymax: number; h: number; fmt: (v: number) => string; xs: number[]; step: number }) {
   const ih = h - PAD.t - PAD.b;
   const ticks = [0, 0.5, 1];
-  const every = Math.max(1, Math.ceil(xs.length / 6));
+  const every = Math.max(1, Math.ceil(xs.length / Math.max(2, Math.floor(W / 90))));
   const x = (k: number) => PAD.l + (xs.length > 1 ? (k / (xs.length - 1)) * (W - PAD.l - PAD.r) : 0);
   return (
     <g className="axis">
@@ -68,16 +81,18 @@ function Axes({ ymax, h, fmt, xs, step }: { ymax: number; h: number; fmt: (v: nu
   );
 }
 
-export function LineChart({ series, fmt, height = 170, onPick }: { series: Series[]; fmt: (v: number) => string; height?: number; onPick?: (from: number, to: number) => void }) {
+/** `zeroIsGap`: a bucket of 0 had no data (a latency), so the line breaks there instead of dropping to 0. */
+export function LineChart({ series, fmt, height = 170, onPick, zeroIsGap = false }: { series: Series[]; fmt: (v: number) => string; height?: number; onPick?: (from: number, to: number) => void; zeroIsGap?: boolean }) {
+  const [wrap, W] = useWidth();
   const xs = series[0]?.points.map((p) => p.t) ?? [];
   const step = xs.length > 1 ? xs[1]! - xs[0]! : 3_600_000;
   const ymax = niceMax(Math.max(0, ...series.flatMap((s) => s.points.map((p) => p.value))));
   const ih = height - PAD.t - PAD.b;
   const x = (k: number) => PAD.l + (xs.length > 1 ? (k / (xs.length - 1)) * (W - PAD.l - PAD.r) : 0);
   const y = (v: number) => PAD.t + ih * (1 - v / ymax);
-  const hv = useHover((px) => clampIndex(Math.round(((px - PAD.l) / (W - PAD.l - PAD.r)) * (xs.length - 1)), xs.length));
+  const hv = useHover(W, (px) => clampIndex(Math.round(((px - PAD.l) / (W - PAD.l - PAD.r)) * (xs.length - 1)), xs.length));
   return (
-    <div className="chart">
+    <div className="chart" ref={wrap}>
       <div className="chart-legend">
         {series.map((s) => (
           <span key={s.name} style={{ color: s.color }}>
@@ -87,9 +102,9 @@ export function LineChart({ series, fmt, height = 170, onPick }: { series: Serie
         ))}
       </div>
       <svg ref={hv.ref} viewBox={`0 0 ${W} ${height}`} onMouseMove={hv.onMove} onMouseLeave={hv.clear} onClick={() => hv.i !== null && onPick?.(xs[hv.i]!, xs[hv.i]! + step)} style={{ cursor: onPick ? "pointer" : undefined }} role="img" aria-label={series.map((s) => s.name).join(", ")}>
-        <Axes ymax={ymax} h={height} fmt={fmt} xs={xs} step={step} />
+        <Axes W={W} ymax={ymax} h={height} fmt={fmt} xs={xs} step={step} />
         {series.map((s) => (
-          <polyline key={s.name} fill="none" stroke={s.color} strokeWidth={2} strokeDasharray={s.dashed ? "5 4" : undefined} strokeLinejoin="round" strokeLinecap="round" points={s.points.map((p, k) => `${x(k)},${y(p.value)}`).join(" ")} />
+          <path key={s.name} fill="none" stroke={s.color} strokeWidth={2} strokeDasharray={s.dashed ? "5 4" : undefined} strokeLinejoin="round" strokeLinecap="round" d={s.points.map((p, k) => (zeroIsGap && p.value === 0 ? "" : `${k === 0 || (zeroIsGap && s.points[k - 1]!.value === 0) ? "M" : "L"}${x(k)},${y(p.value)}`)).join(" ")} />
         ))}
         {hv.i !== null ? (
           <g>
@@ -124,6 +139,7 @@ function Tip({ left, top, children }: { left: string; top: number; children: Rea
 }
 
 export function StackedBars({ stacks, fmt, height = 170, onPick }: { stacks: Series[]; fmt: (v: number) => string; height?: number; onPick?: (from: number, to: number) => void }) {
+  const [wrap, W] = useWidth();
   const xs = stacks[0]?.points.map((p) => p.t) ?? [];
   const step = xs.length > 1 ? xs[1]! - xs[0]! : 86_400_000;
   const totals = xs.map((_, k) => stacks.reduce((a, s) => a + (s.points[k]?.value ?? 0), 0));
@@ -131,10 +147,10 @@ export function StackedBars({ stacks, fmt, height = 170, onPick }: { stacks: Ser
   const ih = height - PAD.t - PAD.b;
   const slot = (W - PAD.l - PAD.r) / Math.max(1, xs.length);
   const bw = Math.max(2, slot - 4);
-  const hv = useHover((px) => clampIndex(Math.floor((px - PAD.l) / slot), xs.length));
+  const hv = useHover(W, (px) => clampIndex(Math.floor((px - PAD.l) / slot), xs.length));
   const xc = (k: number) => PAD.l + slot * k + slot / 2;
   return (
-    <div className="chart">
+    <div className="chart" ref={wrap}>
       <div className="chart-legend">
         {stacks.map((s) => (
           <span key={s.name}>
@@ -207,13 +223,14 @@ export function StackedBars({ stacks, fmt, height = 170, onPick }: { stacks: Ser
 
 /** A row of thin bars, one per item, for small distributions (input size by turn). */
 export function Columns({ items, fmt, height = 150 }: { items: Array<{ label: string; value: number; high?: number }>; fmt: (v: number) => string; height?: number }) {
+  const [wrap, W] = useWidth();
   const ymax = niceMax(Math.max(0, ...items.map((i) => i.high ?? i.value)));
   const ih = height - PAD.t - PAD.b;
   const slot = (W - PAD.l - PAD.r) / Math.max(1, items.length);
   const bw = Math.min(28, slot - 6);
   const [hover, setHover] = useState<number | null>(null);
   return (
-    <div className="chart">
+    <div className="chart" ref={wrap}>
       <svg viewBox={`0 0 ${W} ${height}`} role="img" aria-label="columns" onMouseLeave={() => setHover(null)}>
         <g className="axis">
           {[0, 0.5, 1].map((f) => (

@@ -140,6 +140,7 @@ function OverviewBody({ o }: { o: OverviewResponse }) {
         <Sheet title="Time to answer" aside="click a point for its requests">
           <LineChart
             fmt={(v) => ms(v)}
+            zeroIsGap
             onPick={pick}
             series={[
               { name: "p50", color: "var(--ink)", points: o.series.answerP50 },

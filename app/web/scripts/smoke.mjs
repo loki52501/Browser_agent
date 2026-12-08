@@ -51,6 +51,9 @@ await check("A metric opens its traces with the filter in the address", async ()
   await page.locator("a.metric", { hasText: "Done" }).click();
   await page.waitForURL(/\/monitor\/traces\?.*status=failed/);
   await page.locator("table.data tbody tr").first().waitFor();
+  await page.goto(`${base}/monitor/traces?range=7d&groupBy=codeVersion`);
+  await page.locator("table.data tbody tr").nth(3).waitFor();
+  await shot("traces");
 });
 
 let traceUrl = "";
@@ -127,6 +130,21 @@ await check("Memory role accepts a model without tool calling", async () => {
   await page.getByText("Saved. The next model call").waitFor();
 });
 
+await check("A provider can be added; a bad base URL is refused", async () => {
+  await page.getByRole("button", { name: "Add provider" }).click();
+  const form = page.getByRole("form", { name: "Add provider" });
+  await form.getByLabel("Name").fill("Groq");
+  await form.getByLabel("Base URL").fill("api.groq.com/openai/v1");
+  await form.getByLabel("Model id").fill("llama-4-scout");
+  await form.getByRole("button", { name: "Add provider" }).click();
+  await form.getByText("The base URL must start with").waitFor();
+  await form.getByLabel("Base URL").fill("https://api.groq.com/openai/v1");
+  await form.getByRole("button", { name: "Add provider" }).click();
+  await page.locator('[data-provider="groq"]').waitFor();
+  await page.locator('[data-provider="groq"]').getByRole("button", { name: "Test connection" }).click();
+  await page.locator('[data-provider="groq"]').getByText(/^Failed: 401/).waitFor();
+});
+
 await check("Empty and error states", async () => {
   await page.goto(`${base}/monitor?mock=empty`);
   await page.getByText(/No requests/).waitFor();
@@ -139,6 +157,7 @@ await check("Every screen renders without a page error", async () => {
   for (const s of ["models", "tools", "channels", "store", "system"]) {
     await page.goto(`${base}/monitor/${s}?range=7d`);
     await page.locator(".metrics").waitFor();
+    await shot(s);
   }
   if (traceUrl) await page.goto(traceUrl);
   if (errors.length) throw new Error(errors.join(" | "));

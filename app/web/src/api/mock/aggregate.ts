@@ -399,7 +399,9 @@ export function system(w: World): SystemResponse {
   const freeMb: Bucket[] = [];
   for (let t = w.now - 6 * 3_600_000; t <= w.now; t += 5 * 60_000) {
     const busy = w.traces.some((x) => x.startedAt <= t && (x.endedAt ?? w.now) >= t && x.helpers > 0);
-    freeMb.push({ t, value: Math.round((busy ? 1_450 : 3_100) + r.range(-260, 260)) });
+    // Helpers each hold a Chromium tab: free memory drops while they run, sometimes under the floor.
+    const dip = busy || r.chance(0.1);
+    freeMb.push({ t, value: Math.round((dip ? 1_380 : 3_100) + r.range(-260, 260)) });
   }
   return {
     codeVersion: "6b91e1d",

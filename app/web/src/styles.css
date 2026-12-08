@@ -342,8 +342,8 @@ table.data td.goal { max-width: 460px; overflow: hidden; text-overflow: ellipsis
 .timeline { font-size: 12px; }
 .tl-head { display: grid; grid-template-columns: 300px minmax(0, 1fr) 70px; border-bottom: 1px solid var(--rule); position: sticky; top: 46px; background: var(--sheet); z-index: 2; }
 .tl-head > div { padding: 6px 10px; color: var(--graphite); }
-.tl-axis { position: relative; height: 28px; }
-.tl-axis span { position: absolute; top: 7px; transform: translateX(-50%); font-variation-settings: var(--mono); color: var(--muted); font-size: 10.5px; }
+.tl-axis { position: relative; height: 36px; }
+.tl-axis span { position: absolute; top: 3px; transform: translateX(-50%); font-variation-settings: var(--mono); color: var(--muted); font-size: 10.5px; }
 .tl-row { display: grid; grid-template-columns: 300px minmax(0, 1fr) 70px; align-items: center; height: 24px; cursor: pointer; border-bottom: 1px solid transparent; }
 .tl-row:hover { background: var(--row-hover); }
 .tl-row[aria-selected="true"] { background: var(--row-selected); }
@@ -434,3 +434,4 @@ pre.json .b { color: var(--saffron); }
 .dist { display: flex; height: 8px; gap: 2px; border-radius: 2px; overflow: hidden; }
 .dist i { display: block; height: 100%; }
 hr.rule { border: 0; border-top: 1px solid var(--rule-soft); margin: 12px 0; }
+:root[data-theme="dark"] .cats-strip .seg-l:not(.owner) { color: #17130f; }

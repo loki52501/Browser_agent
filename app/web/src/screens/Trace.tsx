@@ -165,7 +165,7 @@ function TraceView({ d, selected }: { d: TraceDetailResponse; selected: string |
                   </span>
                 ))}
                 {marks.map((m) => (
-                  <span key={m.text} className="tl-mark-label" style={{ left: `${x(m.at)}%`, top: 16 }}>
+                  <span key={m.text} className="tl-mark-label" style={{ left: `${x(m.at)}%`, top: 19 }}>
                     {m.text}
                   </span>
                 ))}

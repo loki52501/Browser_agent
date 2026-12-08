@@ -19,7 +19,12 @@ async function call<T>(method: string, url: string, body?: unknown): Promise<T> 
     throw new ApiFailure("The app did not answer. Check that it is running on this port.", 0);
   }
   const text = await res.text();
-  const json = text ? (JSON.parse(text) as unknown) : null;
+  let json: unknown = null;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {
+    throw new ApiFailure(`${url} did not answer with JSON (status ${res.status}). Is the monitoring API mounted on this app?`, res.status);
+  }
   if (!res.ok) {
     const err = json as { error?: string; field?: string } | null;
     throw new ApiFailure(err?.error ?? `${method} ${url} answered ${res.status}`, res.status, err?.field);
