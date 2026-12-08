@@ -1,12 +1,12 @@
 import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 
-/** The app serves this build at /monitor and /settings; in dev, /settings gets the same page. */
+/** The app serves this build at /, /monitor and /settings; in dev, / and /settings get the same page. */
 const settingsPage: Plugin = {
   name: "settings-page",
   configureServer(server) {
     server.middlewares.use((req, _res, next) => {
-      if (req.url && /^\/settings(\/(?!api)|$|\?)/.test(req.url)) req.url = "/monitor/";
+      if (req.url && /^\/(settings(\/(?!api)|$|\?)|$|\?)/.test(req.url)) req.url = "/monitor/";
       next();
     });
   },
@@ -20,6 +20,6 @@ export default defineConfig({
   build: { outDir: "dist", emptyOutDir: true, chunkSizeWarningLimit: 900 },
   server: {
     port: 5174,
-    proxy: { "/monitor/api": panel, "/settings/api": panel },
+    proxy: { "/monitor/api": panel, "/settings/api": panel, "/api": panel, "/events": panel, "/legacy": panel },
   },
 });

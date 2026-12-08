@@ -303,6 +303,12 @@ describe("where the API is mounted", () => {
     expect(main).not.toMatch(/vapiApp\.use\([^)]*monitor\.router/);
   });
 
+  it("serves the console, the old panel and their API on the private panel app only", () => {
+    const main = fs.readFileSync(path.join(__dirname, "../src/main.ts"), "utf8");
+    expect(main.match(/mountWebPages\((\w+)/g)).toEqual(["mountWebPages(panelApp"]);
+    expect(main.match(/(\w+)\.use\([^)]*createPanelRouter/g)).toEqual(['panelApp.use("/", createPanelRouter']);
+  });
+
   it("feeds the live stream from the monitor's own tracer", async () => {
     const monitor = createMonitor({ env: {}, store: new FakeStore(), codeVersion: "x" });
     const app = express();

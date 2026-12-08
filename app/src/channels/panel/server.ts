@@ -558,7 +558,7 @@ export function buildPanelDashboard(
 }
 
 const currentDir = path.dirname(fileURLToPath(import.meta.url));
-const indexHtmlPath = path.join(currentDir, "public", "index.html");
+const publicDir = path.join(currentDir, "public");
 
 interface PanelController {
   router: express.Router;
@@ -616,8 +616,10 @@ function createPanelController(runner: Runner): PanelController {
     }
   });
 
-  router.get("/", (_req, res) => {
-    res.sendFile(indexHtmlPath);
+  // The old single-file panel, until the owner confirms the console. "/" is the console when the
+  // web build exists (src/webPages.ts answers it first); without a build it stays this page.
+  router.get(["/", "/legacy"], (_req, res) => {
+    res.sendFile("index.html", { root: publicDir });
   });
 
   router.get("/state", async (_req, res) => {

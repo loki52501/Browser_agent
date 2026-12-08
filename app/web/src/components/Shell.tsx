@@ -6,6 +6,7 @@ import { RANGES, rangeKey, type RangeKey } from "../lib/range";
 import { href, Link, navigate, setParams, useLocation } from "../lib/router";
 
 export const NAV = [
+  { path: "/", label: "Console" },
   { path: "/monitor", label: "Overview" },
   { path: "/monitor/traces", label: "Traces" },
   { path: "/monitor/models", label: "Models" },
@@ -56,6 +57,7 @@ export function Shell({ children }: { children: ReactNode }) {
   const running = useRunning();
   const range = rangeKey(loc.params);
   const inSettings = loc.path.startsWith("/settings");
+  const inConsole = loc.path === "/";
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -68,7 +70,7 @@ export function Shell({ children }: { children: ReactNode }) {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const active = (p: string) => (p === "/monitor" ? loc.path === "/monitor" : loc.path === p || loc.path.startsWith(`${p}/`));
+  const active = (p: string) => (p === "/" || p === "/monitor" ? loc.path === p : loc.path === p || loc.path.startsWith(`${p}/`));
 
   return (
     <>
@@ -76,13 +78,13 @@ export function Shell({ children }: { children: ReactNode }) {
         Skip to content
       </a>
       <header className="topbar">
-        <Link to={href("/monitor")} className="brand" aria-label={`${PRODUCT.monitor} overview`}>
+        <Link to={href(inConsole ? "/" : "/monitor")} className="brand" aria-label={inConsole ? PRODUCT.console : `${PRODUCT.monitor} overview`}>
           <span className="brand-mark" aria-hidden="true">
             {(["channel", "ai", "tools", "store"] as const).map((l, i) => (
               <span key={l} style={{ background: LAYERS[l].color, flex: [2, 5, 3, 1][i] }} />
             ))}
           </span>
-          {PRODUCT.monitor}
+          {inConsole ? PRODUCT.console : PRODUCT.monitor}
         </Link>
         <nav className="nav" aria-label="Screens">
           {NAV.map((n) => (
@@ -93,7 +95,7 @@ export function Shell({ children }: { children: ReactNode }) {
         </nav>
         <div className="topbar-right">
           {DATA_SOURCE === "mock" ? <span className="mock-flag" title="Seeded sample data in the browser (a VITE_DATA=mock build), not the app's own data.">sample data</span> : null}
-          {!inSettings ? (
+          {!inSettings && !inConsole ? (
             <select className="select" aria-label="Time range" value={range} onChange={(e) => setParams({ range: e.target.value === "24h" ? null : e.target.value })}>
               {(Object.keys(RANGES) as RangeKey[]).map((k) => (
                 <option key={k} value={k}>
