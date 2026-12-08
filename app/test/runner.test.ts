@@ -721,6 +721,31 @@ describe("TaskRunner tool loop, waiting states, and controls", () => {
     expect(t2?.status).toBe("done");
   });
 
+  it("logs a failed post-task learner instead of dropping the error", async () => {
+    const store = new FakeStore();
+    const logs: string[] = [];
+    const runner = new TaskRunner({
+      store,
+      engine: new FakeEngine({ initialUrl: "http://127.0.0.1:4100/", pages: { "/": { title: "Shop", elements: [] } } }),
+      llm: new FakeLlm(),
+      shopUrl: "http://127.0.0.1:4100",
+      allowRealWeb: false,
+      learner: {
+        learnFromTask: async () => {
+          throw new Error("400 invalid_request_error: output_config.format.schema");
+        },
+        validateProposal: async () => ({ safe: true }),
+      },
+      log: (line) => logs.push(line),
+    });
+
+    const run = await runner.submitMessage({ channel: "terminal", text: "Check the bat price" });
+    await runner.waitForIdle();
+
+    const taskId = (run as { taskId: string }).taskId;
+    expect(logs).toContain(`[learning] task ${taskId}: nothing learned: 400 invalid_request_error: output_config.format.schema`);
+  });
+
   it("enforces consecutive failed turns limit, maxTurns limit, and phone+no-telegram guard", async () => {
     const store = new FakeStore();
     await store.settings.update({
