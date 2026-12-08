@@ -5292,22 +5292,22 @@ export class TaskRunner implements Runner {
           task.skillId,
           terminalStatus === "done"
         );
-      } catch {
-        // Post-task hook errors must not break runner teardown.
+      } catch (err) {
+        this.log(`[skills] task ${task.id}: replay outcome not recorded: ${errorText(err)}`);
       }
     }
     if (this.episodes) {
       try {
         await this.episodes.writeTaskEpisode(task.id);
-      } catch {
-        // Ignore hook errors.
+      } catch (err) {
+        this.log(`[episode] task ${task.id}: episode not written: ${errorText(err)}`);
       }
     }
     if (this.learner) {
       try {
         await this.learner.learnFromTask(task.id);
-      } catch {
-        // Ignore hook errors.
+      } catch (err) {
+        this.log(`[learning] task ${task.id}: nothing learned: ${errorText(err)}`);
       }
     }
     if (this.onAfterTaskFinished) {
