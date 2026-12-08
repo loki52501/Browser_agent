@@ -15,6 +15,7 @@ import type {
   ChannelPathsResponse,
   GateResponse,
   HelpersResponse,
+  LiveEvent,
   Range,
   ScriptDetailResponse,
   ScriptRow,
@@ -26,7 +27,7 @@ import type {
   TraceSortKey,
   TracesResponse,
 } from "../api";
-import type { LiveHub } from "../liveHub";
+import type { HubEvent, LiveHub, LiveHubEntry } from "../liveHub";
 import { scrub } from "../scrub";
 import { reattachOrphans, summarize } from "../summary";
 
@@ -198,7 +199,9 @@ export function createMonitorRouter(deps: MonitorApiDeps): express.Router {
     const span = await store.telemetry.getSpan(req.params.id as string);
     if (!span) throw new NotFound("no such span");
     const payload = span.hasPayload ? await withBlobs(await store.telemetry.getPayload(span.spanId)) : null;
-    const { referenced, screenshot } = await referencedRow(span);
+    const { referenced, screenshot: rowShot } = await referencedRow(span);
+    // A helper's tool span names its own screenshot file; the lead's tool calls keep theirs in their row.
+    const screenshot = rowShot ?? (typeof span.attrs.screenshot === "string" ? span.attrs.screenshot : null);
     return { span, payload, referenced, screenshotUrl: screenshot ? screenshotUrl(screenshot) : null };
   });
 
@@ -314,7 +317,7 @@ export function createMonitorRouter(deps: MonitorApiDeps): express.Router {
     const since = Number(str(req.query.since) ?? req.header("last-event-id") ?? 0) || 0;
     res.status(200).set({ "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive", "X-Accel-Buffering": "no" });
     res.flushHeaders();
-    const send = (entry: { seq: number; event: unknown }) => res.write(`id: ${entry.seq}\ndata: ${JSON.stringify(entry.event)}\n\n`);
+    const send = (entry: LiveHubEntry) => res.write(`id: ${entry.seq}\ndata: ${JSON.stringify(wire(entry.event))}\n\n`);
     for (const entry of hub.backlog(since)) send(entry);
     const unsubscribe = hub.subscribe(send);
     const beat = setInterval(() => res.write(": keep-alive\n\n"), 15_000);
@@ -418,6 +421,12 @@ export function createMonitorRouter(deps: MonitorApiDeps): express.Router {
     }
     if (!file.startsWith(dir + path.sep)) throw new BadRequest("outside the screenshot folder");
     return file;
+  }
+
+  function wire(event: HubEvent): LiveEvent {
+    if (event.type !== "helper") return event;
+    const { screenshot, ...rest } = event;
+    return { ...rest, screenshotUrl: screenshot ? screenshotUrl(screenshot) : null };
   }
 
   function screenshotUrl(file: string): string | null {

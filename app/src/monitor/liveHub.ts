@@ -8,9 +8,17 @@ import type { SpanRecord, TraceSummary } from "../model/telemetry";
 
 const KEEP = 2_000;
 
+type HelperEvent = Extract<LiveEvent, { type: "helper" }>;
+
+/**
+ * A live event as the hub keeps it: a helper's screenshot is a file here, and becomes a URL only
+ * where the screenshot folder is known (the read API).
+ */
+export type HubEvent = Exclude<LiveEvent, HelperEvent> | (Omit<HelperEvent, "screenshotUrl"> & { screenshot: string | null });
+
 export interface LiveHubEntry {
   seq: number;
-  event: LiveEvent;
+  event: HubEvent;
 }
 
 export class LiveHub {
@@ -39,6 +47,9 @@ export class LiveHub {
     if (span.kind === "task") this.openTraces.delete(span.traceId);
     this.publish({ type: "span", span });
     if (span.kind === "helper") this.helper(span, String(span.attrs.status ?? span.status), null);
+    else if (span.agent.startsWith("helper-") && span.kind === "tool" && typeof span.attrs.screenshot === "string") {
+      this.helper(span, "running", span.name, span.attrs.screenshot);
+    }
   }
 
   traceSummarized(summary: TraceSummary): void {
@@ -64,7 +75,7 @@ export class LiveHub {
     return () => this.listeners.delete(listener);
   }
 
-  private helper(span: SpanRecord, status: string, step: string | null): void {
+  private helper(span: SpanRecord, status: string, step: string | null, screenshot: string | null = null): void {
     this.publish({
       type: "helper",
       traceId: span.traceId,
@@ -72,11 +83,11 @@ export class LiveHub {
       brief: typeof span.attrs.brief === "string" ? span.attrs.brief : "",
       status,
       step,
-      screenshotUrl: null,
+      screenshot,
     });
   }
 
-  private publish(event: LiveEvent): void {
+  private publish(event: HubEvent): void {
     const entry = { seq: ++this.seq, event };
     this.events.push(entry);
     if (this.events.length > KEEP) this.events.splice(0, this.events.length - KEEP);

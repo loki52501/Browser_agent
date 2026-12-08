@@ -415,6 +415,7 @@ export class ParallelHelperRunner implements HelperRunner {
           const out = await this.telemetry.span({ kind: "tool", name: use.name, attrs: { turn: turns } }, async (span) => {
             const result = await this.runTool(openTab, use.name, use.input, id, turns, urls, progress, limits.seekMaxMoves);
             if (result.isError) span.status("error");
+            if (result.screenshot) span.set({ screenshot: result.screenshot });
             span.payload({ input: use.input, output: result.content });
             return result;
           });
@@ -441,7 +442,12 @@ export class ParallelHelperRunner implements HelperRunner {
     urls: Set<string>,
     progress: (line: string) => void,
     seekMaxMoves: number,
-  ): Promise<{ content: string | Array<{ type: "text"; text: string } | { type: "image"; mediaType: "image/png"; base64Data: string }>; isError?: boolean }> {
+  ): Promise<{
+    content: string | Array<{ type: "text"; text: string } | { type: "image"; mediaType: "image/png"; base64Data: string }>;
+    isError?: boolean;
+    /** The screenshot file this call wrote, when it is safe to show the owner. */
+    screenshot?: string;
+  }> {
     try {
       if (name === "read_page") {
         const webTools = this.deps.webTools;
@@ -479,7 +485,7 @@ export class ParallelHelperRunner implements HelperRunner {
         const text = formatSnapshotText(snap);
         const b64 = (snap as Snapshot & { screenshotBase64?: string }).screenshotBase64;
         return b64 && !snap.hasSensitiveValue
-          ? { content: [{ type: "text", text }, { type: "image", mediaType: "image/png", base64Data: b64 }] }
+          ? { content: [{ type: "text", text }, { type: "image", mediaType: "image/png", base64Data: b64 }], ...(snap.screenshotPath ? { screenshot: snap.screenshotPath } : {}) }
           : { content: text };
       }
       if (name === "seek") {
