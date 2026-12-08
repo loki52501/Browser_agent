@@ -1,4 +1,5 @@
 import { beforeAll, describe, expect, it } from "vitest";
+import { AnthropicLlm } from "../src/adapters/llm/anthropic";
 import type { LlmAdapter, LlmJsonRequest, LlmJsonResponse } from "../src/adapters/llm/Llm";
 import { DefaultEpisodeWriter } from "../src/model/memory/episodes";
 import { PostTaskLearner } from "../src/model/memory/learning";
@@ -197,4 +198,25 @@ describe("structured-output schemas", () => {
     const many = Object.fromEntries(Array.from({ length: 25 }, (_, i) => [`p${i}`, { type: "string" }]));
     expect(structuredOutputProblems(strict(many, []))).toEqual(["25 optional parameters (the API allows 24)"]);
   });
+});
+
+// The API also caps the size of the grammar it compiles from a schema, and that limit is not
+// published, so only the API itself can check it.
+describe.skipIf(!process.env.RUN_LIVE_API_TESTS || !process.env.ANTHROPIC_API_KEY)("structured-output schemas on the API (live)", () => {
+  it.each(JSON_PURPOSES)(
+    "%s: the API takes its schema",
+    async (purpose) => {
+      const api = new AnthropicLlm({ apiKey: process.env.ANTHROPIC_API_KEY!, model: "claude-opus-5-5", maxRetries: 0 });
+      const res = await api.completeJson({
+        system: "",
+        prompt: "Return the smallest valid answer.",
+        schemaName: purpose,
+        schema: sent.get(purpose) ?? {},
+        effort: "low",
+        maxTokens: 1024,
+      });
+      expect(res.stopReason).toBe("end_turn");
+    },
+    120_000,
+  );
 });
