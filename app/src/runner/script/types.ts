@@ -1,7 +1,7 @@
 import type { Step } from "../../model/types";
 
 /** What a run_script script can call. Nothing else is reachable from inside the sandbox. */
-export type PrimitiveName = "search" | "decide" | "open" | "observe" | "act" | "seek" | "note" | "sleep";
+export type PrimitiveName = "search" | "decide" | "read" | "open" | "observe" | "act" | "seek" | "note" | "sleep";
 
 /** A primitive the runner answers with an existing tool handler (`sleep` never leaves the sandbox). */
 export type HostPrimitive = Exclude<PrimitiveName, "sleep">;
@@ -11,13 +11,13 @@ export interface PrimitiveSpec {
   params: readonly string[];
   /** Allowed while a `parallel()` is running. */
   readOnly: boolean;
-  /** Touches the live browser: refused until the task has searched (search-first rule). */
-  browser: boolean;
+  /** Opens pages (in the browser or through read_page): refused until the task has searched (search-first rule). */
+  needsSearch: boolean;
 }
 
 export interface HostPrimitiveSpec extends PrimitiveSpec {
   /** `tool_calls.tool_name` of the child row, which is also the handler that runs it. */
-  toolName: "web_search" | "web_decide" | "act" | "observe" | "seek" | "reason";
+  toolName: "web_search" | "web_decide" | "read_page" | "act" | "observe" | "seek" | "reason";
   /** The handler's input, from the script's arguments. */
   toolInput: (args: Record<string, unknown>) => Record<string, unknown>;
 }
@@ -27,14 +27,14 @@ export const PRIMITIVES: { readonly [N in HostPrimitive]: HostPrimitiveSpec } & 
   search: {
     params: ["queries"],
     readOnly: true,
-    browser: false,
+    needsSearch: false,
     toolName: "web_search",
     toolInput: ({ queries }) => ({ queries: Array.isArray(queries) ? queries : [queries] }),
   },
   decide: {
     params: ["question", "options"],
     readOnly: true,
-    browser: false,
+    needsSearch: false,
     toolName: "web_decide",
     toolInput: ({ question, options }) => {
       const o = (options && typeof options === "object" ? options : {}) as Record<string, unknown>;
@@ -51,30 +51,46 @@ export const PRIMITIVES: { readonly [N in HostPrimitive]: HostPrimitiveSpec } & 
       };
     },
   },
+  read: {
+    params: ["urls", "objective", "opts"],
+    readOnly: true,
+    needsSearch: true,
+    toolName: "read_page",
+    toolInput: ({ urls, objective, opts }) => {
+      // read(urls, { full }) is read(urls, undefined, { full }).
+      const o = (opts ?? (objective && typeof objective === "object" ? objective : {})) as Record<string, unknown>;
+      return {
+        urls: Array.isArray(urls) ? urls : [urls],
+        ...(typeof objective === "string" ? { objective } : {}),
+        ...(o.full === true ? { full: true } : {}),
+        ...(o.fresh === true ? { fresh: true } : {}),
+      };
+    },
+  },
   open: {
     params: ["url"],
     readOnly: false,
-    browser: true,
+    needsSearch: true,
     toolName: "act",
     toolInput: ({ url }) => ({ steps: [{ action: "navigate", url: String(url ?? "") }] }),
   },
-  observe: { params: [], readOnly: true, browser: true, toolName: "observe", toolInput: () => ({}) },
-  act: { params: ["steps"], readOnly: false, browser: true, toolName: "act", toolInput: ({ steps }) => ({ steps }) },
+  observe: { params: [], readOnly: true, needsSearch: true, toolName: "observe", toolInput: () => ({}) },
+  act: { params: ["steps"], readOnly: false, needsSearch: true, toolName: "act", toolInput: ({ steps }) => ({ steps }) },
   seek: {
     params: ["goal", "maxMoves"],
     readOnly: false,
-    browser: true,
+    needsSearch: true,
     toolName: "seek",
     toolInput: ({ goal, maxMoves }) => ({ goal, ...(maxMoves !== undefined ? { maxMoves } : {}) }),
   },
   note: {
     params: ["item", "result"],
     readOnly: false,
-    browser: false,
+    needsSearch: false,
     toolName: "reason",
     toolInput: ({ item, result }) => ({ kind: "checked", text: String(item ?? ""), result: String(result ?? "") }),
   },
-  sleep: { params: ["ms"], readOnly: false, browser: false },
+  sleep: { params: ["ms"], readOnly: false, needsSearch: false },
 };
 
 /** What the runner hands the sandbox. The sandbox knows nothing else about the runner. */

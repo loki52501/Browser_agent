@@ -8,6 +8,7 @@ import type { Checkpoint, Snapshot, ToolName } from "../model/types";
 import { renderCheckpointText } from "./checkpoint";
 import { formatSnapshotText } from "./snapshotText";
 import { isObserveTool } from "./primitives/toolNames";
+import { readPageStub } from "./readPage";
 import { ACT_PAGE_VIEW_MARKER } from "./primitives/pageView";
 import { DEFAULT_SYSTEM_PROMPT, RUNNER_TOOLS } from "./tools";
 
@@ -206,6 +207,7 @@ function formatToolStub(
   if (isObserveTool(call.name) || isObserveTool(result.toolName)) {
     return formatLookStub(result);
   }
+  if (result.toolName === "read_page") return readPageStub(result.resultText, result.isError === true);
   const errorPrefix = result.isError ? "error: " : "";
   // An act's stub keeps its outcome lines, not its page view, with addresses as paths.
   const cut = result.resultText.indexOf(ACT_PAGE_VIEW_MARKER);

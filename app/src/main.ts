@@ -329,12 +329,23 @@ async function main(): Promise<void> {
     `http://127.0.0.1:${config.panelPort}`;
 
   const webTools = webToolsFromEnv();
+  // read_page never reads the app's own pages (the panel, the phone webhook, the public base URL).
+  const readOwnHosts = () => {
+    const hosts = [`:${config.panelPort}`, `:${config.vapiPort}`];
+    try {
+      hosts.push(new URL(getPublicBaseUrl()).hostname);
+    } catch {
+      /* no usable public base URL */
+    }
+    return hosts;
+  };
   const memory = createMemoryGuard({ floorMb: config.memoryFloorMb, tabMb: config.memoryTabMb });
   watchMemory(memory);
   const helpers = new ParallelHelperRunner({
     llm,
     gate,
     webTools,
+    readOwnHosts,
     memory,
     makeEngine: (session, profileDir, tabGroup) =>
       // With BROWSER_CDP: a tab of its own in the one shared browser (shared cookies, so a bot
@@ -356,6 +367,7 @@ async function main(): Promise<void> {
     engine,
     llm,
     webTools,
+    readOwnHosts,
     helpers,
     shopUrl,
     allowRealWeb: config.allowRealWeb,

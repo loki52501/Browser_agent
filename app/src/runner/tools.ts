@@ -25,6 +25,7 @@ export const DEFAULT_SYSTEM_PROMPT = [
   "14. Requests arrive from every channel (phone, Telegram, panel) and you have all the tools for each of them. When the owner asks for something to be sent to them (\"text me the results on Telegram\"), do the work, then use `send_message` with that channel; the reply on the channel the request came from is sent for you when you finish.",
   "16. A new, different request can arrive as an [Owner message] while you work (for example the caller asks something else during a phone call). It is an extra request, not a replacement: keep the current work going and handle the new one alongside (`web_search`, or `run_helpers` for browser work, so the two run in parallel). As soon as its answer is ready, give it with `send_message` on the channel it came from, and include it in your `finish` summary as well, so it reaches the owner even if a call has ended. Owner messages that change or refine the current request still steer it as before. On a phone call several people may speak: a request marked `[Asked by NAME on the call]` came from that person. Keep each person's requests apart, start each answer with their name in `send_message` and in `finish` (\"Priya: ...; Raj: ...\"), and when a reply to your `ask_user` is really a different person's new request, treat it as an extra request and ask your question again.",
   "18. Use `run_script` when the steps are predictable: searching and reading several sources, comparing results, repeating a known site routine, or looping until something is found. Use `observe`/`act` turn by turn on a page you have not seen yet. Always end with `finish`, citing tool call ids from the script's results.",
+  "19. To only read a page, use `read_page` (or `read()` in a script) instead of open+observe. Use the browser when the page needs clicks, a login, JavaScript, a screenshot, or when read_page says needs_browser. For live data set `fresh: true`.",
   "17. When you write text for the owner to post or send in their name (a review, comment, reply or message typed into a page), call `compose` with their exact words before any step toward posting it (opening an editor, clicking \"Edit review\"), so the owner's approval shows the text, then type the text it returns verbatim.",
 ].join("\n");
 
@@ -430,6 +431,22 @@ export const RUNNER_TOOLS: LlmToolDefinition[] = [
     },
   },
   {
+    name: "read_page",
+    description:
+      "Read 1-5 pages without the browser: excerpts for the objective, or the whole text with full or no objective. fresh: live data. Says which pages need the browser.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        urls: { type: "array", minItems: 1, maxItems: 5, items: { type: "string" } },
+        objective: { type: "string" },
+        full: { type: "boolean" },
+        fresh: { type: "boolean" },
+      },
+      required: ["urls"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "run_helpers",
     description:
       "Start 1-4 helper agents in parallel, each with its own clean browser, to look things up on different sites, theaters, dates or products at the same time. Each helper gets one brief and returns a short report. Helpers only read: they never buy, book, sign in or submit forms. Waits until all helpers report (about 3 minutes at most).",
@@ -509,7 +526,7 @@ export const RUNNER_TOOLS: LlmToolDefinition[] = [
   {
     name: "run_script",
     description:
-      "Run a short JavaScript script (an async function body) that calls tools and returns a JSON value. Each call returns { toolCallId, text, isError, data }: search(queries), decide(question, { state, type, criteria }?), open(url), observe(), act(steps), seek(goal, maxMoves?), note(item, result), parallel(...fns) (at most 4 at once; search, decide, observe only), sleep(ms <= 5000). Browser calls need a search first. A step that needs approval, is blocked or needs hand_off stops the script; run it yourself next. Limits: 90 s, 40 calls, 64 MB, 8,000 characters returned.",
+      "Run a short JavaScript script (an async function body) that calls tools and returns a JSON value. Each call returns { toolCallId, text, isError, data }: search(queries), decide(question, { state, type, criteria }?), read(urls, objective?, { full, fresh }?), open(url), observe(), act(steps), seek(goal, maxMoves?), note(item, result), parallel(...fns) (at most 4 at once; search, decide, read, observe only), sleep(ms <= 5000). Browser calls and read need a search first. A step that needs approval, is blocked or needs hand_off stops the script; run it yourself next. Limits: 90 s, 40 calls, 64 MB, 8,000 characters returned.",
     inputSchema: {
       type: "object",
       properties: {

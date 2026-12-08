@@ -234,6 +234,7 @@ export type ToolName =
   | "finish"
   | "web_search"
   | "web_decide"
+  | "read_page"
   | "run_helpers"
   | "send_message"
   | "seek"

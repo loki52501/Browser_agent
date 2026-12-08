@@ -141,10 +141,10 @@ export async function runScript(code: string, host: ScriptHost, opts: RunScriptO
     }
     const spec = PRIMITIVES[name];
     if (parallelRunning > 0 && !spec.readOnly) {
-      return { err: `${name}() cannot run while parallel() is running: only search, decide and observe can` };
+      return { err: `${name}() cannot run while parallel() is running: only search, decide, read and observe can` };
     }
-    if (spec.browser && !searched) {
-      return { err: `${name}() needs a web search first: call search() before using the browser` };
+    if (spec.needsSearch && !searched) {
+      return { err: `${name}() needs a web search first: call search() before opening or reading pages` };
     }
     if (name === "sleep") {
       const ms = Math.min(Math.max(Number(args.ms) || 0, 0), limits.maxSleepMs, Math.max(0, deadline - Date.now()));

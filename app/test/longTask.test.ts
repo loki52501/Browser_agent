@@ -72,8 +72,9 @@ describe("§11 Long task (105 options)", () => {
     { timeout: 30_000 },
     async () => {
     const store = new FakeStore();
-    // 16,000 plus the run_script tool and rule (about 310 tokens of fixed prompt).
-    const contextTokenBudget = 16_400;
+    // 16,000 plus the run_script tool and rule (about 310 tokens of fixed prompt) and the
+    // read_page tool and rule (174 tokens).
+    const contextTokenBudget = 16_600;
     await store.settings.update({
       maxTurns: 250,
       fullTurnsKept: 4,
@@ -369,16 +370,16 @@ describe("§11 Long task (105 options)", () => {
     expect(built.estimatedTokens).toBeLessThanOrEqual(contextTokenBudget);
     expect(built.compactedTurns).toBeGreaterThan(100);
 
-    // Even under a tight 6,000-token budget at 105+ turns, buildLlmContext drops older turns to fit.
+    // Even under a tight budget at 105+ turns, buildLlmContext drops older turns to fit.
     const tightlyTrimmed = buildLlmContext({
       goal: finalTask!.goal,
       checkpoint: finalTask!.checkpoint,
       turns: syntheticTurns,
       fullTurnsKept: 4,
-      contextTokenBudget: 8_000,
+      contextTokenBudget: 8_200,
     });
     // The fixed part (system prompt and 13 tool definitions) is about 7k tokens.
-    expect(tightlyTrimmed.estimatedTokens).toBeLessThanOrEqual(8_000);
+    expect(tightlyTrimmed.estimatedTokens).toBeLessThanOrEqual(8_200);
     expect(tightlyTrimmed.droppedTurns).toBeGreaterThan(0);
     expect(toolCalls.length).toBeGreaterThan(400);
   });
