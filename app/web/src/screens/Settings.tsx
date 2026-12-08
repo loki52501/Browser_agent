@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
 import { ApiFailure } from "../api/types";
-import type { AgentLimits, Effort, ModelSettings, ProviderId, ProviderInput, ProviderKind, ProviderModel, ProviderTestResult, ProviderView, RoleAssignment } from "../api/types";
+import type { AgentLimits, Effort, ModelRole, ModelSettings, ProviderId, ProviderInput, ProviderKind, ProviderModel, ProviderTestResult, ProviderView, RoleAssignment } from "../api/types";
 import { Loaded, PageHead, Sheet, Tag } from "../components/ui";
 import { ROLE_ORDER, ROLES, roleRefusal } from "../lib/domain";
 import { ms, num } from "../lib/format";
@@ -36,7 +36,7 @@ export function Settings() {
 
 /* ---------------- model per role ---------------- */
 
-const pick = (r: RoleAssignment) => `${r.providerId}::${r.model}`;
+const pick = (r: RoleAssignment | undefined) => (r ? `${r.providerId}::${r.model}` : "");
 
 function Roles({ settings, onSaved }: { settings: ModelSettings; onSaved: (s: ModelSettings) => void }) {
   const [draft, setDraft] = useState<RoleAssignment[]>(settings.roles);
@@ -56,6 +56,16 @@ function Roles({ settings, onSaved }: { settings: ModelSettings; onSaved: (s: Mo
     setMsg(null);
     setDraft((d) => d.map((r) => (r.role === role ? { ...r, ...patch } : r)));
   };
+  /** A role with no saved row runs on the app's environment model; picking a model saves one. */
+  const choose = (role: ModelRole, value: string) => {
+    setMsg(null);
+    if (!value) return setDraft((d) => d.filter((r) => r.role !== role));
+    const [providerId, model] = value.split("::") as [string, string];
+    const was = draft.find((r) => r.role === role);
+    const effort = settings.providers.find((p) => p.id === providerId)?.models.find((x) => x.id === model)?.capabilities.effort ? (was?.effort ?? null) : null;
+    const next: RoleAssignment = { role, providerId: providerId as ProviderId, model, effort, maxTokens: was?.maxTokens ?? null };
+    setDraft((d) => (d.some((r) => r.role === role) ? d.map((r) => (r.role === role ? next : r)) : [...d, next]));
+  };
 
   const save = async () => {
     setSaving(true);
@@ -63,7 +73,9 @@ function Roles({ settings, onSaved }: { settings: ModelSettings; onSaved: (s: Mo
       onSaved(await api.settings.putRoles(draft));
       setMsg({ tone: "done", text: "Saved. The next model call of each role uses its new model." });
     } catch (e) {
-      setMsg({ tone: "failed", text: errText(e), field: e instanceof ApiFailure ? e.field : undefined });
+      // The server names the field by its index in the list it was sent: "2.model".
+      const index = e instanceof ApiFailure && e.field ? Number(e.field.split(".")[0]) : NaN;
+      setMsg({ tone: "failed", text: errText(e), field: draft[index]?.role });
     } finally {
       setSaving(false);
     }
@@ -90,8 +102,7 @@ function Roles({ settings, onSaved }: { settings: ModelSettings; onSaved: (s: Mo
       <div role="table" aria-label="Model per role">
         {ROLE_ORDER.map((role) => {
           const r = byRole.get(role);
-          if (!r) return null;
-          const m = modelOf(r);
+          const m = r && modelOf(r);
           const why = refusals[role];
           return (
             <div className="role-row" role="row" key={role} data-role={role}>
@@ -106,12 +117,9 @@ function Roles({ settings, onSaved }: { settings: ModelSettings; onSaved: (s: Mo
                   aria-label={`${ROLES[role].label} model`}
                   aria-invalid={why ? true : undefined}
                   value={pick(r)}
-                  onChange={(e) => {
-                    const [providerId, model] = e.target.value.split("::") as [string, string];
-                    const nm = settings.providers.find((p) => p.id === providerId)?.models.find((x) => x.id === model);
-                    update(role, { providerId: providerId as ProviderId, model, effort: nm?.capabilities.effort ? r.effort : null });
-                  }}
+                  onChange={(e) => choose(role, e.target.value)}
                 >
+                  <option value="">The app's default (from its environment)</option>
                   {settings.providers.map((p) => (
                     <optgroup key={p.id} label={`${p.name}${p.enabled ? "" : " (off)"}`}>
                       {p.models.map((x) => {
@@ -135,7 +143,7 @@ function Roles({ settings, onSaved }: { settings: ModelSettings; onSaved: (s: Mo
               </label>
               <label className="field">
                 <span>Effort</span>
-                <select className="select" aria-label={`${ROLES[role].label} effort`} disabled={!m?.capabilities.effort} value={r.effort ?? ""} onChange={(e) => update(role, { effort: (e.target.value || null) as Effort | null })}>
+                <select className="select" aria-label={`${ROLES[role].label} effort`} disabled={!r || !m?.capabilities.effort} value={r?.effort ?? ""} onChange={(e) => update(role, { effort: (e.target.value || null) as Effort | null })}>
                   <option value="">call site's own</option>
                   <option value="low">low</option>
                   <option value="medium">medium</option>
@@ -144,7 +152,7 @@ function Roles({ settings, onSaved }: { settings: ModelSettings; onSaved: (s: Mo
               </label>
               <label className="field">
                 <span>Max tokens</span>
-                <input className="input mono" inputMode="numeric" aria-label={`${ROLES[role].label} max tokens`} placeholder="call site's own" value={r.maxTokens ?? ""} onChange={(e) => update(role, { maxTokens: e.target.value.trim() ? Math.max(1, Number(e.target.value.replace(/\D/g, ""))) : null })} />
+                <input className="input mono" inputMode="numeric" aria-label={`${ROLES[role].label} max tokens`} placeholder="call site's own" disabled={!r} value={r?.maxTokens ?? ""} onChange={(e) => update(role, { maxTokens: e.target.value.trim() ? Math.max(1, Number(e.target.value.replace(/\D/g, ""))) : null })} />
               </label>
             </div>
           );
@@ -355,7 +363,8 @@ function ProviderForm({ base, onDone }: { base: ProviderView | null; onDone: (ch
     }
   };
 
-  const bad = (f: string) => (err?.field === f ? true : undefined);
+  // The server names nested fields by path: "models.0.id" is a fault in the models table.
+  const bad = (f: string) => (err?.field === f || err?.field?.startsWith(`${f}.`) ? true : undefined);
   return (
     <form
       className="provider"

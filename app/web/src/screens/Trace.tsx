@@ -88,7 +88,14 @@ function TraceView({ d, selected }: { d: TraceDetailResponse; selected: string |
   const t = d.summary;
   const tree = useMemo(() => buildTree(d.spans), [d.spans]);
   const [open, setOpen] = useState<Record<string, boolean>>({});
-  const isOpen = (s: SpanRecord) => open[s.spanId] ?? openByDefault(s);
+  // A span linked to from another screen shows: every row above it opens.
+  const aboveSelected = useMemo(() => {
+    const parentOf = new Map(d.spans.map((s) => [s.spanId, s.parentSpanId]));
+    const out = new Set<string>();
+    for (let p = selected ? parentOf.get(selected) : null; p && !out.has(p); p = parentOf.get(p)) out.add(p);
+    return out;
+  }, [d.spans, selected]);
+  const isOpen = (s: SpanRecord) => open[s.spanId] ?? (openByDefault(s) || aboveSelected.has(s.spanId));
   const t0 = Math.min(t.startedAt, ...d.spans.map((s) => s.startedAt));
   const t1 = Math.max(t0 + 1000, ...d.spans.map((s) => s.startedAt + s.durationMs));
   const total = t1 - t0;
@@ -371,16 +378,39 @@ function Ref({ span }: { span: SpanRecord }) {
   ) : null;
 }
 
+/**
+ * A model call's input as the capture stores it: a conversation `{ system: blocks, tools: tool
+ * definitions, messages }`, or a JSON call `{ system: string, prompt }`.
+ */
+interface CapturedPrompt {
+  system?: string | Array<{ text?: string }>;
+  tools?: Array<{ name?: string }>;
+  messages?: Array<{ role: string; content: string | Array<{ type?: string; text?: string }> }>;
+  prompt?: string;
+}
+
 function Prompt({ value, bytes }: { value: unknown; bytes: string | null }) {
-  const v = value as { system?: string; tools?: string[]; messages?: Array<{ role: string; content: unknown }> } | null;
-  if (!v || !Array.isArray(v.messages)) return <JsonView value={value} label="Prompt" />;
+  const v = value as CapturedPrompt | null;
+  const messages = v && (Array.isArray(v.messages) ? v.messages : typeof v.prompt === "string" ? [{ role: "user", content: v.prompt }] : null);
+  if (!v || !messages) return <JsonView value={value} label="Prompt" />;
+  const system = typeof v.system === "string" ? v.system : (v.system ?? []).map((b) => b.text ?? "").join("\n\n");
+  const tools = (v.tools ?? []).map((t) => t.name).filter(Boolean);
   return (
     <div aria-label="Prompt">
       <dl className="kv" style={{ marginBottom: 10 }}>
         <dt>System</dt>
-        <dd className="mono">{v.system}</dd>
+        <dd>
+          {system ? (
+            <details>
+              <summary className="mono">{num(system.length)} characters</summary>
+              <pre className="json">{system}</pre>
+            </details>
+          ) : (
+            <span className="muted">none</span>
+          )}
+        </dd>
         <dt>Tools</dt>
-        <dd className="mono">{v.tools?.length ? v.tools.join(", ") : "none"}</dd>
+        <dd className="mono">{tools.length ? tools.join(", ") : "none"}</dd>
         {bytes ? (
           <>
             <dt>Size</dt>
@@ -388,10 +418,18 @@ function Prompt({ value, bytes }: { value: unknown; bytes: string | null }) {
           </>
         ) : null}
       </dl>
-      {v.messages.map((m, i) => (
+      {messages.map((m, i) => (
         <div className="msg" key={i}>
           <div className="role">{m.role}</div>
-          {typeof m.content === "string" ? <div style={{ whiteSpace: "pre-wrap" }}>{m.content}</div> : <JsonView value={m.content} />}
+          {(typeof m.content === "string" ? [{ type: "text", text: m.content }] : m.content).map((block, j) =>
+            block.type === "text" && typeof block.text === "string" ? (
+              <div key={j} style={{ whiteSpace: "pre-wrap" }}>
+                {block.text}
+              </div>
+            ) : (
+              <JsonView key={j} value={block} />
+            ),
+          )}
         </div>
       ))}
     </div>

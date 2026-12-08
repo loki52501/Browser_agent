@@ -17,6 +17,7 @@
     "vapi:sync": "tsx scripts/vapi-sync.ts",
     "monitor:report": "tsx scripts/monitor-report.ts",
     "seed:monitor": "tsx scripts/seed-monitor.ts",
+    "monitor:live": "tsx scripts/monitor-live.ts",
     "build:web": "npm --prefix web ci --no-audit --no-fund && npm --prefix web run build"
   },
   "dependencies": {

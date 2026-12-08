@@ -81,7 +81,7 @@ function validate(input: ProviderInput): void {
     const u = new URL(input.baseUrl);
     if (u.protocol !== "http:" && u.protocol !== "https:") throw new Error();
   } catch {
-    throw new ApiFailure("The base URL must start with http:// or https://", 400, "baseUrl");
+    throw new ApiFailure("baseUrl: must be an http(s) URL", 400, "baseUrl");
   }
   const ids = new Set<string>();
   for (const m of input.models) {
@@ -151,16 +151,16 @@ export function createMockSettings() {
       const p = state.providers.find((x) => x.id === id);
       if (!p) throw new ApiFailure("No such provider.", 404);
       await new Promise((r) => setTimeout(r, 450));
-      if (!p.hasKey && !p.baseUrl.includes("127.0.0.1")) return { ok: false, model, ms: 210, error: "401 Unauthorized: no API key stored for this provider", reply: null };
+      if (!p.hasKey && !p.baseUrl.includes("127.0.0.1")) return { ok: false, model, ms: 210, error: `HTTP 401: {"error":{"message":"No API key provided"}}`, reply: null };
       return { ok: true, model, ms: 380 + Math.round(Math.random() * 400), error: null, reply: "pong" };
     },
     putRoles: async (roles: RoleAssignment[]) => {
-      for (const r of roles) {
+      roles.forEach((r, i) => {
         const m = findModel(r.providerId, r.model);
-        if (!m) throw new ApiFailure(`${r.model} is not a model of that provider.`, 400, r.role);
+        if (!m) throw new ApiFailure(`${r.role}: ${r.model} is not a model of that provider.`, 400, `${i}.model`);
         const why = roleRefusal(r.role, m);
-        if (why) throw new ApiFailure(why, 400, r.role);
-      }
+        if (why) throw new ApiFailure(`${r.role}: ${why}`, 400, `${i}.model`);
+      });
       state = { ...state, roles: copy(roles), updatedAt: now() };
       return copy(state);
     },

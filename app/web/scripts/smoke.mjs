@@ -1,24 +1,38 @@
-// Browser smoke test of the built site on the mock data, in a headless Chromium of its own.
-// Usage: npm run build && node scripts/smoke.mjs [--shots] [--dark]
-// CHROME_PATH picks the browser; otherwise Playwright's own Chromium, then /usr/bin/chromium.
+// Browser smoke test of the built site, in a headless Chromium of its own.
+// Usage: VITE_DATA=mock npm run build && node scripts/smoke.mjs [--shots] [--dark]
+//   --live <base>          a live build served by the app's routers at <base> (see app/scripts/monitor-live.ts)
+//   --provider-url <url>   base URL of the provider the settings check adds and tests
+// CHROME_PATH picks the browser; otherwise /usr/bin/chromium, then Playwright's own Chromium.
 import { existsSync, mkdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 import { startServer } from "./serve.mjs";
 
+const option = (name) => {
+  const i = process.argv.indexOf(name);
+  return i > 0 ? process.argv[i + 1] : undefined;
+};
+const live = option("--live");
+const providerUrl = option("--provider-url") ?? "https://api.groq.com/openai/v1";
 const shots = process.argv.includes("--shots");
 const dark = process.argv.includes("--dark");
 const shotDir = fileURLToPath(new URL("../screenshots/", import.meta.url));
 const candidates = [process.env.CHROME_PATH, "/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome"].filter(Boolean);
 const executablePath = candidates.find((p) => existsSync(p));
 
-const server = await startServer(0);
-const base = `http://127.0.0.1:${server.address().port}`;
+const server = live ? null : await startServer(0);
+const base = live ?? `http://127.0.0.1:${server.address().port}`;
 const browser = await chromium.launch({ headless: true, executablePath });
 const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, colorScheme: dark ? "dark" : "light" });
 const errors = [];
 page.on("pageerror", (e) => errors.push(String(e)));
-page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
+// A failed request is recorded from its response, with its URL; a check that provokes one on purpose names it.
+let provoked = null;
+page.on("console", (m) => m.type() === "error" && !m.text().startsWith("Failed to load resource") && errors.push(m.text()));
+page.on("response", (r) => {
+  const what = `${r.status()} ${r.request().method()} ${new URL(r.url()).pathname}`;
+  if (r.status() >= 400 && what !== provoked) errors.push(what);
+});
 
 let failed = 0;
 async function check(name, fn) {
@@ -44,6 +58,8 @@ await check("Overview loads with the CATS strip, the layer map and numbers that 
   await page.locator(".layer-map .layer-col").nth(3).waitFor();
   const n = await page.locator("a.metric").count();
   if (n < 5) throw new Error(`only ${n} metrics link to traces`);
+  const sample = (await page.locator(".mock-flag").count()) > 0;
+  if (sample === Boolean(live)) throw new Error(live ? "this build reads the mock data, not the app's API" : "this build does not read the mock data");
   await shot("overview");
 });
 
@@ -136,16 +152,19 @@ await check("A provider can be added; a bad base URL is refused", async () => {
   await form.getByLabel("Name").fill("Groq");
   await form.getByLabel("Base URL").fill("api.groq.com/openai/v1");
   await form.getByLabel("Model id").fill("llama-4-scout");
+  provoked = "400 POST /settings/api/providers";
   await form.getByRole("button", { name: "Add provider" }).click();
-  await form.getByText("The base URL must start with").waitFor();
-  await form.getByLabel("Base URL").fill("https://api.groq.com/openai/v1");
+  await form.getByText("must be an http(s) URL").waitFor();
+  if ((await form.getByLabel("Base URL").getAttribute("aria-invalid")) !== "true") throw new Error("Base URL is not marked as the fault");
+  provoked = null;
+  await form.getByLabel("Base URL").fill(providerUrl);
   await form.getByRole("button", { name: "Add provider" }).click();
   await page.locator('[data-provider="groq"]').waitFor();
   await page.locator('[data-provider="groq"]').getByRole("button", { name: "Test connection" }).click();
-  await page.locator('[data-provider="groq"]').getByText(/^Failed: 401/).waitFor();
+  await page.locator('[data-provider="groq"]').getByText(/^Failed: HTTP 401/).waitFor();
 });
 
-await check("Empty and error states", async () => {
+if (!live) await check("Empty and error states (mock only)", async () => {
   await page.goto(`${base}/monitor?mock=empty`);
   await page.getByText(/No requests/).waitFor();
   await page.goto(`${base}/monitor/traces?mock=fail`);
@@ -164,6 +183,6 @@ await check("Every screen renders without a page error", async () => {
 });
 
 await browser.close();
-server.close();
+server?.close();
 console.log(failed ? `\n${failed} check(s) failed` : "\nall checks passed");
 process.exit(failed ? 1 : 0);

@@ -208,7 +208,13 @@ function buildTrace(r: Rng, start: number, codeVersion: string, settingsHash: st
     const loop = b.add("llm", "loop", t, loopDur, { parent: turnSpan, model: LEAD, status: loopFails ? "error" : "ok", error: loopFails ? "529 overloaded" : null, tokens: loopFails ? null : llmTokens(r, turn, true), attrs: { stopReason: "tool_use", effort: "low" } });
     if (!loopFails) {
       llmRows.push({ id: r.uuid(), turn, purpose: "loop", span: loop });
-      b.payload(loop, { messages: [{ role: "user", content: [{ type: "text", text: goal }] }] }, [{ type: "text", text: "Looking" }]);
+      // As the capture stores a lead call (shared system and tools put back): runner/checkpoint.ts's text first.
+      const input = {
+        system: [{ type: "text", text: "You are the lead agent. Work toward the owner's goal with the tools below." }],
+        tools: ["web_search", "observe", "act", "read_page", "run_helpers", "run_script", "seek", "send_message", "finish"].map((name) => ({ name, description: `The ${name} tool.`, input_schema: { type: "object" } })),
+        messages: [{ role: "user", content: [{ type: "text", text: `[Checkpoint]\nGoal: ${goal}\nCriteria: (none recorded yet)\nChecked: (none yet)` }] }],
+      };
+      b.payload(loop, input, [{ type: "text", text: "Looking" }]);
     }
     loop.ref = loopFails ? null : { table: "llm_calls", id: llmRows[llmRows.length - 1].id };
     t += loopDur;

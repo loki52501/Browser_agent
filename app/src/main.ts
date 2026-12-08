@@ -49,6 +49,7 @@ import { createSettingsRouter } from "./runner/settings/router";
 import { RoutingLlm } from "./runner/settings/routingLlm";
 import { ModelSettingsService } from "./runner/settings/service";
 import { TaskRunner } from "./runner/taskRunner";
+import { mountWebPages } from "./webPages";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = path.resolve(__dirname, "..");
@@ -448,19 +449,7 @@ async function main(): Promise<void> {
     panelApp.use("/monitor/api", monitor.router({ status: () => runner.status(), screenshotDir: path.resolve(APP_ROOT, config.screenshotDir) }));
     // Private port only: the settings API never goes on the public app below.
     panelApp.use("/settings/api", createSettingsRouter(modelSettings, (line) => console.warn(line)));
-    // CATScan (/monitor) and Settings (/settings): the app/web build, on this private port only.
-    // Their /api routes are not pages, so they fall through to the API routers.
-    const webDist = fileURLToPath(new URL("../web/dist", import.meta.url));
-    const webPages = /^\/(monitor|settings)(?!\/api(\/|$))(\/.*)?$/;
-    if (fs.existsSync(path.join(webDist, "index.html"))) {
-      panelApp.use("/monitor", express.static(webDist, { index: false, maxAge: "1h" }));
-      panelApp.get(webPages, (_req, res) => res.sendFile("index.html", { root: webDist }));
-    } else {
-      console.warn("[web] CATScan is not built, so /monitor and /settings show a notice. Run `npm run build:web` in app/, then restart.");
-      panelApp.get(webPages, (_req, res) => {
-        res.status(503).type("text/plain").send("CATScan is not built yet. Run `npm run build:web` in app/, then restart the app.\n");
-      });
-    }
+    mountWebPages(panelApp, (line) => console.warn(line));
     panelApp.use("/", createPanelRouter(runner));
     panelServer = await startHttpServer(panelApp, config.panelPort);
 

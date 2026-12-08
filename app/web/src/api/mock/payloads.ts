@@ -76,13 +76,13 @@ function llmPayload(s: SpanRecord, t: TraceSummary): { input: unknown; output: u
   const lead = s.name === "loop";
   const turn = Number(s.attrs.turn ?? 1);
   const next = r.pick(["web_search", "observe", "run_script", "run_helpers", "read_page", "act"]);
+  // The shape the capture stores (monitor/taps/llm.ts): system blocks, tool definitions, messages.
+  const tools = lead ? LEAD_TOOLS : s.name === "helper.turn" ? ["observe", "act", "read_page", "report"] : s.name === "seek.move" ? ["move", "found"] : [];
   const input = {
-    model: s.model,
-    purpose: s.name,
-    system: lead ? "sha256:3f9a1c…  lead system prompt, 14,210 characters, stored once" : `sha256:${s.spanId.slice(-6)}…  ${s.name} prompt, 4,380 characters, stored once`,
-    tools: lead ? LEAD_TOOLS : s.name === "helper.turn" ? ["observe", "act", "read_page", "report"] : s.name === "seek.move" ? ["move", "found"] : [],
+    system: [{ type: "text", text: lead ? "You are the lead agent. Work toward the owner's goal with the tools below, one step at a time." : `You run the ${s.name} step for the lead agent.` }],
+    tools: tools.map((name) => ({ name, description: `The ${name} tool.`, input_schema: { type: "object" } })),
     messages: [
-      { role: "user", content: `Goal: ${t.goal}\nCriteria:\n- ${["the answer names a place", "evidence from at least two sources"].join("\n- ")}\nChannel: ${t.channel}. Today is Monday, December 8, 2026.` },
+      { role: "user", content: [{ type: "text", text: `[Checkpoint]\nGoal: ${t.goal}\nCriteria:\n- ${["the answer names a place", "evidence from at least two sources"].join("\n- ")}\nChannel: ${t.channel}. Today is Monday, December 8, 2026.` }] },
       ...(turn > 1 ? [{ role: "assistant", content: [{ type: "tool_use", name: "web_search", input: { queries: [t.goal] } }] }, { role: "user", content: [{ type: "tool_result", content: "(3 results, 1,840 characters)" }] }] : []),
       ...(Number(s.attrs.images ?? 0) > 0 ? [{ role: "user", content: [{ type: "image", bytes: 184_220, mediaType: "image/png" }, { type: "text", text: "Screenshot of the current page." }] }] : []),
     ],
