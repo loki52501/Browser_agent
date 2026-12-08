@@ -135,6 +135,15 @@ export interface ToolsResponse {
   sites: Array<{ site: string; opens: number; open: Latency; read: Latency; botChecks: number; handoffs: number; blocks: number }>;
 }
 
+/** GET /monitor/api/tools/sites */
+export type ToolSitesResponse = Pick<ToolsResponse, "sites">;
+
+/** GET /monitor/api/gate: gate decisions by rule, and the approvals they asked for. */
+export type GateResponse = Pick<ToolsResponse, "gate" | "approvals">;
+
+/** GET /monitor/api/helpers: helpers by outcome, and seek. */
+export type HelpersResponse = Pick<ToolsResponse, "helpers" | "seek">;
+
 export interface ScriptRow {
   spanId: string;
   traceId: string;
@@ -183,6 +192,15 @@ export interface ChannelsResponse {
   /** Sankey-like paths: in-channel -> routing -> out-channels. */
   paths: Array<{ from: Channel; routing: string; to: Channel[]; count: number }>;
 }
+
+/** GET /monitor/api/channels/paths */
+export type ChannelPathsResponse = Pick<ChannelsResponse, "paths">;
+
+/**
+ * GET /monitor/api/export?what=traces|spans&format=csv|ndjson: one row per trace summary or span
+ * of the range (CSV: nested values as JSON). GET /monitor/api/screenshot?path=: a screenshot file
+ * from the screenshot folder, nothing outside it.
+ */
 
 /** GET /monitor/api/store */
 export interface StoreResponse {

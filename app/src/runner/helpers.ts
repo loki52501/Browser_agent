@@ -14,6 +14,7 @@ import type { Engine } from "../adapters/engine/Engine";
 import type { LlmAdapter, LlmContentBlock, LlmMessage, LlmToolDefinition } from "../adapters/llm/Llm";
 import { formatSearchResults, type WebTools } from "../adapters/web/parallel";
 import type { GateFacts, PageSignature, Snapshot, Step } from "../model/types";
+import { NOOP_TELEMETRY, type Telemetry } from "../monitor/Telemetry";
 import type { Gate } from "./Runner";
 import { isConsentDismissal } from "./consent";
 import type { MemoryGuard } from "./memoryGuard";
@@ -32,6 +33,8 @@ export interface HelperReport {
   ms: number;
   turns: number;
   urls: string[];
+  /** Why a blocked helper stopped, when it was the server and not the site. */
+  reason?: "memory";
 }
 
 export interface HelperRunInput {
@@ -66,6 +69,8 @@ export interface HelperRunnerDeps {
   maxTurns?: number;
   maxConcurrent?: number;
   tmpRoot?: string;
+  /** Each helper is a `helper` span (agent helper-N) holding its model calls, tools and gate checks. */
+  telemetry?: Telemetry;
 }
 
 const HELPER_SYSTEM = [
@@ -260,9 +265,25 @@ export class ParallelHelperRunner implements HelperRunner {
     this.tmpRoot = deps.tmpRoot ?? os.tmpdir();
   }
 
+  private get telemetry(): Telemetry {
+    return this.deps.telemetry ?? NOOP_TELEMETRY;
+  }
+
   async run(input: HelperRunInput): Promise<HelperReport[]> {
     const briefs = input.briefs.slice(0, this.maxConcurrent);
-    return Promise.all(briefs.map((b, i) => this.runOne(input, b, i + 1)));
+    return Promise.all(
+      briefs.map((b, i) =>
+        this.telemetry.span(
+          { kind: "helper", name: `helper ${i + 1}`, agent: `helper-${i + 1}`, attrs: { brief: b.brief, startUrl: b.startUrl ?? null } },
+          async (span) => {
+            const report = await this.runOne(input, b, i + 1);
+            span.set({ status: report.status, turns: report.turns, urls: report.urls.length, ...(report.reason ? { reason: report.reason } : {}) });
+            if (report.status !== "done") span.status(report.status === "failed" ? "error" : report.status);
+            return report;
+          },
+        ),
+      ),
+    );
   }
 
   private async runOne(input: HelperRunInput, brief: HelperBrief, n: number): Promise<HelperReport> {
@@ -271,12 +292,13 @@ export class ParallelHelperRunner implements HelperRunner {
     const urls = new Set<string>();
     let turns = 0;
     const progress = (line: string) => input.onProgress?.(`helper ${n}: ${line}`);
-    const finish = (status: HelperReport["status"], report: string): HelperReport => ({
+    const finish = (status: HelperReport["status"], report: string, reason?: "memory"): HelperReport => ({
       status,
       report,
       ms: Date.now() - started,
       turns,
       urls: [...urls],
+      ...(reason ? { reason } : {}),
     });
     const memory = this.deps.memory;
     const firstUrl = brief.startUrl && /^https?:\/\//i.test(brief.startUrl) ? brief.startUrl : "https://duckduckgo.com/";
@@ -284,7 +306,10 @@ export class ParallelHelperRunner implements HelperRunner {
     /** The helper's tab, opened on first use once memory admits it; null when it does not. */
     const openTab = async (): Promise<Engine | null> => {
       if (tab.engine) return tab.engine;
-      if (memory && !(await memory.admitTab(input.isCancelled))) return null;
+      const waitStart = Date.now();
+      const admitted = !memory || (await memory.admitTab(input.isCancelled));
+      if (memory) this.telemetry.event("memory_wait", { ms: Date.now() - waitStart, admitted });
+      if (!admitted) return null;
       tab.profileDir = fs.mkdtempSync(path.join(this.tmpRoot, `agent-helper-${id}-`));
       const engine = this.deps.makeEngine(`helper-${id}`, tab.profileDir, `task ${input.taskId.slice(0, 8)}`);
       tab.engine = engine;
@@ -310,7 +335,7 @@ export class ParallelHelperRunner implements HelperRunner {
       if (!reads && !(await openTab())) {
         if (input.isCancelled?.()) return finish("cancelled", "Cancelled by the lead.");
         progress(`not started: only ${memory?.freeMb()} MB of memory free`);
-        return finish("blocked", `Not started: the server is low on memory (${memory?.freeMb()} MB free). Run fewer helpers at once.`);
+        return finish("blocked", `Not started: the server is low on memory (${memory?.freeMb()} MB free). Run fewer helpers at once.`, "memory");
       }
       const messages: LlmMessage[] = [
         {
@@ -340,7 +365,7 @@ export class ParallelHelperRunner implements HelperRunner {
         // A helper that has only read holds no tab, so low memory does not stop it.
         if (tab.engine && memory?.isLow()) {
           progress(`stopped: only ${memory.freeMb()} MB of memory free`);
-          return finish("blocked", `Stopped early: the server ran low on memory.${lastText ? ` Last note: ${lastText}` : ""}`);
+          return finish("blocked", `Stopped early: the server ran low on memory.${lastText ? ` Last note: ${lastText}` : ""}`, "memory");
         }
         const left = this.budgetMs - (Date.now() - started);
         if (left <= 0) break;
@@ -356,6 +381,7 @@ export class ParallelHelperRunner implements HelperRunner {
         // Web search first: a helper without a starting link searches before it browses.
         const mustSearchFirst = !brief.startUrl && this.deps.webTools !== null && !searched;
         const res = await this.callWithOneRetry({
+          purpose: "helper.turn",
           model: this.deps.model,
           systemBlocks: [{ text: HELPER_SYSTEM, cache: true }],
           tools: lastTurn
@@ -382,7 +408,12 @@ export class ParallelHelperRunner implements HelperRunner {
             progress(`${status} after ${turns} turns`);
             return finish(status, report || "(empty report)");
           }
-          const out = await this.runTool(openTab, use.name, use.input, id, turns, urls, progress);
+          const out = await this.telemetry.span({ kind: "tool", name: use.name, attrs: { turn: turns } }, async (span) => {
+            const result = await this.runTool(openTab, use.name, use.input, id, turns, urls, progress);
+            if (result.isError) span.status("error");
+            span.payload({ input: use.input, output: result.content });
+            return result;
+          });
           results.push({ type: "tool_result", toolUseId: use.id, content: out.content, ...(out.isError ? { isError: true } : {}) });
         }
         messages.push({ role: "user", content: results });
@@ -455,6 +486,7 @@ export class ParallelHelperRunner implements HelperRunner {
             screenshotDir: this.deps.screenshotDir,
             shotPrefix: `helper-${id}-t${turn}`,
             gateCheck: (step) => this.check(engine, step),
+            telemetry: this.telemetry,
           },
           { goal: typeof args.goal === "string" ? args.goal : "", maxMoves: typeof args.maxMoves === "number" ? args.maxMoves : undefined },
         );
@@ -526,20 +558,28 @@ export class ParallelHelperRunner implements HelperRunner {
       // keys that do not submit what it has typed into anything but a search box.
       return null;
     }
-    let url = "";
-    try {
-      url = await engine.url();
-    } catch {
-      url = "";
-    }
-    const target = engine.probeTarget ? (await engine.probeTarget(step)).value : null;
-    const page = engine.probePage ? (await engine.probePage()).value : null;
-    const facts: GateFacts = { session: "helper", target, page };
-    const cls = this.deps.gate.classifyStep(step, signatureFor(url), url, facts);
-    if (cls.refused) return cls.reason;
-    // Owner rule: cookie/privacy/terms pop-ups may always be answered (no money in play).
-    if (cls.needsApproval && (await isConsentDismissal(engine, step))) return null;
-    if (cls.needsApproval) return `helpers only look things up (${cls.reason})`;
-    return null;
+    return this.telemetry.span({ kind: "gate", name: step.action, attrs: { session: "helper" } }, async (span) => {
+      let url = "";
+      try {
+        url = await engine.url();
+      } catch {
+        url = "";
+      }
+      const target = engine.probeTarget ? (await engine.probeTarget(step)).value : null;
+      const page = engine.probePage ? (await engine.probePage()).value : null;
+      const facts: GateFacts = { session: "helper", target, page };
+      const signature = signatureFor(url);
+      const cls = this.deps.gate.classifyStep(step, signature, url, facts);
+      // Owner rule: cookie/privacy/terms pop-ups may always be answered (no money in play).
+      const verdict = cls.refused
+        ? cls.reason
+        : cls.needsApproval && !(await isConsentDismissal(engine, step))
+          ? `helpers only look things up (${cls.reason})`
+          : null;
+      span.update({ site: signature.site || null });
+      span.set({ decision: verdict ? "refused" : "allowed", rule: cls.record?.rule ?? null, reason: cls.reason });
+      if (verdict) span.status("blocked", verdict);
+      return verdict;
+    });
   }
 }

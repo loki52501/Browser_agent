@@ -341,6 +341,7 @@ export async function verifyTaskCompletion(
   };
 
   const llmResponse = await llm.completeJson<CompletionVerdict>({
+    purpose: "completion_check",
     model: input.model,
     system: SECOND_OPINION_SYSTEM,
     prompt: `Claimed status: ${claim.status}\n${JSON.stringify(verificationPayload, null, 2)}`,

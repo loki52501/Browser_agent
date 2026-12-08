@@ -198,6 +198,20 @@ export interface TypeTextResult {
 /** Supported owner communication channels. */
 export type Channel = "terminal" | "telegram" | "phone" | "panel";
 
+/** What a channel may say about one inbound event it is timing (types and ids only, never text). */
+export interface ChannelEdge {
+  set(attrs: Record<string, string | number | boolean | null>): void;
+}
+
+/**
+ * Times one inbound event (a Telegram update, a phone webhook, a voice-assistant tool call) as a
+ * CATScan `channel.edge` span. main.ts passes it into the channels; without it nothing is timed.
+ */
+export type ChannelTap = <T>(edge: { channel: Channel; type: string }, fn: (edge: ChannelEdge) => Promise<T>) => Promise<T>;
+
+/** The tap a channel uses when none is given. */
+export const NO_CHANNEL_TAP: ChannelTap = (_edge, fn) => fn({ set: () => undefined });
+
 /** Full lifecycle states of a persisted task. */
 export type TaskStatus =
   | "queued"

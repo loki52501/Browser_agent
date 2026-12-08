@@ -189,6 +189,7 @@ async function gatherFacts(subject: string, deps: ComposeDeps): Promise<FactShee
   if (sources.length === 0) return { subject, entities: [] };
 
   const res = await deps.llm.completeJson<{ entities: NamedEntity[] }>({
+    purpose: "compose.entities",
     model: deps.checkModel,
     system: EXTRACT_SYSTEM,
     prompt: `Subject: ${subject}\n\n${sources.map((s) => `[${s.id}]\n${s.text}`).join("\n\n")}`,
@@ -238,6 +239,7 @@ async function draft(
       : []),
   ].join("\n");
   const res = await deps.llm.completeJson<{ text: string; corrections: NameCorrection[] }>({
+    purpose: "compose.write",
     model: deps.draftModel,
     system: DRAFT_SYSTEM,
     prompt,
@@ -262,6 +264,7 @@ async function checkDraft(
   const problems = nameProblems(req, facts, composed);
   if (problems.length > 0) return problems;
   const res = await deps.llm.completeJson<{ unsupported: Array<{ sentence: string; why: string }> }>({
+    purpose: "compose.check",
     model: deps.checkModel,
     system: FAITHFUL_SYSTEM,
     prompt: [

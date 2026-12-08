@@ -42,6 +42,7 @@ import type {
   ToolCallRecord,
   ToolName,
 } from "../types";
+import type { MetricPoint, SpanKind, SpanPayload, SpanRecord, TraceSummary } from "../telemetry";
 
 /** Input for idempotent message insertion. */
 export interface InsertMessageInput {
@@ -285,6 +286,54 @@ export interface UpdateSettingsPatch {
   retrievalWeights?: Partial<RetrievalWeights>;
 }
 
+/** One recorder flush: finished spans, their payloads (and shared prompt blobs), metric points. */
+export interface WriteTelemetryInput {
+  spans: SpanRecord[];
+  /** `createdAt` (epoch ms, default now) starts the payload's retention clock. */
+  payloads: Array<SpanPayload & { createdAt?: number }>;
+  /** Added to the row of the same name and minute. */
+  metrics: MetricPoint[];
+}
+
+/** Trace summaries started in [from, to), newest first, a page at a time. */
+export interface SummaryQuery {
+  from: number;
+  to: number;
+  status?: string;
+  channel?: string;
+  codeVersion?: string;
+  /** Words in the goal, any case. */
+  q?: string;
+  limit: number;
+  /** The `nextCursor` of the previous page. */
+  cursor?: string | null;
+}
+
+/** Spans started in [from, to), oldest first, at most `limit`. */
+export interface SpanQuery {
+  from: number;
+  to: number;
+  kinds?: SpanKind[];
+  limit: number;
+}
+
+/** Sizes and counts for the Store and System screens. */
+export interface TelemetryStats {
+  /** Every table of the app's schema, telemetry included. */
+  tables: Array<{ table: string; rows: number; bytes: number }>;
+  outboxPending: number;
+  /** Memory look-ups in the range: tokens packed into the prompt and items packed. */
+  retrievals: Array<{ totalTokens: number; packed: number }>;
+  telemetry: { spans: number; payloads: number; bytes: number; oldestSpan: number | null };
+}
+
+/** Rows older than these times are deleted; summaries are kept. */
+export interface TelemetryCutoffs {
+  spans: Date;
+  payloads: Date;
+  metrics: Date;
+}
+
 /** Persistence boundary wrapping all 18 Postgres tables. */
 export interface Store {
   /** Executes `fn` inside a single database transaction, rolling back on throw. */
@@ -496,5 +545,25 @@ export interface Store {
   settings: {
     get(): Promise<AppSettings>;
     update(patch: UpdateSettingsPatch): Promise<AppSettings>;
+  };
+
+  /** CATScan telemetry (migration 006). Read by the monitor only; the runner never reads it. */
+  telemetry: {
+    /** Idempotent: a span or payload already stored is left as it is (a shared blob is touched). */
+    write(input: WriteTelemetryInput): Promise<void>;
+    listSpans(traceId: string): Promise<SpanRecord[]>;
+    querySpans(query: SpanQuery): Promise<SpanRecord[]>;
+    stats(range: { from: number; to: number }): Promise<TelemetryStats>;
+    getSpan(spanId: string): Promise<SpanRecord | null>;
+    /** A span's payload, or a shared blob by its "sha256:" id. */
+    getPayload(id: string): Promise<SpanPayload | null>;
+    upsertSummary(summary: TraceSummary): Promise<void>;
+    getSummary(traceId: string): Promise<TraceSummary | null>;
+    listSummaries(query: SummaryQuery): Promise<{ items: TraceSummary[]; nextCursor: string | null }>;
+    /** Metric points with `from <= minute < to`, oldest first. */
+    listMetrics(range: { from: number; to: number }): Promise<MetricPoint[]>;
+    /** A task's approvals and hand-offs, for owner-wait time that survives a restart. */
+    taskWaits(taskId: string): Promise<{ approvals: ApprovalRecord[]; handoffs: HandoffRecord[] }>;
+    deleteBefore(cutoffs: TelemetryCutoffs): Promise<{ spans: number; payloads: number; metrics: number }>;
   };
 }

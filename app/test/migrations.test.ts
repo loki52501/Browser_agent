@@ -34,6 +34,9 @@ const EXPECTED_TABLES = [
   "auth_secrets",
 ] as const;
 
+/** CATScan telemetry (006): no foreign keys to the app's tables, deleted on their own schedule. */
+const TELEMETRY_TABLES = ["trace_spans", "trace_payloads", "trace_summaries", "monitor_metrics"] as const;
+
 const APPEND_ONLY_TABLES = [
   "llm_calls",
   "tool_calls",
@@ -124,11 +127,12 @@ describe("SQL migrations", () => {
       "003_auth_channels.sql",
       "004_scope_gate_facts.sql",
       "005_tool_call_parent.sql",
+      "006_telemetry.sql",
     ]);
     expect(DEFAULT_MIGRATIONS_DIR).toBe(MIGRATIONS_DIR);
   });
 
-  it("defines all 18 required tables across the three migrations", async () => {
+  it("defines the 18 app tables and the 4 telemetry tables", async () => {
     const files = await listMigrationFiles(MIGRATIONS_DIR);
     const contents = await Promise.all(
       files.map((file) => fs.readFile(path.join(MIGRATIONS_DIR, file), "utf8")),
@@ -142,10 +146,15 @@ describe("SQL migrations", () => {
       foundTables.push(match[1].toLowerCase());
     }
 
-    expect(foundTables).toHaveLength(18);
-    for (const table of EXPECTED_TABLES) {
+    expect(foundTables).toHaveLength(EXPECTED_TABLES.length + TELEMETRY_TABLES.length);
+    for (const table of [...EXPECTED_TABLES, ...TELEMETRY_TABLES]) {
       expect(foundTables).toContain(table);
     }
+  });
+
+  it("gives telemetry tables no foreign key, so a telemetry write never blocks a task write", async () => {
+    const sql = await fs.readFile(path.join(MIGRATIONS_DIR, "006_telemetry.sql"), "utf8");
+    expect(sql).not.toMatch(/\bREFERENCES\b/i);
   });
 
   it("uses TIMESTAMPTZ for all timestamp columns with no bare TIMESTAMP", async () => {
@@ -252,6 +261,7 @@ describe("migrator", () => {
       "003_auth_channels.sql",
       "004_scope_gate_facts.sql",
       "005_tool_call_parent.sql",
+      "006_telemetry.sql",
     ]);
     expect(mock.released).toBe(true);
 
@@ -261,8 +271,8 @@ describe("migrator", () => {
 
     const beginCount = sqlTexts.filter((s) => s === "BEGIN").length;
     const commitCount = sqlTexts.filter((s) => s === "COMMIT").length;
-    expect(beginCount).toBe(4);
-    expect(commitCount).toBe(4);
+    expect(beginCount).toBe(5);
+    expect(commitCount).toBe(5);
 
     const insertParams = mock.queries
       .filter((q) => q.sql.startsWith("INSERT INTO schema_migrations"))
@@ -272,6 +282,7 @@ describe("migrator", () => {
       "003_auth_channels.sql",
       "004_scope_gate_facts.sql",
       "005_tool_call_parent.sql",
+      "006_telemetry.sql",
     ]);
   });
 

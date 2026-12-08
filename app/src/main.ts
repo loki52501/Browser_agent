@@ -36,6 +36,7 @@ import { DefaultSignatureBuilder } from "./model/memory/signature";
 import { SkillManager } from "./model/memory/skills";
 import { runMigrations } from "./model/store/migrator";
 import { createPgStore } from "./model/store/pgStore";
+import { createMonitor, readCodeVersion } from "./monitor";
 import type { TaskEvent } from "./model/types";
 import { DeterministicGate } from "./runner/gate";
 import { detectVerificationGate, HandoffManager } from "./runner/handoff";
@@ -275,6 +276,24 @@ async function main(): Promise<void> {
     apiKey: config.anthropicApiKey!,
     model: config.plannerModel,
   });
+
+  // CATScan: every model, browser, web, store and channel call is recorded (MONITOR=off: none).
+  // The store is instrumented in place; the other adapters are wrapped where they are handed out.
+  const monitor = createMonitor({
+    env: process.env,
+    store,
+    codeVersion: readCodeVersion(APP_ROOT),
+    settings: () => ({
+      plannerModel: config.plannerModel,
+      helperModel: process.env.HELPER_MODEL?.trim() || "claude-haiku-5-5",
+      seekModel: process.env.SEEK_MODEL?.trim() || "claude-haiku-5-5",
+      settings,
+    }),
+    gauges: [{ name: "memory.floor_mb", read: () => config.memoryFloorMb }],
+  });
+  const tracedLlm = monitor.llm(llm);
+  const tracedEngine = monitor.engine(engine);
+  console.log(`CATScan monitoring: ${monitor.mode} (payloads ${monitor.config.payloads})`);
   const judge = new RuleJudge();
   const mail: MailAdapter =
     config.smtpHost && config.mailFrom
@@ -305,12 +324,12 @@ async function main(): Promise<void> {
   const retriever = new TwoStageRetriever(store);
   const episodes = new DefaultEpisodeWriter({
     store,
-    completer: llm,
+    completer: tracedLlm,
     model: config.plannerModel,
   });
   const learner = new PostTaskLearner({
     store,
-    completer: llm,
+    completer: tracedLlm,
     episodeWriter: episodes,
     model: config.plannerModel,
   });
@@ -328,7 +347,7 @@ async function main(): Promise<void> {
     readTunnelUrl() ??
     `http://127.0.0.1:${config.panelPort}`;
 
-  const webTools = webToolsFromEnv();
+  const webTools = monitor.web(webToolsFromEnv());
   // read_page never reads the app's own pages (the panel, the phone webhook, the public base URL).
   const readOwnHosts = () => {
     const hosts = [`:${config.panelPort}`, `:${config.vapiPort}`];
@@ -342,7 +361,7 @@ async function main(): Promise<void> {
   const memory = createMemoryGuard({ floorMb: config.memoryFloorMb, tabMb: config.memoryTabMb });
   watchMemory(memory);
   const helpers = new ParallelHelperRunner({
-    llm,
+    llm: tracedLlm,
     gate,
     webTools,
     readOwnHosts,
@@ -350,10 +369,11 @@ async function main(): Promise<void> {
     makeEngine: (session, profileDir, tabGroup) =>
       // With BROWSER_CDP: a tab of its own in the one shared browser (shared cookies, so a bot
       // check solved once helps every helper). Without: agent-browser's own Chromium per helper.
-      new AgentBrowserEngine({ allowedOrigin: "*", chromePath: "", profileDir, session, cdp: config.browserCdp, tabGroup }),
+      monitor.engine(new AgentBrowserEngine({ allowedOrigin: "*", chromePath: "", profileDir, session, cdp: config.browserCdp, tabGroup })),
     model: process.env.HELPER_MODEL?.trim() || "claude-haiku-5-5",
     seekModel: process.env.SEEK_MODEL?.trim() || "claude-haiku-5-5",
     screenshotDir: path.resolve(APP_ROOT, config.screenshotDir),
+    telemetry: monitor.telemetry,
   });
   console.log(`Web tools (Parallel): ${webTools ? "enabled" : "disabled (no PARALLEL_API_KEY)"}; helpers: up to 4 in parallel, each when a tab fits above ${config.memoryFloorMb} MB free (now ${memory.freeMb()} MB)`);
   console.log(
@@ -364,8 +384,8 @@ async function main(): Promise<void> {
 
   const runner = new TaskRunner({
     store,
-    engine,
-    llm,
+    engine: tracedEngine,
+    llm: tracedLlm,
     webTools,
     readOwnHosts,
     helpers,
@@ -386,6 +406,7 @@ async function main(): Promise<void> {
     telegramConfigured,
     scopeModel: config.plannerModel,
     log: (line) => console.warn(line),
+    telemetry: monitor.telemetry,
   });
 
   const unsubscribeLogs = runner.onEvent((event) => {
@@ -395,7 +416,7 @@ async function main(): Promise<void> {
     }
   });
 
-  const phoneCoordinator = new PhoneCallCoordinator({ store, runner, telegramConfigured });
+  const phoneCoordinator = new PhoneCallCoordinator({ store, runner, telegramConfigured, telemetry: monitor.telemetry });
 
   const approvalRouter = createApprovalRouter({ auth, store });
   const portalRouter = createPortalRouter({ handoffs, engine });
@@ -406,6 +427,8 @@ async function main(): Promise<void> {
     const panelApp = express();
     panelApp.use("/approve", approvalRouter);
     panelApp.use("/portal", portalRouter);
+    // CATScan's read API: the private panel port only, never the public phone app.
+    panelApp.use("/monitor/api", monitor.router({ status: () => runner.status(), screenshotDir: path.resolve(APP_ROOT, config.screenshotDir) }));
     panelApp.use("/", createPanelRouter(runner));
     panelServer = await startHttpServer(panelApp, config.panelPort);
 
@@ -418,6 +441,7 @@ async function main(): Promise<void> {
         createVapiRouter({
           secret: config.vapiWebhookSecret,
           runner: vapiRunner,
+          tap: monitor.channelTap,
           context: new PhoneContextService({
             listFacts: () => store.persona.listFacts(),
             setFact: async (key, value) => {
@@ -463,6 +487,7 @@ async function main(): Promise<void> {
 
   const outbox = new OutboxWorker({
     store,
+    telemetry: monitor.telemetry,
     onError: (err, row) => {
       const msg = err instanceof Error ? err.message : String(err);
       console.error(
@@ -501,6 +526,7 @@ async function main(): Promise<void> {
         api: telegramApi,
         ownerChatId: config.telegramChatId,
         runner,
+        tap: monitor.channelTap,
       })
     : undefined;
 
@@ -532,6 +558,7 @@ async function main(): Promise<void> {
     await vapiServer.close().catch(() => {});
     await panelServer.close().catch(() => {});
     await engine.stop().catch(() => {});
+    await monitor.stop().catch(() => {});
     await store.close?.().catch(() => {});
     process.exit(0);
   };
