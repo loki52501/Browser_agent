@@ -614,50 +614,58 @@ export interface AuthSecretRecord {
   updatedAt: string;
 }
 
+export const PAGE_TYPES = [
+  "results_list",
+  "item_page",
+  "cart",
+  "checkout",
+  "login",
+  "form",
+  "seat_map",
+  "article",
+  "error",
+  "other",
+] as const;
+
 /** Coarse classification of the current web page. */
-export type PageType =
-  | "results_list"
-  | "item_page"
-  | "cart"
-  | "checkout"
-  | "login"
-  | "form"
-  | "seat_map"
-  | "article"
-  | "error"
-  | "other";
+export type PageType = (typeof PAGE_TYPES)[number];
+
+export const TASK_PHASES = ["find", "compare", "fill", "pay", "verify"] as const;
 
 /** Current phase of the task workflow. */
-export type TaskPhase = "find" | "compare" | "fill" | "pay" | "verify";
+export type TaskPhase = (typeof TASK_PHASES)[number];
+
+export const SIGNATURE_TAGS = [
+  "cookie_banner",
+  "modal_open",
+  "login_form",
+  "payment_fields",
+  "duplicate_control_names",
+  "date_picker",
+  "pagination",
+  "endless_scroll",
+  "error_banner",
+  "last_step_failed",
+  "same_page_three_turns",
+  "captcha_present",
+  "otp_field",
+  "price_visible",
+  "cart_badge",
+  "out_of_stock",
+  "empty_results",
+  "form_validation_error",
+  "address_form",
+  "shipping_options",
+  "terms_checkbox",
+  "discount_code_field",
+  "external_redirect",
+  "dropdown_select",
+  "multi_step_wizard",
+  "confirmation_number",
+] as const;
 
 /** Deterministic boolean feature tags extracted from page snapshot and task state. */
-export type SignatureTag =
-  | "cookie_banner"
-  | "modal_open"
-  | "login_form"
-  | "payment_fields"
-  | "duplicate_control_names"
-  | "date_picker"
-  | "pagination"
-  | "endless_scroll"
-  | "error_banner"
-  | "last_step_failed"
-  | "same_page_three_turns"
-  | "captcha_present"
-  | "otp_field"
-  | "price_visible"
-  | "cart_badge"
-  | "out_of_stock"
-  | "empty_results"
-  | "form_validation_error"
-  | "address_form"
-  | "shipping_options"
-  | "terms_checkbox"
-  | "discount_code_field"
-  | "external_redirect"
-  | "dropdown_select"
-  | "multi_step_wizard"
-  | "confirmation_number";
+export type SignatureTag = (typeof SIGNATURE_TAGS)[number];
 
 /** Structured page and task signature used for deterministic memory retrieval. */
 export interface PageSignature {

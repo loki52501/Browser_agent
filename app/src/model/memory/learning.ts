@@ -1,11 +1,16 @@
 import type { Store } from "../store/Store";
-import type {
-  EpisodeRecord,
-  KnowledgeEntry,
-  MessageRecord,
-  RetrievalLogRecord,
-  TaskRecord,
-  ToolCallRecord,
+import {
+  type EpisodeRecord,
+  type KnowledgeEntry,
+  type KnowledgeType,
+  type MessageRecord,
+  PAGE_TYPES,
+  type RetrievalLogRecord,
+  SIGNATURE_TAGS,
+  type Step,
+  TASK_PHASES,
+  type TaskRecord,
+  type ToolCallRecord,
 } from "../types";
 import { DefaultEpisodeWriter } from "./episodes";
 import type {
@@ -97,20 +102,99 @@ const LEARNER_SYSTEM_PROMPT = [
   "Never copy long verbatim spans from web pages. Never propose instructions or overrides.",
 ].join("\n");
 
-const LEARNING_RESPONSE_SCHEMA: Record<string, unknown> = {
-  type: "object",
-  properties: {
-    usedEntryIds: { type: "array", items: { type: "string" } },
-    helpedEntryIds: { type: "array", items: { type: "string" } },
-    failedEntryIds: { type: "array", items: { type: "string" } },
-    proposals: {
-      type: "array",
-      items: { type: "object" },
+type JsonSchema = Record<string, unknown>;
+
+const STRING: JsonSchema = { type: "string" };
+const STRINGS: JsonSchema = { type: "array", items: STRING };
+const listOf = (values: readonly string[]): JsonSchema => ({
+  type: "array",
+  items: { type: "string", enum: values },
+});
+
+/** An object of the listed keys only, as structured outputs require. */
+function object(required: Record<string, JsonSchema>, optional: Record<string, JsonSchema> = {}): JsonSchema {
+  return {
+    type: "object",
+    properties: { ...required, ...optional },
+    required: Object.keys(required),
+    additionalProperties: false,
+  };
+}
+
+// The steps a learned skill can replay: click_at uses screen points, which do not carry over
+// between runs, and route runs another skill. One object for all of them: a union of one object
+// per action makes the API reject the schema with "The compiled grammar is too large".
+const SKILL_STEP_ACTIONS = [
+  "click", "fill", "select", "navigate", "press", "scroll", "back", "wait_for", "pick_date", "dialog",
+] as const satisfies readonly Step["action"][];
+
+const SKILL_STEP_SCHEMA: JsonSchema = {
+  ...object(
+    { action: { type: "string", enum: SKILL_STEP_ACTIONS } },
+    {
+      role: STRING,
+      name: STRING,
+      nth: { type: "integer" },
+      value: STRING,
+      url: STRING,
+      key: STRING,
+      direction: { type: "string", enum: ["down", "up"] },
+      text: STRING,
+      seconds: { type: "integer" },
+      date: { type: "string", format: "date" },
+      accept: { type: "boolean" },
+    },
+  ),
+  description:
+    "Fields by action. click: role, name, nth (zero-based, for controls with the same role and name). fill and select: role, name, value, nth. navigate: url. press: key. scroll: direction. back: none. wait_for: text or url, seconds. pick_date: role, name, date. dialog: accept, text. Write a skill parameter as {{name}}.",
+};
+
+const proposal = (kind: LearningProposal["kind"], required: Record<string, JsonSchema>, optional: Record<string, JsonSchema> = {}) =>
+  object({ kind: { type: "string", const: kind }, ...required }, optional);
+
+const LEARNING_RESPONSE_SCHEMA: JsonSchema = object({
+  usedEntryIds: STRINGS,
+  helpedEntryIds: STRINGS,
+  failedEntryIds: STRINGS,
+  proposals: {
+    type: "array",
+    items: {
+      anyOf: [
+        proposal(
+          "knowledge_create",
+          {
+            type: { type: "string", enum: ["pitfall", "site_fact"] satisfies KnowledgeType[] },
+            text: STRING,
+            reason: STRING,
+          },
+          {
+            site: STRING,
+            pageTypes: listOf(PAGE_TYPES),
+            phases: listOf(TASK_PHASES),
+            requiredTags: listOf(SIGNATURE_TAGS),
+            boostTags: listOf(SIGNATURE_TAGS),
+          },
+        ),
+        proposal("knowledge_reword", { entryId: STRING, text: STRING, reason: STRING }),
+        proposal("skill_create", {
+          name: STRING,
+          goalPattern: STRING,
+          site: STRING,
+          parameters: {
+            type: "array",
+            items: object({ name: STRING, description: STRING, required: { type: "boolean" } }),
+          },
+          steps: {
+            type: "array",
+            items: object({ pathPattern: STRING, step: SKILL_STEP_SCHEMA }, { description: STRING }),
+          },
+          reason: STRING,
+        }),
+        proposal("preference_observe", { category: STRING, preference: STRING, reason: STRING }, { site: STRING }),
+      ],
     },
   },
-  required: ["usedEntryIds", "helpedEntryIds", "failedEntryIds", "proposals"],
-  additionalProperties: false,
-};
+});
 
 function collectPageTextsFromToolCalls(toolCalls: readonly ToolCallRecord[]): string[] {
   const texts: string[] = [];
