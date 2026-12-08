@@ -13,3 +13,4 @@ export {
 } from "./llm";
 export { FakeMail, type SentMailRecord } from "./mail";
 export { FakeStore, type FakeStoreState } from "./store";
+export { FakeWebTools, type FakeWebToolsOptions } from "./web";

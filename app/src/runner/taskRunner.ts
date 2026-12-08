@@ -93,6 +93,7 @@ import { classifyScope } from "./scope";
 import { formatDecision, formatSearchResults, type DecisionQuestion, type WebTools } from "../adapters/web/parallel";
 import type { HelperRunner } from "./helpers";
 import { MAX_HELPER_ROUNDS, orchestratorRoundNote, previousTaskContext, toolsForTurn } from "./orchestration";
+import { readPages } from "./readPage";
 import { RUNNER_TOOLS } from "./tools";
 import { seek } from "./seek";
 import { COMPOSE_MIN_FILL_CHARS, composedApprovalNote, composeOwnerText, uncomposedLongFill } from "./compose";
@@ -308,6 +309,8 @@ export interface TaskRunnerDeps {
   webTools?: WebTools | null;
   /** Parallel helper agents. Without it, run_helpers returns an error. */
   helpers?: HelperRunner | null;
+  /** The app's own hosts, which read_page refuses: "host", "host:port" or ":port". */
+  readOwnHosts?: () => readonly string[];
 }
 
 interface WaiterEntry<T> {
@@ -645,6 +648,7 @@ export class TaskRunner implements Runner {
   private readonly now: () => Date;
   private readonly scopeModel?: string;
   private readonly webTools: WebTools | null;
+  private readonly readOwnHosts: () => readonly string[];
   private readonly helpers: HelperRunner | null;
   private readonly log: (line: string) => void;
 
@@ -696,6 +700,7 @@ export class TaskRunner implements Runner {
     this.now = deps.now ?? (() => new Date());
     this.scopeModel = deps.scopeModel;
     this.webTools = deps.webTools ?? null;
+    this.readOwnHosts = deps.readOwnHosts ?? (() => []);
     this.helpers = deps.helpers ?? null;
     this.log = deps.log ?? (() => undefined);
   }
@@ -2276,7 +2281,8 @@ export class TaskRunner implements Runner {
           canonical === "run_helpers" ||
           canonical === "send_message" ||
           canonical === "seek" ||
-          canonical === "run_script"
+          canonical === "run_script" ||
+          canonical === "read_page"
         ) {
           anyBrowserProgress = true;
         }
@@ -2408,6 +2414,8 @@ export class TaskRunner implements Runner {
       case "web_search":
       case "web_decide":
         return this.handleWebTool(task, turn, llmCallId, toolCallId, toolUse.name, args, startMs, script);
+      case "read_page":
+        return this.handleReadPageTool(task, turn, llmCallId, toolCallId, args, startMs, script);
       case "run_helpers":
         return this.handleRunHelpersTool(task, control, turn, llmCallId, toolCallId, args, startMs);
       case "send_message":
@@ -3837,6 +3845,39 @@ export class TaskRunner implements Runner {
     } catch (err) {
       return record(`${toolName} failed: ${errorText(err)}`, { error: "web_tool_failed" }, true);
     }
+  }
+
+  /** read_page: pages read through Parallel Extract, no browser tab; refused URLs never reach the API. */
+  private async handleReadPageTool(
+    task: TaskRecord,
+    turn: number,
+    llmCallId: string,
+    toolCallId: string,
+    args: Record<string, unknown>,
+    startMs: number,
+    script: ScriptCall | null = null
+  ): Promise<ToolRunResult> {
+    const webTools = this.webTools;
+    const extract: Parameters<typeof readPages>[0] = webTools
+      ? (input) => webTools.extract(input)
+      : async () => {
+          throw new Error("web tools are not configured (no PARALLEL_API_KEY)");
+        };
+    const out = await readPages(extract, args, this.readOwnHosts());
+    await this.store.toolCalls.append({
+      id: toolCallId,
+      taskId: task.id,
+      llmCallId,
+      turn,
+      toolName: "read_page",
+      args: out.savedArgs,
+      resultText: out.text,
+      resultJson: out.json,
+      isError: out.isError,
+      durationMs: Date.now() - startMs,
+      parentToolCallId: script?.parentToolCallId,
+    });
+    return { isError: out.isError, terminated: false, cancelled: false };
   }
 
   /**
