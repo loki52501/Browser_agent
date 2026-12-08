@@ -14,6 +14,7 @@
     "memory": "tsx scripts/memory-tool.ts",
     "eval:memory": "tsx scripts/eval-memory.ts",
     "smoke": "tsx scripts/smoke.ts",
+    "probe:lead": "tsx scripts/lead-probe.ts",
     "vapi:sync": "tsx scripts/vapi-sync.ts",
     "monitor:report": "tsx scripts/monitor-report.ts",
     "seed:monitor": "tsx scripts/seed-monitor.ts",
