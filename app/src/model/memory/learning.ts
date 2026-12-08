@@ -345,6 +345,7 @@ export class PostTaskLearner implements Learner {
     ).filter((entry): entry is KnowledgeEntry => entry !== null);
 
     const response = await this.completer.completeJson<LearnerModelOutput>({
+      purpose: "learning",
       model: this.model,
       system: LEARNER_SYSTEM_PROMPT,
       prompt: formatLearnerPrompt(

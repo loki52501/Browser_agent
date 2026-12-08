@@ -356,6 +356,7 @@ export class ParallelHelperRunner implements HelperRunner {
         // Web search first: a helper without a starting link searches before it browses.
         const mustSearchFirst = !brief.startUrl && this.deps.webTools !== null && !searched;
         const res = await this.callWithOneRetry({
+          purpose: "helper.turn",
           model: this.deps.model,
           systemBlocks: [{ text: HELPER_SYSTEM, cache: true }],
           tools: lastTurn

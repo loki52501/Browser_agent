@@ -348,6 +348,7 @@ export class DefaultEpisodeWriter implements EpisodeWriter {
     if (this.completer) {
       try {
         const res = await this.completer.completeJson<TaskEpisodeSummaryPayload>({
+          purpose: "episode.task",
           model: this.model,
           system: TASK_EPISODE_SYSTEM,
           prompt: formatTaskPrompt(task, sites, messages, toolCalls),
@@ -443,6 +444,7 @@ export class DefaultEpisodeWriter implements EpisodeWriter {
       try {
         const res =
           await this.completer.completeJson<ConversationEpisodeSummaryPayload>({
+            purpose: "episode.conversation",
             model: this.model,
             system: CONVERSATION_EPISODE_SYSTEM,
             prompt: formatConversationPrompt(

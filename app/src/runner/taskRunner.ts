@@ -2137,6 +2137,7 @@ export class TaskRunner implements Runner {
       });
 
       const llmResp = await this.llm.call({
+        purpose: "loop",
         systemBlocks: context.systemBlocks,
         tools: context.tools,
         messages: context.messages,

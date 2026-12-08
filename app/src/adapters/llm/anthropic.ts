@@ -266,6 +266,7 @@ export class AnthropicLlm implements LlmAdapter {
 
     return {
       data,
+      stopReason: response.stop_reason ?? "end_turn",
       usage: toUsage(response.usage),
       durationMs,
       model: response.model ?? model,

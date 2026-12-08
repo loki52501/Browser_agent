@@ -135,6 +135,7 @@ export async function seek(deps: SeekDeps, input: SeekInput): Promise<SeekResult
     let use: { name: string; input: Record<string, unknown> } | undefined;
     try {
       const res = await deps.llm.call({
+        purpose: "seek.move",
         model: deps.model,
         systemBlocks: [{ text: SEEK_SYSTEM, cache: true }],
         tools: SEEK_TOOLS,
