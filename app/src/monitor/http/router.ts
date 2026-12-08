@@ -7,9 +7,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import express from "express";
-import type { RoleAssignment } from "../../model/providers";
-import type { Store } from "../../model/store/Store";
-import type { SpanKind, SpanPayload, SpanRecord, TraceSummary } from "../../model/telemetry";
+import { MODEL_ROLES, type RoleAssignment } from "../../model/providers";
+import type { Store, SummaryQuery } from "../../model/store/Store";
+import type { SpanKind, SpanLayer, SpanPayload, SpanRecord, TraceSummary } from "../../model/telemetry";
 import * as agg from "../aggregate";
 import type {
   ChannelPathsResponse,
@@ -23,6 +23,7 @@ import type {
   SystemResponse,
   ToolSitesResponse,
   TraceDetailResponse,
+  TraceSortKey,
   TracesResponse,
 } from "../api";
 import type { LiveHub } from "../liveHub";
@@ -66,6 +67,56 @@ function num(value: unknown, name: string): number | undefined {
   return n;
 }
 
+/** A query value from a closed set; anything else is refused. */
+function oneOf<T extends string>(value: unknown, name: string, allowed: readonly T[]): T | undefined {
+  const s = str(value);
+  if (s === undefined) return undefined;
+  if (!(allowed as readonly string[]).includes(s)) throw new BadRequest(`${name} is one of ${allowed.join(", ")}`);
+  return s as T;
+}
+
+const SORT_KEYS = Object.keys({
+  startedAt: 0, wallMs: 0, answerMs: 0, costUsd: 0, turns: 0, llmCalls: 0, toolCalls: 0, ownerWaitMs: 0,
+} satisfies Record<TraceSortKey, 0>) as TraceSortKey[];
+const LAYERS = Object.keys({ channel: 0, ai: 0, tools: 0, store: 0, owner: 0, runner: 0 } satisfies Record<SpanLayer, 0>) as SpanLayer[];
+const GATE_DECISIONS = Object.keys({ allowed: 0, approval: 0, refused: 0 } satisfies Record<agg.GateDecision, 0>) as agg.GateDecision[];
+
+type SummaryFilter = Pick<SummaryQuery, "status" | "channel" | "codeVersion" | "settingsHash" | "q">;
+
+/** GET /traces parsed: what the store answers, what the spans answer, and the order. */
+interface TraceListQuery {
+  summary: SummaryFilter;
+  spans: agg.TraceSpanFilter;
+  scripts?: "with" | "without";
+  sort: TraceSortKey;
+  order: "asc" | "desc";
+}
+
+function traceQueryOf(req: express.Request): TraceListQuery {
+  const q = req.query;
+  return {
+    summary: { status: str(q.status), channel: str(q.channel), codeVersion: str(q.codeVersion), settingsHash: str(q.settingsHash), q: str(q.q) },
+    spans: {
+      tool: str(q.tool),
+      site: str(q.site),
+      model: str(q.model),
+      role: oneOf(q.role, "role", MODEL_ROLES),
+      gate: oneOf(q.gate, "gate", GATE_DECISIONS),
+      errorsIn: oneOf(q.errorsIn, "errorsIn", LAYERS),
+    },
+    scripts: oneOf(q.scripts, "scripts", ["with", "without"] as const),
+    sort: oneOf(q.sort, "sort", SORT_KEYS) ?? "startedAt",
+    order: oneOf(q.order, "order", ["asc", "desc"] as const) ?? "desc",
+  };
+}
+
+const noSpanFilter = (query: TraceListQuery) => Object.values(query.spans).every((v) => v === undefined);
+
+/** The store pages this query itself: only summary columns, newest first. */
+function storeAnswers(query: TraceListQuery): boolean {
+  return noSpanFilter(query) && !query.scripts && query.sort === "startedAt" && query.order === "desc";
+}
+
 function cursorOf(cursor: string | undefined): { at: number; id: string } | null {
   if (!cursor) return null;
   const i = cursor.indexOf("~");
@@ -88,14 +139,25 @@ export function createMonitorRouter(deps: MonitorApiDeps): express.Router {
   const limitOf = (req: express.Request, fallback = 50): number => Math.min(500, Math.max(1, Math.floor(num(req.query.limit, "limit") ?? fallback)));
 
   const spansIn = async (range: Range, kinds?: SpanKind[]) => store.telemetry.querySpans({ ...range, kinds, limit: SPAN_CAP });
-  const summariesIn = async (range: Range, filter: { status?: string; channel?: string; codeVersion?: string; q?: string } = {}) =>
+  const summariesIn = async (range: Range, filter: SummaryFilter = {}) =>
     (await store.telemetry.listSummaries({ ...range, ...filter, limit: SUMMARY_CAP })).items;
-  const traceFilter = (req: express.Request) => ({
-    status: str(req.query.status),
-    channel: str(req.query.channel),
-    codeVersion: str(req.query.codeVersion),
-    q: str(req.query.q),
-  });
+
+  /** Every trace of the range that passes the query's filters, newest first. */
+  const tracesMatching = async (range: Range, query: TraceListQuery): Promise<TraceSummary[]> => {
+    const summaries = (await summariesIn(range, query.summary)).filter(
+      (s) => !query.scripts || (query.scripts === "with" ? s.scripts > 0 : s.scripts === 0),
+    );
+    if (noSpanFilter(query) || summaries.length === 0) return summaries;
+    // A trace's spans run until it ends, which can be after the range: read up to the last end.
+    const to = summaries.reduce((end, s) => Math.max(end, (s.endedAt ?? now()) + 1), range.to);
+    const byTrace = new Map<string, SpanRecord[]>();
+    for (const span of await store.telemetry.querySpans({ from: range.from, to, limit: SPAN_CAP })) {
+      const list = byTrace.get(span.traceId);
+      if (list) list.push(span);
+      else byTrace.set(span.traceId, [span]);
+    }
+    return summaries.filter((s) => agg.traceHasSpans(byTrace.get(s.traceId) ?? [], query.spans));
+  };
 
   const get = (route: string, handler: Handler) =>
     router.get(route, (req, res, next) => {
@@ -112,11 +174,17 @@ export function createMonitorRouter(deps: MonitorApiDeps): express.Router {
 
   get("/traces", async (req): Promise<TracesResponse> => {
     const range = rangeOf(req);
-    const filter = traceFilter(req);
-    const page = await store.telemetry.listSummaries({ ...range, ...filter, limit: limitOf(req), cursor: str(req.query.cursor) ?? null });
-    const groupBy = str(req.query.groupBy);
-    if (groupBy !== undefined && groupBy !== "codeVersion" && groupBy !== "settingsHash") throw new BadRequest("groupBy is codeVersion or settingsHash");
-    return groupBy ? { ...page, groups: agg.traceGroups(await summariesIn(range, filter), groupBy) } : page;
+    const query = traceQueryOf(req);
+    const groupBy = oneOf(req.query.groupBy, "groupBy", ["codeVersion", "settingsHash"] as const);
+    const limit = limitOf(req);
+    const cursor = str(req.query.cursor);
+    if (storeAnswers(query)) {
+      const page = await store.telemetry.listSummaries({ ...range, ...query.summary, limit, cursor: cursor ?? null });
+      return groupBy ? { ...page, groups: agg.traceGroups(await summariesIn(range, query.summary), groupBy) } : page;
+    }
+    const matching = await tracesMatching(range, query);
+    const page = agg.pageTraces(matching, query.sort, query.order, cursorOf(cursor), limit);
+    return groupBy ? { ...page, groups: agg.traceGroups(matching, groupBy) } : page;
   });
 
   get("/traces/:id", async (req): Promise<TraceDetailResponse> => {
@@ -223,7 +291,7 @@ export function createMonitorRouter(deps: MonitorApiDeps): express.Router {
     if (what !== "traces" && what !== "spans") throw new BadRequest("what is traces or spans");
     if (format !== "csv" && format !== "ndjson") throw new BadRequest("format is csv or ndjson");
     const rows: Array<Record<string, unknown>> =
-      what === "traces" ? (await summariesIn(range, traceFilter(req))).map(flatSummary) : (await spansIn(range)).map(flatSpan);
+      what === "traces" ? (await tracesMatching(range, traceQueryOf(req))).map(flatSummary) : (await spansIn(range)).map(flatSpan);
     const name = `catscan-${what}-${new Date(range.from).toISOString().slice(0, 10)}.${format === "csv" ? "csv" : "ndjson"}`;
     res.set("Content-Disposition", `attachment; filename="${name}"`);
     if (format === "ndjson") {

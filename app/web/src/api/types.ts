@@ -33,41 +33,9 @@ import type {
   SystemResponse,
   ToolsResponse,
   TraceDetailResponse,
+  TraceQuery,
   TracesResponse,
 } from "../../../src/monitor/api";
-
-/**
- * Query of GET /monitor/api/traces. `status`, `channel`, `q`, `codeVersion` and `groupBy` are in
- * the api.ts contract; the rest let every number on the other screens open its traces.
- */
-export interface TraceQuery extends Range {
-  status?: string;
-  channel?: string;
-  q?: string;
-  codeVersion?: string;
-  settingsHash?: string;
-  groupBy?: "codeVersion" | "settingsHash";
-  /** Traces with a span of this tool name. */
-  tool?: string;
-  /** Traces with a span on this hostname. */
-  site?: string;
-  /** Traces with a model call on this model id. */
-  model?: string;
-  /** Traces with a model call for this role (orchestrator, helper, ...). */
-  role?: string;
-  /** Traces with a gate decision of this kind: allowed, approval, refused. */
-  gate?: string;
-  /** "with" or "without" a run_script. */
-  scripts?: "with" | "without";
-  /** Traces with a span of this layer that failed. */
-  errorsIn?: string;
-  sort?: TraceSortKey;
-  order?: "asc" | "desc";
-  cursor?: string;
-  limit?: number;
-}
-
-export type TraceSortKey = "startedAt" | "wallMs" | "answerMs" | "costUsd" | "turns" | "llmCalls" | "toolCalls" | "ownerWaitMs";
 
 export interface ScriptQuery extends Range {
   outcome?: string;

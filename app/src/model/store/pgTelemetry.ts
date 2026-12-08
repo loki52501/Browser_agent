@@ -294,6 +294,7 @@ export function createPgTelemetry(
       if (q.status) add("status = ?", q.status);
       if (q.channel) add("channel = ?", q.channel);
       if (q.codeVersion) add("code_version = ?", q.codeVersion);
+      if (q.settingsHash) add("settings_hash = ?", q.settingsHash);
       if (q.q) add("summary->>'goal' ILIKE ?", `%${q.q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`);
       const cursor = decodeCursor(q.cursor);
       if (cursor) {

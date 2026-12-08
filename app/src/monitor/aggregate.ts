@@ -2,9 +2,9 @@
  * The numbers behind each CATScan screen, computed from spans, trace summaries and metric points
  * of a time range. Pure functions: the router reads the store and hands the rows in.
  */
-import { ROLE_OF_PURPOSE, type RoleAssignment } from "../model/providers";
+import { ROLE_OF_PURPOSE, type ModelRole, type RoleAssignment } from "../model/providers";
 import type { TelemetryStats } from "../model/store/Store";
-import { SPAN_KINDS, type LayerTimes, type MetricPoint, type SpanRecord, type SpanTokens, type TraceSummary } from "../model/telemetry";
+import { SPAN_KINDS, type LayerTimes, type MetricPoint, type SpanLayer, type SpanRecord, type SpanTokens, type TraceSummary } from "../model/telemetry";
 import type { Channel } from "../model/types";
 import type {
   Bucket,
@@ -14,10 +14,12 @@ import type {
   ModelRow,
   ModelsResponse,
   OverviewResponse,
+  Page,
   Range,
   StoreResponse,
   SystemResponse,
   ToolsResponse,
+  TraceSortKey,
   TracesResponse,
 } from "./api";
 
@@ -55,6 +57,61 @@ function countBy<T>(items: T[], key: (item: T) => string | null | undefined): Re
 
 export function roleOf(span: SpanRecord): string {
   return ROLE_OF_PURPOSE[span.name] ?? span.name;
+}
+
+export type GateDecision = ToolsResponse["gate"][number]["decision"];
+
+function decisionOf(span: SpanRecord): GateDecision {
+  return span.attrs.decision === "refused" ? "refused" : span.attrs.decision === "approval" ? "approval" : "allowed";
+}
+
+/** Filters of the Traces list that a trace's spans answer. */
+export interface TraceSpanFilter {
+  tool?: string;
+  site?: string;
+  model?: string;
+  role?: ModelRole;
+  gate?: GateDecision;
+  errorsIn?: SpanLayer;
+}
+
+/** Does one trace's spans hold everything the filter asks for? Model and role must be on the same call. */
+export function traceHasSpans(spans: SpanRecord[], f: TraceSpanFilter): boolean {
+  const call = (s: SpanRecord) => s.kind === "llm" && (!f.model || s.model === f.model) && (!f.role || roleOf(s) === f.role);
+  return (
+    (!f.tool || spans.some((s) => (s.kind === "tool" && s.name === f.tool) || (f.tool === "run_script" && s.kind === "script"))) &&
+    (!f.site || spans.some((s) => s.site === f.site)) &&
+    (!(f.model || f.role) || spans.some(call)) &&
+    (!f.gate || spans.some((s) => s.kind === "gate" && decisionOf(s) === f.gate)) &&
+    (!f.errorsIn || spans.some((s) => s.layer === f.errorsIn && s.status === "error"))
+  );
+}
+
+/** Where a trace sits in a sorted list: its sort value (a null answer counts as -1), then its id. */
+function sortPosition(t: TraceSummary, key: TraceSortKey): { at: number; id: string } {
+  return { at: t[key] ?? -1, id: t.traceId };
+}
+
+/**
+ * One page of `traces` sorted by `key`, after `cursor` (the `at~id` of the last row of the previous
+ * page). The cursor is a position, not an offset, so a trace added meanwhile does not shift pages.
+ */
+export function pageTraces(
+  traces: TraceSummary[],
+  key: TraceSortKey,
+  order: "asc" | "desc",
+  cursor: { at: number; id: string } | null,
+  limit: number,
+): Page<TraceSummary> {
+  const dir = order === "asc" ? 1 : -1;
+  const compare = (a: { at: number; id: string }, b: { at: number; id: string }) =>
+    dir * (a.at - b.at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const sorted = [...traces].sort((a, b) => compare(sortPosition(a, key), sortPosition(b, key)));
+  const after = cursor ? sorted.filter((t) => compare(sortPosition(t, key), cursor) > 0) : sorted;
+  const items = after.slice(0, limit);
+  const last = items[items.length - 1];
+  const end = last && sortPosition(last, key);
+  return { items, nextCursor: after.length > limit && end ? `${end.at}~${end.id}` : null };
 }
 
 function tokensOf(spans: SpanRecord[]): SpanTokens {
@@ -210,8 +267,6 @@ export function models(spans: SpanRecord[]): ModelsResponse {
 export function tools(spans: SpanRecord[]): ToolsResponse {
   const toolSpans = spans.filter((s) => s.kind === "tool");
   const toolSelf = sum(toolSpans.map((s) => s.selfMs));
-  const decisionOf = (s: SpanRecord): "allowed" | "approval" | "refused" =>
-    s.attrs.decision === "refused" ? "refused" : s.attrs.decision === "approval" ? "approval" : "allowed";
   const gates = spans.filter((s) => s.kind === "gate");
   const approvals = spans.filter((s) => s.kind === "wait" && s.name === "approval");
   const helpers = spans.filter((s) => s.kind === "helper");

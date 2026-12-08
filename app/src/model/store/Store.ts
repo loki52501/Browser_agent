@@ -321,6 +321,7 @@ export interface SummaryQuery {
   status?: string;
   channel?: string;
   codeVersion?: string;
+  settingsHash?: string;
   /** Words in the goal, any case. */
   q?: string;
   limit: number;

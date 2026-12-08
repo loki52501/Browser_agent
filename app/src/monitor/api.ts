@@ -82,7 +82,45 @@ export interface OverviewResponse {
   live: { activeTraceId: string | null; queued: number };
 }
 
-/** GET /monitor/api/traces?status=&channel=&q=&codeVersion=&groupBy=codeVersion|settingsHash */
+/** The numeric fields of a trace summary the Traces list sorts by. */
+export type TraceSortKey = "startedAt" | "wallMs" | "answerMs" | "costUsd" | "turns" | "llmCalls" | "toolCalls" | "ownerWaitMs";
+
+/**
+ * Query of GET /monitor/api/traces. Each filter narrows the list, so every number on the other
+ * screens opens the traces behind it. A value outside a closed set (role, gate, scripts, errorsIn,
+ * sort, order, groupBy) is refused with 400. `nextCursor` follows the sort: a null `answerMs`
+ * sorts as -1, ties break on traceId.
+ */
+export interface TraceQuery extends Range {
+  status?: string;
+  channel?: string;
+  /** Words in the goal, any case. */
+  q?: string;
+  codeVersion?: string;
+  settingsHash?: string;
+  groupBy?: "codeVersion" | "settingsHash";
+  /** Traces with a tool span of this name; run_script also matches its script span. */
+  tool?: string;
+  /** Traces with a span on this hostname. */
+  site?: string;
+  /** Traces with a model call on this model id. */
+  model?: string;
+  /** Traces with a model call for this role (a ModelRole). With `model`, the same call has both. */
+  role?: string;
+  /** Traces with a gate decision of this kind: allowed, approval or refused. */
+  gate?: string;
+  /** "with" (scripts > 0) or "without" (scripts = 0) a run_script. */
+  scripts?: "with" | "without";
+  /** Traces with a failed span charged to this layer (a SpanLayer). */
+  errorsIn?: string;
+  /** Default startedAt, newest first. */
+  sort?: TraceSortKey;
+  order?: "asc" | "desc";
+  cursor?: string;
+  limit?: number;
+}
+
+/** GET /monitor/api/traces, with the TraceQuery above. `groups` when groupBy is set: of every matching trace. */
 export type TracesResponse = Page<TraceSummary> & {
   groups?: Array<{ key: string; requests: number; answer: Latency; costPerRequest: number; doneRate: number }>;
 };

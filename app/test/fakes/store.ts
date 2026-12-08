@@ -1555,6 +1555,7 @@ export class FakeStore implements Store {
         .filter((s) => !q.status || s.status === q.status)
         .filter((s) => !q.channel || s.channel === q.channel)
         .filter((s) => !q.codeVersion || s.codeVersion === q.codeVersion)
+        .filter((s) => !q.settingsHash || s.settingsHash === q.settingsHash)
         .filter((s) => !words || s.goal.toLowerCase().includes(words))
         .sort((a, b) => b.startedAt - a.startedAt || (b.traceId < a.traceId ? -1 : b.traceId > a.traceId ? 1 : 0))
         .filter((s) => !cursor || s.startedAt < cursor.startedAt || (s.startedAt === cursor.startedAt && s.traceId < cursor.traceId))
