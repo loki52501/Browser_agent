@@ -19,6 +19,7 @@ import type {
   SignatureBuilder,
   SkillService,
 } from "../model/memory/Memory";
+import { DEFAULT_AGENT_LIMITS, type AgentLimits } from "../model/providers";
 import type { Store } from "../model/store/Store";
 import type {
   AppSettings,
@@ -92,7 +93,7 @@ import { extractAmountFromText } from "./gate";
 import { classifyScope } from "./scope";
 import { formatDecision, formatSearchResults, type DecisionQuestion, type WebTools } from "../adapters/web/parallel";
 import type { HelperRunner } from "./helpers";
-import { MAX_HELPER_ROUNDS, orchestratorRoundNote, previousTaskContext, toolsForTurn } from "./orchestration";
+import { orchestratorRoundNote, previousTaskContext, toolsForTurn } from "./orchestration";
 import { readPages } from "./readPage";
 import { RUNNER_TOOLS } from "./tools";
 import { seek } from "./seek";
@@ -311,6 +312,8 @@ export interface TaskRunnerDeps {
   helpers?: HelperRunner | null;
   /** The app's own hosts, which read_page refuses: "host", "host:port" or ":port". */
   readOwnHosts?: () => readonly string[];
+  /** The owner's limits (helper rounds, seek moves), read when used; default as before settings. */
+  limits?: () => AgentLimits;
 }
 
 interface WaiterEntry<T> {
@@ -650,6 +653,7 @@ export class TaskRunner implements Runner {
   private readonly webTools: WebTools | null;
   private readonly readOwnHosts: () => readonly string[];
   private readonly helpers: HelperRunner | null;
+  private readonly limits: () => AgentLimits;
   private readonly log: (line: string) => void;
 
   /** Pending scope work per task: the start-of-task classification, then any owner upgrades. */
@@ -702,6 +706,7 @@ export class TaskRunner implements Runner {
     this.webTools = deps.webTools ?? null;
     this.readOwnHosts = deps.readOwnHosts ?? (() => []);
     this.helpers = deps.helpers ?? null;
+    this.limits = deps.limits ?? (() => DEFAULT_AGENT_LIMITS);
     this.log = deps.log ?? (() => undefined);
   }
 
@@ -3911,6 +3916,7 @@ export class TaskRunner implements Runner {
         {
           llm: this.llm,
           model: process.env.SEEK_MODEL?.trim() || "claude-haiku-5-5",
+          maxMoves: this.limits().seekMaxMoves,
           engine: this.engine,
           screenshotDir: this.screenshotDir ?? "screenshots",
           shotPrefix: `${task.id}-t${turn}`,
@@ -4239,6 +4245,7 @@ export class TaskRunner implements Runner {
           .slice(0, 4)
           .map((h) => ({ brief: String(h.brief).trim(), startUrl: typeof h.startUrl === "string" ? h.startUrl : undefined }))
       : [];
+    const maxRounds = this.limits().helperMaxRounds;
     let resultText: string;
     let resultJson: Record<string, unknown>;
     let isError = false;
@@ -4250,8 +4257,8 @@ export class TaskRunner implements Runner {
       resultText = "Invalid run_helpers arguments: give 1-4 helpers with a brief each.";
       resultJson = { error: "invalid_args" };
       isError = true;
-    } else if ((await this.helperRoundsSoFar(task.id)) >= MAX_HELPER_ROUNDS) {
-      resultText = `All ${MAX_HELPER_ROUNDS} helper rounds are used. Finish now with what you have: done if every criterion is proven, otherwise could_not saying what is still unknown.`;
+    } else if ((await this.helperRoundsSoFar(task.id)) >= maxRounds) {
+      resultText = `All ${maxRounds} helper rounds are used. Finish now with what you have: done if every criterion is proven, otherwise could_not saying what is still unknown.`;
       resultJson = { error: "helper_rounds_exhausted" };
       isError = true;
     } else {
@@ -4273,6 +4280,7 @@ export class TaskRunner implements Runner {
         round,
         criteria,
         reports.map((r, i) => ({ status: r.status, brief: briefs[i].brief, report: r.report })),
+        maxRounds,
       )}`;
       resultJson = { reports, round };
       isError = reports.every((r) => r.status !== "done");

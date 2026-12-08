@@ -8,6 +8,7 @@
 import path from "node:path";
 import type { Engine } from "../adapters/engine/Engine";
 import type { LlmAdapter, LlmContentBlock, LlmToolDefinition } from "../adapters/llm/Llm";
+import { DEFAULT_AGENT_LIMITS } from "../model/providers";
 import type { Snapshot, Step } from "../model/types";
 import { formatSnapshotText } from "./snapshotText";
 
@@ -20,6 +21,8 @@ export interface SeekDeps {
   screenshotDir: string;
   /** Prefix for screenshot file names. */
   shotPrefix: string;
+  /** Most moves a seek may take (the owner's limit); a seek that names no number takes up to 8. */
+  maxMoves?: number;
 }
 
 export interface SeekInput {
@@ -102,7 +105,8 @@ const SEEK_TOOLS: LlmToolDefinition[] = [
 
 export async function seek(deps: SeekDeps, input: SeekInput): Promise<SeekResult> {
   const started = Date.now();
-  const maxMoves = Math.min(Math.max(input.maxMoves ?? 8, 1), 15);
+  const cap = deps.maxMoves ?? DEFAULT_AGENT_LIMITS.seekMaxMoves;
+  const maxMoves = Math.min(Math.max(input.maxMoves ?? Math.min(8, cap), 1), cap);
   const moves: string[] = [];
   let lastShot: string | undefined;
   const done = (status: SeekResult["status"], report: string): SeekResult => ({

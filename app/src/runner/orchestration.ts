@@ -2,10 +2,8 @@
  * Conversation state across tasks, and the lead's done-or-not check after helper rounds.
  * Pure functions; the runner supplies the records.
  */
+import { DEFAULT_AGENT_LIMITS } from "../model/providers";
 import type { TaskRecord } from "../model/types";
-
-/** Helper rounds the lead may run in one task before it must finish with what it has. */
-export const MAX_HELPER_ROUNDS = 3;
 
 /** A follow-up sees the previous request of its conversation if it ended within this window. */
 export const PREVIOUS_TASK_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -64,7 +62,7 @@ export function orchestratorRoundNote(
   round: number,
   criteria: readonly string[],
   reports: readonly HelperRoundSummary[],
-  maxRounds: number = MAX_HELPER_ROUNDS,
+  maxRounds: number = DEFAULT_AGENT_LIMITS.helperMaxRounds,
 ): string {
   const lines: string[] = [`[Orchestrator check: helper round ${round} of ${maxRounds}]`];
   lines.push("Owner's criteria (what must be proven before finish):");
