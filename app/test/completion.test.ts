@@ -83,11 +83,15 @@ function makeApproval(overrides: Partial<ApprovalRecord> = {}): ApprovalRecord {
 }
 
 describe("verifyTaskCompletion (§6 two-stage completion verifier)", () => {
-  it("rejects when checkpoint criteria are missing without calling LLM", async () => {
-    const llm = new FakeLlm();
+  it("with no criteria noted, checks the claim against the owner's goal instead of refusing it", async () => {
+    const llm = new FakeLlm().queueJsonData<CompletionVerdict>({
+      verdict: "met",
+      reason: "The product page shows $129.00.",
+    });
     const task = makeTask({
+      goal: "Find the price of the Grade-A bat",
       checkpoint: {
-        goal: "Find price",
+        goal: "Find the price of the Grade-A bat",
         criteria: [],
         checked: [],
         next: "",
@@ -98,28 +102,40 @@ describe("verifyTaskCompletion (§6 two-stage completion verifier)", () => {
     const claim: FinishClaim = {
       status: "done",
       summary: "Price is $129.00",
-      evidence: [
-        {
-          criterion: "Price",
-          toolCallId: "tc-look-1",
-          quote: "Price: $129.00",
-        },
-      ],
+      evidence: [{ criterion: "Price", toolCallId: "tc-look-1", quote: "Price: $129.00" }],
     };
 
-    const result = await verifyTaskCompletion({
-      task,
-      claim,
-      toolCalls: [makeToolCall()],
-      approvals: [],
-      llm,
+    const result = await verifyTaskCompletion({ task, claim, toolCalls: [makeToolCall()], approvals: [], llm });
+
+    expect(result).toMatchObject({ accepted: true, terminalStatus: "done" });
+    expect(llm.jsonRequests).toHaveLength(1);
+    const payload = JSON.parse(llm.jsonRequests[0].prompt.slice(llm.jsonRequests[0].prompt.indexOf("{")));
+    expect(payload.criteria).toEqual(["Fully answer the owner's request: Find the price of the Grade-A bat"]);
+  });
+
+  it("with no criteria noted, still refuses an order goal that has no used approval", async () => {
+    const llm = new FakeLlm();
+    const task = makeTask({
+      goal: "Order one Grade-A cricket bat",
+      checkpoint: {
+        goal: "Order one Grade-A cricket bat",
+        criteria: [],
+        checked: [],
+        next: "",
+        inflightStep: null,
+        finishRejections: 0,
+      },
     });
+    const claim: FinishClaim = {
+      status: "done",
+      summary: "Order placed.",
+      evidence: [{ criterion: "Order", toolCallId: "tc-look-1", quote: "Price: $129.00" }],
+    };
+
+    const result = await verifyTaskCompletion({ task, claim, toolCalls: [makeToolCall()], approvals: [], llm });
 
     expect(result.accepted).toBe(false);
-    if (!result.accepted) {
-      expect(result.rejectionReason).toMatch(/criteria/i);
-      expect(result.rejectionReason).toMatch(/note/i);
-    }
+    if (!result.accepted) expect(result.rejectionReason).toMatch(/approval/i);
     expect(llm.jsonRequests).toHaveLength(0);
   });
 

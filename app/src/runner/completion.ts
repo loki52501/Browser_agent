@@ -277,16 +277,19 @@ function extractLatestPageView(
   return null;
 }
 
+/** The criteria the claim is checked against: the lead's notes, or the owner's goal when it noted none. */
+function criteriaToCheck(task: TaskRecord): string[] {
+  const noted = task.checkpoint.criteria.filter((c) => c.trim().length > 0);
+  return noted.length > 0 ? noted : [`Fully answer the owner's request: ${task.goal}`];
+}
+
 function runCodeChecks(
   task: TaskRecord,
   claim: FinishClaim,
   taskToolCalls: readonly ToolCallRecord[],
   approvals: readonly ApprovalRecord[]
 ): string | null {
-  const criteria = task.checkpoint.criteria.filter((c) => c.trim().length > 0);
-  if (criteria.length === 0) {
-    return 'No success criteria recorded yet. Use the note tool (kind: "criteria") to record success criteria before calling finish.';
-  }
+  const criteria = criteriaToCheck(task);
 
   if (task.checkpoint.inflightStep !== null) {
     return "An in-flight browser step has not been resolved yet. Use look to verify the current page state before calling finish.";
@@ -381,7 +384,7 @@ export async function verifyTaskCompletion(
   const verificationPayload = {
     now: formatOwnerNow(input.now ?? new Date(), input.timeZone ?? "UTC"),
     goal: task.goal,
-    criteria: task.checkpoint.criteria,
+    criteria: criteriaToCheck(task),
     summary: claim.summary,
     evidence: claim.evidence.map((item) => {
       const call = taskToolCalls.find((tc) => tc.id === citedId(item));
