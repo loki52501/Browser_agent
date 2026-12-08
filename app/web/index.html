@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <title>CATScan</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='0' y='5' width='3' height='6' fill='%233F6079'/%3E%3Crect x='4' y='5' width='6' height='6' fill='%237A4E8C'/%3E%3Crect x='11' y='5' width='3' height='6' fill='%232F7A6E'/%3E%3Crect x='15' y='5' width='1' height='6' fill='%236B6158'/%3E%3C/svg%3E" />
+    <script>
+      (function () {
+        var t = localStorage.getItem("catscan.theme");
+        if (t === "dark" || (!t && matchMedia("(prefers-color-scheme: dark)").matches)) document.documentElement.dataset.theme = "dark";
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

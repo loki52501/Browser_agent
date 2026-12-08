@@ -16,7 +16,8 @@
     "smoke": "tsx scripts/smoke.ts",
     "vapi:sync": "tsx scripts/vapi-sync.ts",
     "monitor:report": "tsx scripts/monitor-report.ts",
-    "seed:monitor": "tsx scripts/seed-monitor.ts"
+    "seed:monitor": "tsx scripts/seed-monitor.ts",
+    "build:web": "npm --prefix web ci --no-audit --no-fund && npm --prefix web run build"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.15.0",
