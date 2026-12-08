@@ -805,6 +805,7 @@ describe.skipIf(!pgAvailable)("PgStore live Postgres integration", () => {
       "005_tool_call_parent.sql",
       "006_telemetry.sql",
       "007_model_settings.sql",
+      "008_owner_time_zone.sql",
     ]);
 
     const second = await runMigrations(pool);
