@@ -14,7 +14,8 @@
     "memory": "tsx scripts/memory-tool.ts",
     "eval:memory": "tsx scripts/eval-memory.ts",
     "smoke": "tsx scripts/smoke.ts",
-    "vapi:sync": "tsx scripts/vapi-sync.ts"
+    "vapi:sync": "tsx scripts/vapi-sync.ts",
+    "build:web": "npm --prefix web ci --no-audit --no-fund && npm --prefix web run build"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.15.0",
