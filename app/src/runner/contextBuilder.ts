@@ -57,6 +57,8 @@ export interface BuildContextInput {
   retrievedMemoryText?: string;
   previousTaskSummary?: string;
   pendingOwnerMessages?: string[];
+  /** The owner's local date and time, sent on the newest user turn only so the cached prefix holds. */
+  now?: string;
   fullTurnsKept?: number;
   contextTokenBudget?: number;
 }
@@ -481,7 +483,7 @@ function assembleMessages(
     }
   }
 
-  // Part 4: Pending owner steering messages + retrieved memory attached to the newest user turn.
+  // Part 4: Pending owner steering messages, the owner's local time and retrieved memory attached to the newest user turn.
   const trailingUserBlocks: LlmContentBlock[] = [];
   for (const msg of input.pendingOwnerMessages ?? []) {
     const trimmed = msg.trim();
@@ -491,6 +493,9 @@ function assembleMessages(
         text: `[Owner message]\n${trimmed}`,
       });
     }
+  }
+  if (input.now) {
+    trailingUserBlocks.push({ type: "text", text: `[Now] ${input.now}, the owner's local time.` });
   }
   if (input.retrievedMemoryText && input.retrievedMemoryText.trim().length > 0) {
     trailingUserBlocks.push({

@@ -58,5 +58,6 @@ export const httpApi: Api = {
     testProvider: (id, model) => call("POST", `${s}/providers/${enc(id)}/test`, { model }),
     putRoles: (roles) => call("PUT", `${s}/roles`, roles),
     putLimits: (limits) => call("PUT", `${s}/limits`, limits),
+    putTimeZone: (timeZone) => call("PUT", `${s}/timezone`, { timeZone }),
   },
 };

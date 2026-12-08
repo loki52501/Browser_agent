@@ -69,6 +69,7 @@ function seed(): ModelSettings {
     providers: [anthropic, openrouter, ollama],
     roles: [role("orchestrator", "claude-opus-5-5", "high"), role("helper", "claude-haiku-5-5"), role("seek", "claude-haiku-5-5"), role("compose", "claude-haiku-5-5"), role("checker", "claude-haiku-5-5"), role("memory", "claude-haiku-5-5")],
     limits: { maxHelpers: 4, helperBudgetSeconds: 180, helperMaxTurns: 16, helperMaxRounds: 3, seekMaxMoves: 10 },
+    timeZone: "America/New_York",
     updatedAt: stamp,
   };
 }
@@ -168,6 +169,16 @@ export function createMockSettings() {
       if (limits.maxHelpers < 1 || limits.maxHelpers > 4) throw new ApiFailure("Helpers at once must be between 1 and 4.", 400, "maxHelpers");
       for (const [k, v] of Object.entries(limits)) if (!Number.isInteger(v) || v < 1) throw new ApiFailure("Every limit is a whole number of 1 or more.", 400, k);
       state = { ...state, limits: copy(limits), updatedAt: now() };
+      return copy(state);
+    },
+    putTimeZone: async (timeZone: string) => {
+      let canonical: string;
+      try {
+        canonical = new Intl.DateTimeFormat("en-US", { timeZone: timeZone.trim() }).resolvedOptions().timeZone;
+      } catch {
+        throw new ApiFailure("timeZone: is not a time zone Intl knows (use an IANA name such as America/New_York)", 400, "timeZone");
+      }
+      state = { ...state, timeZone: canonical, updatedAt: now() };
       return copy(state);
     },
   };

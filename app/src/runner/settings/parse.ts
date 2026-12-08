@@ -4,6 +4,7 @@
  */
 import { z } from "zod";
 import { MODEL_ROLES, type AgentLimits, type ProviderInput, type ProviderModel, type RoleAssignment } from "../../model/providers";
+import { canonicalTimeZone } from "../../config";
 
 export class SettingsError extends Error {
   constructor(
@@ -78,7 +79,13 @@ const limitsSchema = z.object({
   seekMaxMoves: z.int().min(1).max(15),
 });
 
-const testSchema = z.object({ model: z.string().trim().min(1).optional() });
+const timeZoneSchema = z.object({
+  timeZone: z
+    .string()
+    .transform((name, ctx) => canonicalTimeZone(name) ?? (ctx.addIssue("is not a time zone Intl knows (use an IANA name such as America/New_York)"), z.NEVER)),
+});
+
+const testSchema =z.object({ model: z.string().trim().min(1).optional() });
 
 function parse<T>(schema: z.ZodType<T>, body: unknown): T {
   const result = schema.safeParse(body);
@@ -91,4 +98,5 @@ function parse<T>(schema: z.ZodType<T>, body: unknown): T {
 export const parseProviderInput = (body: unknown): ProviderInput => parse(providerSchema, body);
 export const parseRoles = (body: unknown): RoleAssignment[] => parse(rolesSchema, body) as RoleAssignment[];
 export const parseLimits = (body: unknown): AgentLimits => parse(limitsSchema, body);
+export const parseTimeZone = (body: unknown): string => parse(timeZoneSchema, body).timeZone;
 export const parseTestRequest = (body: unknown): { model?: string } => parse(testSchema, body ?? {});

@@ -45,6 +45,7 @@ async function harness(): Promise<Harness> {
     store,
     encryptionKey: ENCRYPTION_KEY,
     builtin: { llm: new FakeLlm(), apiKey: ENV_KEY, models: ["claude-opus-5-5", "claude-haiku-5-5", "claude-haiku-5-5"] },
+    defaultTimeZone: "Europe/Paris",
     log: (line) => logs.push(line),
   });
   await settings.load();
@@ -192,6 +193,25 @@ describe("/settings/api", () => {
     expect((await h.request<ModelSettings>("PUT", "/limits", limits)).body.limits).toEqual(limits);
     expect(h.settings.limits()).toEqual(limits);
     expect(await h.request<ApiError>("PUT", "/limits", { ...limits, maxHelpers: 5 })).toMatchObject({ status: 400, body: { field: "maxHelpers" } });
+  });
+
+  it("shows the environment's time zone until the owner saves one, keeps it across a reload, and refuses an unknown zone", async () => {
+    const h = await harness();
+    expect((await h.request<ModelSettings>("GET", "/")).body.timeZone).toBe("Europe/Paris");
+    expect(h.settings.timeZone()).toBe("Europe/Paris");
+
+    expect((await h.request<ModelSettings>("PUT", "/timezone", { timeZone: "america/new_york" })).body.timeZone).toBe("America/New_York");
+    const reloaded = new ModelSettingsService({
+      store: h.store,
+      encryptionKey: ENCRYPTION_KEY,
+      builtin: { llm: new FakeLlm(), apiKey: ENV_KEY, models: ["claude-opus-5-5"] },
+      defaultTimeZone: "Europe/Paris",
+    });
+    await reloaded.load();
+    expect(reloaded.timeZone()).toBe("America/New_York");
+
+    expect(await h.request<ApiError>("PUT", "/timezone", { timeZone: "Mars/Olympus_Mons" })).toMatchObject({ status: 400, body: { field: "timeZone" } });
+    expect(h.settings.timeZone()).toBe("America/New_York");
   });
 
   it("tests a connection with one tiny call", async () => {

@@ -59,6 +59,8 @@ export interface StoredModelSettings {
   roles: RoleAssignment[];
   /** Null until the owner saves limits; may lack fields added later. */
   limits: Partial<AgentLimits> | null;
+  /** The owner's IANA zone; null until saved (the environment's applies). */
+  timeZone: string | null;
   /** The latest change to any of it. */
   updatedAt: string;
 }
@@ -596,5 +598,6 @@ export interface Store {
     /** Replaces the whole role list. */
     saveRoles(roles: RoleAssignment[]): Promise<void>;
     saveLimits(limits: AgentLimits): Promise<void>;
+    saveTimeZone(timeZone: string): Promise<void>;
   };
 }

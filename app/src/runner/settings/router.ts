@@ -3,7 +3,7 @@
  * (port 4200) only, never on the public app (port 4300). No response carries an API key.
  */
 import express, { type NextFunction, type Request, type Response, type Router } from "express";
-import { parseLimits, parseProviderInput, parseRoles, parseTestRequest, SettingsError } from "./parse";
+import { parseLimits, parseProviderInput, parseRoles, parseTestRequest, parseTimeZone, SettingsError } from "./parse";
 import type { ModelSettingsService } from "./service";
 
 export function createSettingsRouter(settings: ModelSettingsService, log: (line: string) => void = () => undefined): Router {
@@ -38,6 +38,7 @@ export function createSettingsRouter(settings: ModelSettingsService, log: (line:
   router.post("/providers/:id/test", handle((req) => settings.testProvider(req.params.id, parseTestRequest(req.body).model)));
   router.put("/roles", handle((req) => settings.setRoles(parseRoles(req.body))));
   router.put("/limits", handle((req) => settings.setLimits(parseLimits(req.body))));
+  router.put("/timezone", handle((req) => settings.setTimeZone(parseTimeZone(req.body))));
 
   router.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
     if ((err as { type?: string }).type === "entity.parse.failed") {

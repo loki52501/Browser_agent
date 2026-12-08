@@ -34,6 +34,8 @@ export interface ModelSettingsDeps {
   encryptionKey: string;
   /** The built-in Anthropic provider: the app's adapter on ANTHROPIC_API_KEY, and its models from the environment. */
   builtin: { llm: LlmAdapter; apiKey: string | null; models: readonly string[] };
+  /** The owner's zone until one is saved (OWNER_TIMEZONE). Default UTC. */
+  defaultTimeZone?: string;
   log?: (line: string) => void;
 }
 
@@ -93,7 +95,7 @@ export class ModelSettingsService implements LlmRouter {
 
   constructor(private readonly deps: ModelSettingsDeps) {
     this.log = deps.log ?? (() => undefined);
-    this.snapshot = this.build({ providers: [], roles: [], limits: null, updatedAt: NEVER });
+    this.snapshot = this.build({ providers: [], roles: [], limits: null, timeZone: null, updatedAt: NEVER });
   }
 
   /** Reads what is saved. Call once at start; every change through this service reloads it. */
@@ -110,9 +112,13 @@ export class ModelSettingsService implements LlmRouter {
     return this.snapshot.limits;
   }
 
+  timeZone(): string {
+    return this.snapshot.saved.timeZone ?? this.deps.defaultTimeZone ?? "UTC";
+  }
+
   view(): ModelSettings {
     const { saved, providers, limits } = this.snapshot;
-    return { providers: providers.map((p) => this.providerView(p)), roles: saved.roles, limits, updatedAt: saved.updatedAt };
+    return { providers: providers.map((p) => this.providerView(p)), roles: saved.roles, limits, timeZone: this.timeZone(), updatedAt: saved.updatedAt };
   }
 
   createProvider(input: ProviderInput): Promise<ProviderView> {
@@ -197,6 +203,15 @@ export class ModelSettingsService implements LlmRouter {
   setLimits(limits: AgentLimits): Promise<ModelSettings> {
     return this.serial(async () => {
       await this.deps.store.modelSettings.saveLimits(limits);
+      await this.load();
+      return this.view();
+    });
+  }
+
+  /** The zone must be canonical (parseTimeZone): the runner formats with it every turn. */
+  setTimeZone(timeZone: string): Promise<ModelSettings> {
+    return this.serial(async () => {
+      await this.deps.store.modelSettings.saveTimeZone(timeZone);
       await this.load();
       return this.view();
     });
