@@ -43,7 +43,7 @@ const COMPLETION_VERDICT_SCHEMA: Record<string, unknown> = {
 
 const SECOND_OPINION_SYSTEM = [
   "You are an independent completion verifier for a browser assistant task.",
-  "You receive only the current date and time (now), the owner's goal, success criteria, claimed outcome and summary, cited evidence quotes, checked items, and the final observed page view.",
+  "You receive only the current date and time in the owner's time zone (now), the owner's goal, success criteria, claimed outcome and summary, cited evidence quotes, checked items, and the final observed page view.",
   "Each evidence item names the tool of the call it cites (tool) and the pages that call read (urls).",
   "Decide whether the success criteria were actually met based strictly on the provided evidence and final page view.",
   'Return verdict "met" only if the evidence and final page view clearly support the claimed outcome.',
@@ -66,6 +66,8 @@ export interface VerifyCompletionInput {
   model?: string;
   /** The runner's clock; the checker gets its date and weekday to judge "today". */
   now?: Date;
+  /** The owner's IANA zone, so "today" is the owner's day. Default UTC. */
+  timeZone?: string;
 }
 
 /** Outcome returned by two-stage task completion verification. */
@@ -86,16 +88,23 @@ export type VerifyCompletionResult =
       llmResponse?: LlmJsonResponse<CompletionVerdict>;
     };
 
-/** "Tuesday, 8 December 2026 at 10:58 UTC", in the process's time zone. */
-const NOW_FORMAT = new Intl.DateTimeFormat("en-GB", {
-  weekday: "long",
-  day: "numeric",
-  month: "long",
-  year: "numeric",
-  hour: "2-digit",
-  minute: "2-digit",
-  timeZoneName: "short",
-});
+/**
+ * "Tuesday, 8 December 2026 at 20:30 GMT-5 (America/New_York)": the owner's "now", for the lead
+ * and the finish check. The zone is a canonicalTimeZone result (config.ts).
+ */
+export function formatOwnerNow(at: Date, timeZone: string): string {
+  const local = new Intl.DateTimeFormat("en-GB", {
+    timeZone,
+    weekday: "long",
+    day: "numeric",
+    month: "long",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    timeZoneName: "short",
+  }).format(at);
+  return `${local} (${timeZone})`;
+}
 
 /** The id an evidence item cites, without the "[toolCallId: …]" wrapper the model may copy. */
 function citedId(item: FinishEvidenceItem): string {
@@ -370,7 +379,7 @@ export async function verifyTaskCompletion(
 
   const finalPageView = extractLatestPageView(taskToolCalls);
   const verificationPayload = {
-    now: NOW_FORMAT.format(input.now ?? new Date()),
+    now: formatOwnerNow(input.now ?? new Date(), input.timeZone ?? "UTC"),
     goal: task.goal,
     criteria: task.checkpoint.criteria,
     summary: claim.summary,

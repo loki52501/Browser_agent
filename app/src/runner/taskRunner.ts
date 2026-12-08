@@ -91,7 +91,7 @@ import {
   SETTLE_OPTIONS,
   waitAfterStep,
 } from "./primitives/waitAfterStep";
-import { verifyTaskCompletion } from "./completion";
+import { formatOwnerNow, verifyTaskCompletion } from "./completion";
 import { extractAmountFromText } from "./gate";
 import { classifyScope } from "./scope";
 import { formatDecision, formatSearchResults, type DecisionQuestion, type WebTools } from "../adapters/web/parallel";
@@ -319,6 +319,8 @@ export interface TaskRunnerDeps {
   telemetry?: Telemetry;
   /** The owner's limits (helper rounds, seek moves), read when used; default as before settings. */
   limits?: () => AgentLimits;
+  /** The owner's IANA time zone, read each turn; the lead's "today" and the finish check's. Default UTC. */
+  timeZone?: () => string;
 }
 
 interface WaiterEntry<T> {
@@ -659,6 +661,7 @@ export class TaskRunner implements Runner {
   private readonly readOwnHosts: () => readonly string[];
   private readonly helpers: HelperRunner | null;
   private readonly limits: () => AgentLimits;
+  private readonly timeZone: () => string;
   private readonly log: (line: string) => void;
   private readonly telemetry: Telemetry;
 
@@ -713,6 +716,7 @@ export class TaskRunner implements Runner {
     this.readOwnHosts = deps.readOwnHosts ?? (() => []);
     this.helpers = deps.helpers ?? null;
     this.limits = deps.limits ?? (() => DEFAULT_AGENT_LIMITS);
+    this.timeZone = deps.timeZone ?? (() => "UTC");
     this.log = deps.log ?? (() => undefined);
     this.telemetry = deps.telemetry ?? NOOP_TELEMETRY;
   }
@@ -2239,6 +2243,7 @@ export class TaskRunner implements Runner {
           stablePersonaText,
           retrievedMemoryText,
           pendingOwnerMessages,
+          now: formatOwnerNow(this.now(), this.timeZone()),
           fullTurnsKept: settings.fullTurnsKept,
           contextTokenBudget: settings.contextTokenBudget,
         });
@@ -5028,6 +5033,7 @@ export class TaskRunner implements Runner {
       approvals,
       llm: this.llm,
       now: this.now(),
+      timeZone: this.timeZone(),
     });
 
     if (verification.llmResponse) {

@@ -28,6 +28,8 @@ export interface AppConfig {
   ownerPhoneNumber?: string;
   mailFrom?: string;
   ownerEmail?: string;
+  /** The owner's IANA time zone until the settings page saves one (OWNER_TIMEZONE, default UTC). */
+  ownerTimeZone: string;
   smtpHost?: string;
   smtpPort: number;
   smtpSecure: boolean;
@@ -86,6 +88,27 @@ function parsePortEnv(
   return port;
 }
 
+/** The zone in Intl's spelling ("america/new_york" -> "America/New_York"), or null when Intl does not know it. */
+export function canonicalTimeZone(name: string): string | null {
+  try {
+    return new Intl.DateTimeFormat("en-US", { timeZone: name.trim() }).resolvedOptions().timeZone;
+  } catch {
+    return null;
+  }
+}
+
+function parseTimeZoneEnv(
+  env: Record<string, string | undefined>,
+  key: string
+): string {
+  const raw = optionalString(env, key) ?? "UTC";
+  const zone = canonicalTimeZone(raw);
+  if (zone === null) {
+    throw new Error(`Invalid time zone for ${key}: "${raw}" (expected an IANA name such as America/New_York)`);
+  }
+  return zone;
+}
+
 function parseBoolEnv(
   env: Record<string, string | undefined>,
   key: string,
@@ -131,6 +154,7 @@ export function loadConfig(
     ownerPhoneNumber: optionalString(env, "OWNER_PHONE_NUMBER"),
     mailFrom: optionalString(env, "MAIL_FROM"),
     ownerEmail: optionalString(env, "OWNER_EMAIL"),
+    ownerTimeZone: parseTimeZoneEnv(env, "OWNER_TIMEZONE"),
     smtpHost: optionalString(env, "SMTP_HOST"),
     smtpPort: parsePortEnv(env, "SMTP_PORT", 587),
     smtpSecure: parseBoolEnv(env, "SMTP_SECURE", false),

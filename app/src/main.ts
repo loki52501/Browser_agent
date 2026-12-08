@@ -425,6 +425,7 @@ async function main(): Promise<void> {
     log: (line) => console.warn(line),
     telemetry: monitor.telemetry,
     limits: () => modelSettings.limits(),
+    timeZone: () => config.ownerTimeZone,
   });
 
   const unsubscribeLogs = runner.onEvent((event) => {
