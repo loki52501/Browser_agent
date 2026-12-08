@@ -92,7 +92,7 @@ export function Shell({ children }: { children: ReactNode }) {
           ))}
         </nav>
         <div className="topbar-right">
-          {DATA_SOURCE === "mock" ? <span className="mock-flag" title="Seeded sample data in the browser. Build with VITE_DATA=live for the app's own data.">sample data</span> : null}
+          {DATA_SOURCE === "mock" ? <span className="mock-flag" title="Seeded sample data in the browser (a VITE_DATA=mock build), not the app's own data.">sample data</span> : null}
           {!inSettings ? (
             <select className="select" aria-label="Time range" value={range} onChange={(e) => setParams({ range: e.target.value === "24h" ? null : e.target.value })}>
               {(Object.keys(RANGES) as RangeKey[]).map((k) => (

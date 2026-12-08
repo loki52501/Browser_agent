@@ -4,4 +4,5 @@ node_modules/
 .tunnel-url
 screenshots/
 dist/
+dist-mock/
 profile.json

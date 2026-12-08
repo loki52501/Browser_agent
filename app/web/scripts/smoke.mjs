@@ -1,12 +1,12 @@
 // Browser smoke test of the built site, in a headless Chromium of its own.
-// Usage: VITE_DATA=mock npm run build && node scripts/smoke.mjs [--shots] [--dark]
+// Usage: npm run smoke [-- --shots --dark]   builds dist-mock (the mock data) and checks it.
 //   --live <base>          a live build served by the app's routers at <base> (see app/scripts/monitor-live.ts)
 //   --provider-url <url>   base URL of the provider the settings check adds and tests
 // CHROME_PATH picks the browser; otherwise /usr/bin/chromium, then Playwright's own Chromium.
 import { existsSync, mkdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
-import { startServer } from "./serve.mjs";
+import { buildDir, startServer } from "./serve.mjs";
 
 const option = (name) => {
   const i = process.argv.indexOf(name);
@@ -20,7 +20,7 @@ const shotDir = fileURLToPath(new URL("../screenshots/", import.meta.url));
 const candidates = [process.env.CHROME_PATH, "/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome"].filter(Boolean);
 const executablePath = candidates.find((p) => existsSync(p));
 
-const server = live ? null : await startServer(0);
+const server = live ? null : await startServer(0, buildDir("dist-mock"));
 const base = live ?? `http://127.0.0.1:${server.address().port}`;
 const browser = await chromium.launch({ headless: true, executablePath });
 const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, colorScheme: dark ? "dark" : "light" });

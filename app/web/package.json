@@ -6,9 +6,10 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit -p . && vite build",
+    "build:mock": "tsc --noEmit -p . && VITE_DATA=mock vite build --outDir dist-mock",
     "typecheck": "tsc --noEmit -p .",
     "preview": "node scripts/serve.mjs",
-    "smoke": "node scripts/smoke.mjs"
+    "smoke": "npm run build:mock && node scripts/smoke.mjs"
   },
   "dependencies": {
     "@fontsource-variable/recursive": "^5.3.1",
