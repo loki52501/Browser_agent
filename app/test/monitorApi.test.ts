@@ -270,6 +270,28 @@ describe("the live feed", () => {
     expect(events[1]).toMatchObject({ type: "span", span: { spanId: "live-1" } });
     controller.abort();
   });
+
+  it("gives a helper card the URL of the helper's latest screenshot, and none outside the folder", async () => {
+    const base0: SpanRecord = { ...store.snapshotState().telemetry.spans[0], kind: "tool", agent: "helper-2", name: "observe", attrs: {} };
+    hub.spanEnded({ ...base0, spanId: "h-shot-1", attrs: { screenshot: path.join(shots, "t1-look.png") } });
+    hub.spanEnded({ ...base0, spanId: "h-shot-2", attrs: { screenshot: path.join(outside, "secret.png") } });
+    const controller = new AbortController();
+    const res = await fetch(`${base}/monitor/api/live?since=0`, { signal: controller.signal });
+    const reader = res.body!.getReader();
+    let text = "";
+    const helperEvents = () =>
+      text
+        .split("\n")
+        .filter((l) => l.startsWith("data: "))
+        .map((l) => JSON.parse(l.slice(6)) as LiveEvent)
+        .filter((e): e is Extract<LiveEvent, { type: "helper" }> => e.type === "helper");
+    while (helperEvents().length < 2) text += new TextDecoder().decode((await reader.read()).value);
+    controller.abort();
+    const [inside, out] = helperEvents().slice(-2);
+    expect(inside).toMatchObject({ agent: "helper-2", step: "observe", status: "running", screenshotUrl: "/monitor/api/screenshot?path=t1-look.png" });
+    expect(out.screenshotUrl).toBeNull();
+    expect(JSON.stringify(helperEvents())).not.toContain(shots);
+  });
 });
 
 describe("where the API is mounted", () => {
@@ -279,6 +301,12 @@ describe("where the API is mounted", () => {
     expect(mounts.filter((l) => /\.use\(/.test(l)).map((l) => l.trim().split(".use(")[0])).toEqual(["panelApp"]);
     expect(main).not.toMatch(/vapiApp\.use\(\s*["'`]\/monitor/);
     expect(main).not.toMatch(/vapiApp\.use\([^)]*monitor\.router/);
+  });
+
+  it("serves the console, the old panel and their API on the private panel app only", () => {
+    const main = fs.readFileSync(path.join(__dirname, "../src/main.ts"), "utf8");
+    expect(main.match(/mountWebPages\((\w+)/g)).toEqual(["mountWebPages(panelApp"]);
+    expect(main.match(/(\w+)\.use\([^)]*createPanelRouter/g)).toEqual(['panelApp.use("/", createPanelRouter']);
   });
 
   it("feeds the live stream from the monitor's own tracer", async () => {

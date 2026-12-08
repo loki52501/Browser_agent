@@ -4,6 +4,7 @@ import { Empty } from "./components/ui";
 import { PRODUCT } from "./lib/domain";
 import { href, Link, useLocation } from "./lib/router";
 import { Channels } from "./screens/Channels";
+import { Console } from "./screens/Console";
 import { Models } from "./screens/Models";
 import { Overview } from "./screens/Overview";
 import { ScriptPage, Scripts } from "./screens/Scripts";
@@ -16,6 +17,7 @@ import { Traces } from "./screens/Traces";
 
 /** The route table: an address pattern, its page title, and the screen. */
 const ROUTES: Array<{ pattern: RegExp; title: string; render: (m: RegExpMatchArray) => ReactNode }> = [
+  { pattern: /^\/$/, title: PRODUCT.console, render: () => <Console /> },
   { pattern: /^\/monitor$/, title: "Overview", render: () => <Overview /> },
   { pattern: /^\/monitor\/traces$/, title: "Traces", render: () => <Traces /> },
   { pattern: /^\/monitor\/traces\/([^/]+)$/, title: "Trace", render: (m) => <TracePage id={decodeURIComponent(m[1]!)} /> },
@@ -31,10 +33,9 @@ const ROUTES: Array<{ pattern: RegExp; title: string; render: (m: RegExpMatchArr
 
 export function App() {
   const loc = useLocation();
-  const path = loc.path === "/" ? "/monitor" : loc.path;
-  const route = ROUTES.map((r) => ({ r, m: path.match(r.pattern) })).find((x) => x.m);
+  const route = ROUTES.map((r) => ({ r, m: loc.path.match(r.pattern) })).find((x) => x.m);
   useEffect(() => {
-    document.title = route ? `${route.r.title} · ${PRODUCT.monitor}` : PRODUCT.monitor;
+    document.title = !route ? PRODUCT.monitor : route.r.title === PRODUCT.console ? PRODUCT.console : `${route.r.title} · ${PRODUCT.monitor}`;
   }, [route?.r.title]);
   return (
     <Shell>

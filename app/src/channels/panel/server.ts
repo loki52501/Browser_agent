@@ -3,167 +3,20 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import express from "express";
 import type { Response } from "express";
+import type { Channel, Step, TaskEvent, TaskMode } from "../../model/types";
 import type {
-  ApprovalLevel,
-  Channel,
-  Step,
-  TaskEvent,
-  TaskMode,
-  TerminalTaskStatus,
-} from "../../model/types";
+  PanelQueuedTask,
+  PanelNotes,
+  PanelRetrievalSummary,
+  PanelState,
+  ActiveRunAnalytics,
+  CompletedRunRecord,
+  TimelineItem,
+  PanelDashboard,
+} from "./api";
 import type { Runner } from "../../runner/Runner";
 
-/** Queued task entry displayed in the panel sidebar/header. */
-export interface PanelQueuedTask {
-  taskId: string;
-  goal: string;
-  channel: Channel;
-  at: number;
-}
-
-/** Structured task notes accumulated from `note-added` events. */
-export interface PanelNotes {
-  criteria: string[];
-  checked: string[];
-  next: string | null;
-}
-
-/** Most recent memory retrieval summary for the active task. */
-export interface PanelRetrievalSummary {
-  turn: number;
-  packedCount: number;
-  totalTokens: number;
-  cacheHit: boolean;
-  site: string;
-  pageType: string;
-  phase: string;
-}
-
-/** Summarized live state rendered by the stage web panel. */
-export interface PanelState {
-  current: {
-    taskId: string;
-    goal: string;
-    mode: TaskMode;
-    channel: Channel;
-    steps: {
-      text: string;
-      ok: boolean;
-      status: "ok" | "failed" | "outcome_unknown";
-      ms: number;
-    }[];
-    aiCalls: number;
-    turns: number;
-    notes: PanelNotes;
-    retrieval: PanelRetrievalSummary | null;
-    waitingFor: string | null;
-    waitingQuestion: string | null;
-    handoff: { reason: string; url: string; portalUrl: string } | null;
-    startedAt: number;
-    finished: null | {
-      status: TerminalTaskStatus;
-      summary: string;
-      ms: number;
-      turns: number;
-    };
-  } | null;
-  queued: PanelQueuedTask[];
-  lastAiRun: { ms: number; aiCalls: number; turns: number } | null;
-  lastReplay: { ms: number; aiCalls: number; turns: number } | null;
-}
-
-/** Detailed telemetry for the current (or most recently finished) task. */
-export interface ActiveRunAnalytics {
-  taskId: string;
-  model: string | null;
-  tokens: { input: number; output: number; cacheRead: number };
-  aiLatencyMs: number;
-  stepLatencyMs: number;
-  stepCounts: { total: number; ok: number; failed: number; unknown: number };
-  steps: {
-    index: number;
-    turn: number;
-    action: Step["action"];
-    text: string;
-    ok: boolean;
-    status: "ok" | "failed" | "outcome_unknown";
-    ms: number;
-    error?: string;
-    at: number;
-  }[];
-  aiCalls: {
-    turn: number;
-    model: string;
-    inputTokens: number;
-    outputTokens: number;
-    cacheReadTokens: number;
-    ms: number;
-    at: number;
-  }[];
-  retrievals: {
-    turn: number;
-    site: string;
-    url: string;
-    pageType: string;
-    phase: string;
-    tags: string[];
-    packedCount: number;
-    totalTokens: number;
-    cacheHit: boolean;
-    at: number;
-  }[];
-  approval: {
-    approvalId: string;
-    level: ApprovalLevel;
-    summary: string;
-    approvalUrl?: string;
-  } | null;
-}
-
-/** Summary row for a finished task shown in the Runs history tab. */
-export interface CompletedRunRecord {
-  taskId: string;
-  goal: string;
-  mode: TaskMode;
-  channel: Channel;
-  status: TerminalTaskStatus;
-  summary: string;
-  turns: number;
-  aiCalls: number;
-  stepCount: number;
-  failedSteps: number;
-  tokensTotal: number;
-  ms: number;
-  finishedAt: number;
-}
-
-/** Unified event item rendered in the chronological Timeline tab. */
-export interface TimelineItem {
-  id: string;
-  kind:
-    | "task"
-    | "memory"
-    | "ai"
-    | "step"
-    | "note"
-    | "gate"
-    | "portal"
-    | "ask"
-    | "done";
-  title: string;
-  detail: string;
-  status: "info" | "ok" | "warn" | "fail";
-  ms?: number;
-  at: number;
-}
-
-/** Full monitoring dashboard payload returned by `GET /api/dashboard`. */
-export interface PanelDashboard {
-  state: PanelState;
-  active: ActiveRunAnalytics | null;
-  history: CompletedRunRecord[];
-  timeline: TimelineItem[];
-}
+export type { PanelQueuedTask, PanelNotes, PanelRetrievalSummary, PanelState, ActiveRunAnalytics, CompletedRunRecord, TimelineItem, PanelDashboard } from "./api";
 
 const MAX_BUFFERED_EVENTS = 500;
 const MAX_HISTORY_RUNS = 20;
@@ -705,7 +558,7 @@ export function buildPanelDashboard(
 }
 
 const currentDir = path.dirname(fileURLToPath(import.meta.url));
-const indexHtmlPath = path.join(currentDir, "public", "index.html");
+const publicDir = path.join(currentDir, "public");
 
 interface PanelController {
   router: express.Router;
@@ -763,8 +616,10 @@ function createPanelController(runner: Runner): PanelController {
     }
   });
 
-  router.get("/", (_req, res) => {
-    res.sendFile(indexHtmlPath);
+  // The old single-file panel, until the owner confirms the console. "/" is the console when the
+  // web build exists (src/webPages.ts answers it first); without a build it stays this page.
+  router.get(["/", "/legacy"], (_req, res) => {
+    res.sendFile("index.html", { root: publicDir });
   });
 
   router.get("/state", async (_req, res) => {

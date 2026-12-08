@@ -3,7 +3,8 @@
  * only, so the screens and the server cannot drift apart.
  */
 export type * from "../../../src/monitor/api";
-export type { Channel } from "../../../src/model/types";
+export type { Channel, TaskMode } from "../../../src/model/types";
+export type * from "../../../src/channels/panel/api";
 export type { AgentName, LlmPurposeTag, SpanKind, SpanLayer, SpanStatus, SPAN_KINDS } from "../../../src/model/telemetry";
 export type {
   Effort,
