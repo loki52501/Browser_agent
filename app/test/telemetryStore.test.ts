@@ -1,0 +1,262 @@
+import { randomUUID } from "node:crypto";
+import { Pool } from "pg";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { runMigrations } from "../src/model/store/migrator";
+import { PgStore } from "../src/model/store/pgStore";
+import type { Store } from "../src/model/store/Store";
+import type { Checkpoint } from "../src/model/types";
+import type { SpanRecord, TraceSummary } from "../src/model/telemetry";
+import { FakeStore } from "./fakes";
+
+const DAY = 24 * 3600 * 1000;
+
+function span(over: Partial<SpanRecord> = {}): SpanRecord {
+  return {
+    spanId: randomUUID(),
+    traceId: "trace-1",
+    parentSpanId: null,
+    kind: "llm",
+    layer: "ai",
+    name: "loop",
+    agent: "lead",
+    phase: "answer",
+    status: "ok",
+    error: null,
+    startedAt: Date.UTC(2026, 11, 8, 10, 0, 0, 250),
+    durationMs: 1200,
+    selfMs: 1200,
+    model: "claude-opus-5-5",
+    providerId: null,
+    tokens: { input: 1000, output: 200, cacheRead: 5000, cacheWrite: 300 },
+    costUsd: 0.0123,
+    site: null,
+    ref: { table: "llm_calls", id: randomUUID() },
+    attrs: { stopReason: "tool_use", effort: "low" },
+    hasPayload: true,
+    ...over,
+  };
+}
+
+function summary(over: Partial<TraceSummary> = {}): TraceSummary {
+  return {
+    traceId: "trace-1",
+    taskId: "trace-1",
+    channel: "telegram",
+    goal: "Which theater has seats",
+    status: "done",
+    startedAt: Date.UTC(2026, 11, 8, 10, 0, 0),
+    endedAt: Date.UTC(2026, 11, 8, 10, 2, 0),
+    wallMs: 120_000,
+    workMs: 150_000,
+    queueMs: 0,
+    firstUpdateMs: 8_000,
+    answerMs: 118_000,
+    ownerWaitMs: 0,
+    layerMs: { channel: 1_000, ai: 90_000, tools: 50_000, store: 2_000, owner: 0, runner: 7_000 },
+    llmCalls: 14,
+    toolCalls: 31,
+    toolErrors: 2,
+    tokens: { input: 10_000, output: 2_000, cacheRead: 50_000, cacheWrite: 3_000 },
+    costUsd: 0.19,
+    afterAnswerCostUsd: 0.02,
+    turns: 4,
+    helpers: 2,
+    scripts: 1,
+    gateBlocks: 1,
+    approvals: 0,
+    handoffs: 0,
+    codeVersion: "72afffc",
+    settingsHash: "abc",
+    settings: { plannerModel: "claude-opus-5-5" },
+    ...over,
+  };
+}
+
+function checkpoint(goal: string): Checkpoint {
+  return { goal, criteria: [], checked: [], next: "", inflightStep: null, finishRejections: 0 };
+}
+
+/** The behaviour every Store must show for telemetry: run against the fake and, when reachable, Postgres. */
+function telemetryContract(name: string, getStore: () => Store) {
+  describe(`${name}: store.telemetry`, () => {
+    it("round-trips spans, sorted by start, and leaves a span written twice as one row", async () => {
+      const store = getStore();
+      const traceId = randomUUID();
+      const later = span({ traceId, startedAt: Date.UTC(2026, 11, 8, 10, 0, 5), kind: "tool", layer: "tools", name: "act", model: null, tokens: null, costUsd: null, site: "fandango.com", ref: { table: "tool_calls", id: randomUUID() }, hasPayload: false, status: "blocked", error: "refused" });
+      const first = span({ traceId });
+      const child = span({ traceId, parentSpanId: first.spanId, kind: "engine", layer: "tools", name: "snapshot", startedAt: first.startedAt + 10, durationMs: 40, selfMs: 40, model: null, tokens: null, costUsd: null, ref: null, attrs: {}, hasPayload: false });
+      await store.telemetry.write({ spans: [later, first, child], payloads: [], metrics: [] });
+      await store.telemetry.write({ spans: [first], payloads: [], metrics: [] });
+
+      expect(await store.telemetry.listSpans(traceId)).toEqual([first, child, later]);
+      expect(await store.telemetry.getSpan(later.spanId)).toEqual(later);
+      expect(await store.telemetry.getSpan("missing")).toBeNull();
+      expect(await store.telemetry.listSpans("other-trace")).toEqual([]);
+    });
+
+    it("round-trips payloads, including a shared blob refreshed by a later write", async () => {
+      const store = getStore();
+      const s = span({ traceId: randomUUID() });
+      const payload = {
+        spanId: s.spanId,
+        traceId: s.traceId,
+        input: { system: { blob: "sha256:aa" }, messages: [{ role: "user", content: [{ type: "image", bytes: 2048, mediaType: "image/png" }] }] },
+        output: [{ type: "text", text: "Opening the page" }],
+        inputBytes: 3000,
+        outputBytes: 40,
+      };
+      const blob = { spanId: "sha256:aa", traceId: "", input: [{ text: "You are the lead" }], output: null, inputBytes: 20, outputBytes: 0 };
+      await store.telemetry.write({ spans: [s], payloads: [payload, { ...blob, createdAt: Date.now() - 20 * DAY }], metrics: [] });
+
+      expect(await store.telemetry.getPayload(s.spanId)).toEqual(payload);
+      expect(await store.telemetry.getPayload("sha256:aa")).toEqual(blob);
+      expect(await store.telemetry.getPayload("missing")).toBeNull();
+
+      // Used again today: the blob outlives a 14-day cut although it was first written 20 days ago.
+      await store.telemetry.write({ spans: [], payloads: [blob], metrics: [] });
+      await store.telemetry.deleteBefore({ spans: new Date(0), payloads: new Date(Date.now() - 14 * DAY), metrics: new Date(0) });
+      expect(await store.telemetry.getPayload("sha256:aa")).toEqual(blob);
+    });
+
+    it("adds metric points of the same name and minute together", async () => {
+      const store = getStore();
+      const minute = Date.UTC(2031, 0, 1, 12, 0);
+      const name = `store.tasks.get.${randomUUID()}`;
+      await store.telemetry.write({ spans: [], payloads: [], metrics: [{ name, minute, value: 12, count: 3 }] });
+      await store.telemetry.write({ spans: [], payloads: [], metrics: [{ name, minute, value: 8, count: 1 }, { name, minute: minute + 60_000, value: 1, count: 1 }] });
+
+      const points = (await store.telemetry.listMetrics({ from: minute, to: minute + 120_000 })).filter((p) => p.name === name);
+      expect(points).toEqual([
+        { name, minute, value: 20, count: 4 },
+        { name, minute: minute + 60_000, value: 1, count: 1 },
+      ]);
+      expect((await store.telemetry.listMetrics({ from: minute, to: minute + 60_000 })).filter((p) => p.name === name)).toHaveLength(1);
+    });
+
+    it("upserts summaries: a later write for the same trace replaces the first", async () => {
+      const store = getStore();
+      const traceId = randomUUID();
+      await store.telemetry.upsertSummary(summary({ traceId, taskId: traceId, status: "running" }));
+      const final = summary({ traceId, taskId: traceId, status: "done", costUsd: 0.25 });
+      await store.telemetry.upsertSummary(final);
+      expect(await store.telemetry.getSummary(traceId)).toEqual(final);
+      expect(await store.telemetry.getSummary("missing")).toBeNull();
+    });
+
+    it("retention deletes spans, payloads and metrics by age and keeps summaries", async () => {
+      const store = getStore();
+      const traceId = randomUUID();
+      const now = Date.now();
+      const old = span({ traceId, startedAt: now - 200 * DAY });
+      const recent = span({ traceId, startedAt: now - DAY });
+      const name = `gauge.${randomUUID()}`;
+      const oldMinute = Math.floor((now - 40 * DAY) / 60_000) * 60_000;
+      const newMinute = Math.floor((now - DAY) / 60_000) * 60_000;
+      await store.telemetry.write({
+        spans: [old, recent],
+        payloads: [
+          { spanId: old.spanId, traceId, input: "old prompt", output: null, inputBytes: 10, outputBytes: 0, createdAt: now - 20 * DAY },
+          { spanId: recent.spanId, traceId, input: "new prompt", output: null, inputBytes: 10, outputBytes: 0, createdAt: now - DAY },
+        ],
+        metrics: [
+          { name, minute: oldMinute, value: 1, count: 1 },
+          { name, minute: newMinute, value: 2, count: 1 },
+        ],
+      });
+      await store.telemetry.upsertSummary(summary({ traceId, taskId: traceId, startedAt: now - 200 * DAY }));
+
+      const deleted = await store.telemetry.deleteBefore({
+        spans: new Date(now - 180 * DAY),
+        payloads: new Date(now - 14 * DAY),
+        metrics: new Date(now - 30 * DAY),
+      });
+
+      expect(deleted.spans).toBeGreaterThanOrEqual(1);
+      expect(deleted.payloads).toBeGreaterThanOrEqual(1);
+      expect(deleted.metrics).toBeGreaterThanOrEqual(1);
+      expect((await store.telemetry.listSpans(traceId)).map((s) => s.spanId)).toEqual([recent.spanId]);
+      expect(await store.telemetry.getPayload(old.spanId)).toBeNull();
+      expect((await store.telemetry.getPayload(recent.spanId))?.input).toBe("new prompt");
+      const points = (await store.telemetry.listMetrics({ from: oldMinute, to: now })).filter((p) => p.name === name);
+      expect(points.map((p) => p.value)).toEqual([2]);
+      expect(await store.telemetry.getSummary(traceId)).not.toBeNull();
+    });
+
+    it("lists a task's approvals and hand-offs for owner-wait time", async () => {
+      const store = getStore();
+      const conv = await store.conversations.getOrCreateActive("telegram", 6);
+      const task = await store.tasks.create({ conversationId: conv.id, channel: "telegram", mode: "ai", goal: "Book", status: "running", checkpoint: checkpoint("Book") });
+      const other = await store.tasks.create({ conversationId: conv.id, channel: "telegram", mode: "ai", goal: "Other", status: "queued", checkpoint: checkpoint("Other") });
+      const approval = await store.approvals.create({
+        taskId: task.id,
+        level: "one_tap",
+        step: { action: "click", role: "button", name: "Pay" },
+        site: "shop.example",
+        summary: "Pay $5",
+        tokenHash: randomUUID(),
+        expiresAt: new Date(Date.now() + 60_000),
+      });
+      await store.approvals.approve(approval.id);
+      const handoff = await store.handoffs.create({ taskId: task.id, reason: "Bot check", url: "https://shop.example", tokenHash: randomUUID(), expiresAt: new Date(Date.now() + 60_000) });
+      await store.handoffs.create({ taskId: other.id, reason: "Other", url: "https://x.example", tokenHash: randomUUID(), expiresAt: new Date(Date.now() + 60_000) });
+
+      const waits = await store.telemetry.taskWaits(task.id);
+      expect(waits.approvals.map((a) => [a.id, a.status])).toEqual([[approval.id, "approved"]]);
+      expect(waits.approvals[0].resolvedAt).not.toBeNull();
+      expect(waits.handoffs.map((h) => h.id)).toEqual([handoff.id]);
+    });
+  });
+}
+
+telemetryContract("FakeStore", () => new FakeStore());
+
+describe("FakeStore telemetry and transactions", () => {
+  it("keeps telemetry written during a transaction that rolls back", async () => {
+    const store = new FakeStore();
+    const s = span({ traceId: "t-rollback" });
+    await expect(
+      store.transaction(async () => {
+        await store.telemetry.write({ spans: [s], payloads: [], metrics: [] });
+        throw new Error("task write failed");
+      })
+    ).rejects.toThrow("task write failed");
+    expect(await store.telemetry.listSpans("t-rollback")).toHaveLength(1);
+  });
+});
+
+const liveDbUrl = process.env.TEST_DATABASE_URL?.trim() || process.env.DATABASE_URL?.trim();
+let pgAvailable = false;
+if (liveDbUrl) {
+  const probe = new Pool({ connectionString: liveDbUrl, connectionTimeoutMillis: 1500 });
+  try {
+    await probe.query("SELECT 1");
+    pgAvailable = true;
+  } catch {
+    pgAvailable = false;
+  } finally {
+    await probe.end().catch(() => {});
+  }
+}
+
+describe.skipIf(!pgAvailable)("PgStore telemetry (live Postgres)", () => {
+  const schema = `telemetry_test_${randomUUID().replace(/-/g, "")}`;
+  let admin: Pool;
+  let pool: Pool;
+  let store: PgStore;
+
+  beforeAll(async () => {
+    admin = new Pool({ connectionString: liveDbUrl });
+    await admin.query(`CREATE SCHEMA ${schema}`);
+    pool = new Pool({ connectionString: liveDbUrl, options: `-c search_path=${schema},public` });
+    await runMigrations(pool);
+    store = new PgStore(pool);
+  });
+
+  afterAll(async () => {
+    await store?.close().catch(() => {});
+    await admin?.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => {});
+    await admin?.end().catch(() => {});
+  });
+
+  telemetryContract("PgStore", () => store);
+});

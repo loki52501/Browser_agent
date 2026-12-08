@@ -65,6 +65,7 @@ import type {
   UpdateTaskStatusExtra,
   UpsertCallInput,
 } from "./Store";
+import { createPgTelemetry } from "./pgTelemetry";
 
 interface DbRow {
   [column: string]: unknown;
@@ -2404,6 +2405,11 @@ export class PgStore implements Store {
       );
     },
   };
+
+  telemetry: Store["telemetry"] = createPgTelemetry((text, values) => this.query(text, values), {
+    approval: mapApproval,
+    handoff: mapHandoff,
+  });
 
   settings: Store["settings"] = {
     get: async (): Promise<AppSettings> => {

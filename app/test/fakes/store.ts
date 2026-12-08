@@ -51,9 +51,19 @@ import type {
   TerminalTaskStatus,
   ToolCallRecord,
 } from "../../src/model/types";
+import type { MetricPoint, SpanPayload, SpanRecord, TraceSummary } from "../../src/model/telemetry";
 
-/** Serializable snapshot of all 18 tables held by `FakeStore`. */
+/** The four telemetry tables (migration 006). */
+export interface FakeTelemetryState {
+  spans: SpanRecord[];
+  payloads: Array<SpanPayload & { createdAt: number }>;
+  summaries: TraceSummary[];
+  metrics: MetricPoint[];
+}
+
+/** Serializable snapshot of all 18 tables (and the telemetry tables) held by `FakeStore`. */
 export interface FakeStoreState {
+  telemetry: FakeTelemetryState;
   conversations: ConversationRecord[];
   messages: MessageRecord[];
   tasks: TaskRecord[];
@@ -150,6 +160,7 @@ function createDefaultSettings(now = new Date().toISOString()): AppSettings {
 
 function createDefaultState(): FakeStoreState {
   return {
+    telemetry: { spans: [], payloads: [], summaries: [], metrics: [] },
     conversations: [],
     messages: [],
     tasks: [],
@@ -239,11 +250,13 @@ export class FakeStore implements Store {
   }
 
   async transaction<T>(fn: (tx: Store) => Promise<T>): Promise<T> {
-    const snapshot = structuredClone(this.state);
+    // Telemetry is written outside task transactions (as in Postgres): a rollback keeps it.
+    const { telemetry: _telemetry, ...tables } = this.state;
+    const snapshot = structuredClone(tables);
     try {
       return await fn(this);
     } catch (err) {
-      this.state = snapshot;
+      this.state = { ...snapshot, telemetry: this.state.telemetry };
       throw err;
     }
   }
@@ -1428,6 +1441,74 @@ export class FakeStore implements Store {
       this.state.authSecrets.fallbackCodeHash = null;
       this.state.authSecrets.fallbackCodeExpiresAt = null;
       this.state.authSecrets.updatedAt = new Date().toISOString();
+    },
+  };
+
+  telemetry: Store["telemetry"] = {
+    write: async (input) => {
+      const t = this.state.telemetry;
+      for (const span of input.spans) {
+        if (!t.spans.some((s) => s.spanId === span.spanId)) t.spans.push(structuredClone(span));
+      }
+      for (const p of input.payloads) {
+        const createdAt = p.createdAt ?? Date.now();
+        const existing = t.payloads.find((x) => x.spanId === p.spanId);
+        if (existing) existing.createdAt = Math.max(existing.createdAt, createdAt);
+        else t.payloads.push({ ...structuredClone(p), createdAt });
+      }
+      for (const m of input.metrics) {
+        const existing = t.metrics.find((x) => x.name === m.name && x.minute === m.minute);
+        if (existing) {
+          existing.value += m.value;
+          existing.count += m.count;
+        } else {
+          t.metrics.push({ ...m });
+        }
+      }
+    },
+    listSpans: async (traceId) =>
+      this.state.telemetry.spans
+        .filter((s) => s.traceId === traceId)
+        .sort((a, b) => a.startedAt - b.startedAt || a.spanId.localeCompare(b.spanId))
+        .map((s) => structuredClone(s)),
+    getSpan: async (spanId) => {
+      const span = this.state.telemetry.spans.find((s) => s.spanId === spanId);
+      return span ? structuredClone(span) : null;
+    },
+    getPayload: async (id) => {
+      const p = this.state.telemetry.payloads.find((x) => x.spanId === id);
+      if (!p) return null;
+      const { createdAt: _createdAt, ...payload } = structuredClone(p);
+      return payload;
+    },
+    upsertSummary: async (summary) => {
+      const t = this.state.telemetry;
+      t.summaries = [...t.summaries.filter((s) => s.traceId !== summary.traceId), structuredClone(summary)];
+    },
+    getSummary: async (traceId) => {
+      const s = this.state.telemetry.summaries.find((x) => x.traceId === traceId);
+      return s ? structuredClone(s) : null;
+    },
+    listMetrics: async ({ from, to }) =>
+      this.state.telemetry.metrics
+        .filter((m) => m.minute >= from && m.minute < to)
+        .sort((a, b) => a.minute - b.minute || a.name.localeCompare(b.name))
+        .map((m) => ({ ...m })),
+    taskWaits: async (taskId) => ({
+      approvals: this.state.approvals.filter((a) => a.taskId === taskId).map((a) => structuredClone(a)),
+      handoffs: this.state.handoffs.filter((h) => h.taskId === taskId).map((h) => structuredClone(h)),
+    }),
+    deleteBefore: async (cut) => {
+      const t = this.state.telemetry;
+      const before = { spans: t.spans.length, payloads: t.payloads.length, metrics: t.metrics.length };
+      t.spans = t.spans.filter((s) => s.startedAt >= cut.spans.getTime());
+      t.payloads = t.payloads.filter((p) => p.createdAt >= cut.payloads.getTime());
+      t.metrics = t.metrics.filter((m) => m.minute >= cut.metrics.getTime());
+      return {
+        spans: before.spans - t.spans.length,
+        payloads: before.payloads - t.payloads.length,
+        metrics: before.metrics - t.metrics.length,
+      };
     },
   };
 
