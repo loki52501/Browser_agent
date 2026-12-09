@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { basename } from "node:path";
-import { NO_CHANNEL_TAP, type ChannelEdge, type ChannelTap, type TelegramLinkOutcome, type UserId } from "../model/types";
+import { NO_CHANNEL_TAP, type ChannelEdge, type ChannelTap, type InviteAsk, type InviteSent, type TelegramLinkOutcome, type UserId } from "../model/types";
 import type { Runner, SubmitMessageResult } from "../runner/Runner";
 import type {
   ChannelApprovalPrompt,
@@ -36,6 +36,40 @@ export interface TelegramChats {
   link(chatId: string, code: string): Promise<TelegramLinkOutcome>;
   /** Anything else from an unlinked chat: true when it gets its one short reply. */
   stranger(chatId: string): Promise<boolean>;
+  /**
+   * `/invite` from this chat: an invite for the chat's user, its link sent to their own Telegram
+   * chat (this one) or email. Null for a chat no account has linked.
+   */
+  invite(chatId: string, ask: InviteAsk): Promise<InviteSent | null>;
+}
+
+export const INVITE_USAGE =
+  "Usage: /invite <phone> [admin] [email], for example /invite +14155550123. The link comes to this chat, or to your email with 'email'.";
+
+/**
+ * `/invite +1 415 555 0123 admin email`: the words admin, member and email may follow the number
+ * in any order; everything else is the number. Null when the message is not an /invite command.
+ */
+export function parseInviteCommand(text: string): InviteAsk | "usage" | null {
+  const m = /^\/invite(?:@\w+)?(?:\s+(.*))?$/is.exec(text);
+  if (!m) return null;
+  const words = (m[1] ?? "").trim().split(/\s+/).filter(Boolean);
+  const ask: InviteAsk = { phone: "" };
+  while (words.length > 0) {
+    const last = words[words.length - 1].toLowerCase();
+    if (last === "admin" || last === "member") ask.role = last;
+    else if (last === "email") ask.deliver = "email";
+    else break;
+    words.pop();
+  }
+  ask.phone = words.join("");
+  return ask.phone ? ask : "usage";
+}
+
+function inviteReply(sent: InviteSent): string | null {
+  if (sent.kind === "refused") return sent.reason;
+  // On Telegram the link itself went to this chat as its own message.
+  return sent.to === "email" ? `Sent the invite link for ${sent.phone} (${sent.role}) to your email. It works once, for 7 days.` : null;
 }
 
 /** Dependencies for handling a single inbound Telegram update. */
@@ -351,6 +385,25 @@ async function routeTelegramUpdate(
     if (link) {
       edge.set({ routing: "link" });
       await api.sendMessage(chatId, LINK_REPLIES[await chats.link(chatId, link[1])]);
+      return;
+    }
+
+    // Deterministic: an /invite never reaches the agent, so no web page can talk it into one.
+    const invite = parseInviteCommand(trimmed);
+    if (invite) {
+      edge.set({ routing: "invite" });
+      const sent = invite === "usage" ? undefined : await chats.invite(chatId, invite);
+      if (sent === null) {
+        if (await chats.stranger(chatId)) await api.sendMessage(chatId, STRANGER_CHAT_REPLY);
+        return;
+      }
+      if (sent === undefined) {
+        if (await chats.runnerFor(chatId)) await api.sendMessage(chatId, INVITE_USAGE);
+        else if (await chats.stranger(chatId)) await api.sendMessage(chatId, STRANGER_CHAT_REPLY);
+        return;
+      }
+      const reply = inviteReply(sent);
+      if (reply) await api.sendMessage(chatId, reply);
       return;
     }
 

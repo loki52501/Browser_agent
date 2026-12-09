@@ -1,13 +1,18 @@
 /**
- * Who is on the phone and on Telegram. A number names a user once a call to it read a code the
- * user typed back on /account; a chat names a user once it sent `/link <code>` from that page.
- * Strangers (an unverified or unknown number, an unlinked chat) reach no harness, and each is
- * written to the audit log once.
+ * Who is on the phone, on Telegram and at an email address. A number names a user once a call to
+ * it read a code the user typed back on /account; a chat names a user once it sent `/link <code>`
+ * from that page; an address is a user's once they opened the link sent to it. Strangers (an
+ * unverified or unknown number, an unlinked chat) reach no harness, and each is written to the
+ * audit log once.
  */
 import { randomBytes } from "node:crypto";
+import type { MailAdapter } from "../adapters/mail/Mail";
 import { generateRandomNumericCode, hashPasscode, hashToken, verifyPasscodeHash } from "../auth/crypto";
 import {
   backoffSeconds,
+  EMAIL_CHANGES_PER_HOUR,
+  EMAIL_CONFIRM_TTL_MS,
+  parseEmail,
   PHONE_CHECK_CALLS_PER_HOUR,
   PHONE_CHECK_MAX_ATTEMPTS,
   PHONE_CHECK_TTL_MS,
@@ -71,13 +76,28 @@ export interface ChannelAccountsOptions {
   audit: (entry: AuditEntry) => Promise<void>;
   /** Null when Vapi outbound calling is not configured: no check can start. */
   callCode: CodeCaller | null;
+  /** Sends the link that confirms an email address; an unconfigured adapter means no address can be added. */
+  mail?: MailAdapter;
+  /** The public base URL the confirm link starts with. */
+  publicBaseUrl?: () => string;
   now?: () => Date;
 }
+
+export type StartEmailChangeResult =
+  | { kind: "sent"; email: string; expiresAt: Date }
+  | { kind: "no_mail" }
+  | { kind: "taken" }
+  | { kind: "throttled"; retryAfterSeconds: number }
+  | { kind: "send_failed" };
+
+export type ConfirmEmailResult = { kind: "confirmed"; email: string } | { kind: "invalid" } | { kind: "taken" };
 
 export class ChannelAccounts {
   private readonly store: AccountsStore;
   private readonly audit: (entry: AuditEntry) => Promise<void>;
   private readonly callCode: CodeCaller | null;
+  private readonly mail: MailAdapter | null;
+  private readonly publicBaseUrl: () => string;
   private readonly now: () => Date;
   private readonly strangerChats = new Seen();
   private readonly strangerCalls = new Seen();
@@ -86,11 +106,91 @@ export class ChannelAccounts {
     this.store = options.store;
     this.audit = options.audit;
     this.callCode = options.callCode;
+    this.mail = options.mail ?? null;
+    this.publicBaseUrl = options.publicBaseUrl ?? (() => "");
     this.now = options.now ?? (() => new Date());
   }
 
   get canCallCodes(): boolean {
     return this.callCode !== null;
+  }
+
+  get canSendEmail(): boolean {
+    return this.mail?.isConfigured() === true;
+  }
+
+  /**
+   * Sends a confirm link to the address; it becomes the user's when the link is opened. A new
+   * request cancels the one waiting. At most 3 an hour per user, counted before the email goes out.
+   */
+  async startEmailChange(user: User, raw: unknown, meta: RequestMeta): Promise<StartEmailChangeResult> {
+    const email = parseEmail(raw);
+    const entry = { action: "email.change", userId: user.id, target: email, ip: meta.ip };
+    if (!this.mail?.isConfigured()) return { kind: "no_mail" };
+    const now = this.now();
+    const token = randomBytes(32).toString("base64url");
+    const expiresAt = new Date(now.getTime() + EMAIL_CONFIRM_TTL_MS);
+    const opened = await this.store.openEmailChange({
+      userId: user.id,
+      email,
+      tokenHash: hashToken(token),
+      now,
+      expiresAt,
+      windowStart: new Date(now.getTime() - 60 * 60_000),
+      limit: EMAIL_CHANGES_PER_HOUR,
+    });
+    if (opened.kind !== "ok") {
+      await this.audit({ ...entry, outcome: "denied", detail: { reason: opened.kind } });
+      if (opened.kind === "taken") return opened;
+      return { kind: "throttled", retryAfterSeconds: Math.max(1, Math.ceil((opened.retryAt.getTime() - now.getTime()) / 1000)) };
+    }
+    const link = `${this.publicBaseUrl().replace(/\/+$/, "")}/account/email/confirm/${token}`;
+    try {
+      await this.mail.send({
+        to: email,
+        subject: "Confirm your email address",
+        text: [
+          `Hi ${user.username},`,
+          "",
+          "Open this link to use this address for your agent's approval and verification links:",
+          link,
+          "",
+          `It works once, until ${expiresAt.toISOString().slice(0, 16).replace("T", " ")} UTC.`,
+          "If you did not ask for this, ignore this email.",
+        ].join("\n"),
+      });
+    } catch (err) {
+      await this.audit({ ...entry, outcome: "fail", detail: { reason: "send_failed", error: err instanceof Error ? err.message : String(err) } });
+      return { kind: "send_failed" };
+    }
+    await this.audit({ ...entry, outcome: "ok" });
+    return { kind: "sent", email, expiresAt };
+  }
+
+  /** The address waiting for its confirm link, if any. */
+  waitingEmail(user: User): Promise<{ email: string; expiresAt: Date } | null> {
+    return this.store.waitingEmailChange(user.id, this.now());
+  }
+
+  /** The confirm link was opened: the token alone names the user and the address. */
+  async confirmEmail(token: string, meta: RequestMeta): Promise<ConfirmEmailResult> {
+    const result = await this.store.useEmailChange(hashToken(token), this.now());
+    if (result.kind === "invalid") {
+      await this.audit({ action: "email.verify", outcome: "fail", ip: meta.ip, detail: { reason: "invalid" } });
+      return result;
+    }
+    if (result.kind === "taken") {
+      await this.audit({ action: "email.verify", outcome: "denied", userId: result.userId, ip: meta.ip, detail: { reason: "taken" } });
+      return { kind: "taken" };
+    }
+    await this.audit({ action: "email.verify", outcome: "ok", userId: result.userId, target: result.email, ip: meta.ip });
+    return { kind: "confirmed", email: result.email };
+  }
+
+  async removeEmail(user: User, meta: RequestMeta): Promise<boolean> {
+    const removed = await this.store.removeEmail(user.id, this.now());
+    await this.audit({ action: "email.remove", outcome: removed ? "ok" : "fail", userId: user.id, target: removed, ip: meta.ip });
+    return removed !== null;
   }
 
   /**

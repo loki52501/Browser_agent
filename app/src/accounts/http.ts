@@ -1,6 +1,7 @@
 import express, { type Request, type Response } from "express";
 import { AccountInputError, roleAtLeast, SESSION_ABSOLUTE_MS, type Role, type User } from "../model/accounts";
 import type { ChannelAccounts } from "./channels";
+import type { InviteDelivery, InviteLinks } from "./invites";
 import * as pages from "./pages";
 import type { Accounts, RequestMeta, SignedIn } from "./service";
 
@@ -29,16 +30,25 @@ function isWrite(req: Request): boolean {
  * no-referrer policy a browser sends `Origin: null` on its own form posts; then the browser's
  * Sec-Fetch-Site, which page scripts cannot set, has to say same-origin.
  */
-function sameOrigin(req: Request): boolean {
+function sameOrigin(req: Request, trusted: readonly string[]): boolean {
   const origin = req.get("origin");
   if (!origin || origin === "null") return req.get("sec-fetch-site") === "same-origin";
-  let host: string;
+  let parsed: URL;
   try {
-    host = new URL(origin).host;
+    parsed = new URL(origin);
   } catch {
     return false;
   }
-  return host === req.get("host") || host === req.host;
+  return parsed.host === req.get("host") || parsed.host === req.host || trusted.includes(parsed.origin);
+}
+
+/** The origin of a URL (scheme, host and port), or null when it is not one. */
+function originOf(url: string): string | null {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return null;
+  }
 }
 
 function readCookie(req: Request, name: string): string | null {
@@ -53,10 +63,15 @@ function meta(req: Request): RequestMeta {
   return { ip: req.ip ?? null, userAgent: req.get("user-agent") ?? null };
 }
 
-/** Only a path on this site: no scheme, no `//host`, no backslashes or control characters. */
-function safeNext(raw: unknown): string {
+/**
+ * Only a path on this site: no scheme, no `//host`, no backslashes or control characters. The
+ * public app serves the account pages alone, so there only an /account path is a place to land.
+ */
+function safeNext(raw: unknown, surface: AccountsSurface): string {
   const next = typeof raw === "string" ? raw : "";
-  return /^\/(?![/\\])[^\\\x00-\x1f]*$/.test(next) ? next : "/";
+  const onSite = /^\/(?![/\\])[^\\\x00-\x1f]*$/.test(next);
+  if (surface === "panel") return onSite ? next : "/";
+  return onSite && /^\/account(\/|\?|$)/.test(next) ? next : "/account";
 }
 
 function wantsHtml(req: Request): boolean {
@@ -96,17 +111,37 @@ const bodies: express.RequestHandler[] = [express.urlencoded({ extended: false, 
 export interface AccountsHttp {
   /** CSRF: refuses a state-changing request from another origin. Mount before every route it protects. */
   sameOrigin: express.RequestHandler;
-  /** /login, /logout, /invite/:token, /account and /admin/api. */
+  /** /login, /logout, /invite/:token and /account; on the panel also /admin/api. */
   router: express.Router;
   /** Everything mounted after it needs a session with the role `panelAccess` names, and recent re-auth for settings writes. */
   guard: express.RequestHandler;
 }
 
 /**
- * `channels` adds the phone check by call and the Telegram link code to /account; without it those
- * sections do not show.
+ * Where the routes are served. The panel (tailnet only) has every account route and the console
+ * after sign-in. The public app has the sign-up routes alone: /login, /logout, /invite/:token and
+ * /account; a sign-in there lands on /account.
  */
-export function createAccountsHttp(accounts: Accounts, log: (line: string) => void = () => undefined, channels?: ChannelAccounts): AccountsHttp {
+export type AccountsSurface = "panel" | "public";
+
+export interface AccountsHttpOptions {
+  /** Makes invite links (on the public base URL) and sends them to the requester's own channels. */
+  invites: InviteLinks;
+  surface?: AccountsSurface;
+  /** Origins besides the request's own host that may post: the public base URL behind the Funnel. */
+  trustedOrigins?: () => readonly string[];
+  /** Adds the phone check by call, the Telegram link code and the email address to /account; without it those sections do not show. */
+  channels?: ChannelAccounts;
+  log?: (line: string) => void;
+}
+
+const DELIVERIES: readonly string[] = ["telegram", "email"] satisfies InviteDelivery[];
+
+export function createAccountsHttp(accounts: Accounts, options: AccountsHttpOptions): AccountsHttp {
+  const { invites, channels } = options;
+  const surface = options.surface ?? "panel";
+  const log = options.log ?? (() => undefined);
+  const trustedOrigins = () => (options.trustedOrigins?.() ?? []).map(originOf).filter((o): o is string => o !== null);
   const setSessionCookie = (res: Response, token: string) =>
     res.cookie(SESSION_COOKIE, token, { httpOnly: true, secure: true, sameSite: "strict", path: "/", maxAge: SESSION_ABSOLUTE_MS });
   const clearSessionCookie = (res: Response) =>
@@ -116,7 +151,7 @@ export function createAccountsHttp(accounts: Accounts, log: (line: string) => vo
     accounts.audit(entry).catch((err: unknown) => log(`[accounts] audit write failed: ${err instanceof Error ? err.message : String(err)}`));
 
   const sameOriginCheck: express.RequestHandler = (req, res, next) => {
-    if (!isWrite(req) || sameOrigin(req)) return next();
+    if (!isWrite(req) || sameOrigin(req, trustedOrigins())) return next();
     void audit({ action: "csrf", outcome: "denied", target: `${req.method} ${req.originalUrl}`, ip: req.ip ?? null, detail: { origin: req.get("origin") ?? null } });
     res.status(403).json({ error: "cross_origin", message: "This request did not come from this site." });
   };
@@ -176,10 +211,10 @@ export function createAccountsHttp(accounts: Accounts, log: (line: string) => vo
 
   const router = express.Router();
 
-  router.get("/login", (req, res) => html(res, 200, pages.loginPage({ next: safeNext(req.query.next) })));
+  router.get("/login", (req, res) => html(res, 200, pages.loginPage({ next: safeNext(req.query.next, surface) })));
 
   router.post("/login", ...bodies, async (req, res) => {
-    const next = safeNext(field(req, "next"));
+    const next = safeNext(field(req, "next"), surface);
     const username = field(req, "username");
     const result = await accounts.login(
       { username, password: field(req, "password"), totpCode: field(req, "totp"), replacesToken: readCookie(req, SESSION_COOKIE) },
@@ -259,7 +294,10 @@ export function createAccountsHttp(accounts: Accounts, log: (line: string) => vo
         currentSessionId: session.id,
         sessions: await accounts.listSessions(user),
         users: roleAtLeast(user.role, "admin") ? await accounts.listUsers() : null,
-        channels: channels ? { canCallCodes: channels.canCallCodes } : null,
+        channels: channels
+          ? { canCallCodes: channels.canCallCodes, canSendEmail: channels.canSendEmail, waitingEmail: await channels.waitingEmail(user) }
+          : null,
+        consoleLink: surface === "panel",
         ...extra,
       }),
     );
@@ -270,10 +308,10 @@ export function createAccountsHttp(accounts: Accounts, log: (line: string) => vo
 
   account.get("/", (_req, res) => accountView(res, 200));
 
-  account.get("/reauth", (req, res) => html(res, 200, pages.reauthPage({ next: safeNext(req.query.next), user: signedInOf(res).user })));
+  account.get("/reauth", (req, res) => html(res, 200, pages.reauthPage({ next: safeNext(req.query.next, surface), user: signedInOf(res).user })));
 
   account.post("/reauth", ...bodies, async (req, res) => {
-    const next = safeNext(field(req, "next"));
+    const next = safeNext(field(req, "next"), surface);
     const result = await accounts.reauth(signedInOf(res), { password: field(req, "password"), totpCode: field(req, "totp") }, meta(req));
     if (result.kind === "ok") return res.redirect(303, next);
     if (result.kind === "throttled") res.set("Retry-After", String(result.retryAfterSeconds));
@@ -367,6 +405,43 @@ export function createAccountsHttp(accounts: Accounts, log: (line: string) => vo
       await refreshed(req, res);
       accountView(res, ok ? 200 : 409, ok ? { message: "Telegram unlinked. That chat no longer reaches your agent." } : { error: "No Telegram chat is linked." });
     });
+
+    account.post("/email", ...bodies, async (req, res) => {
+      try {
+        const result = await channels.startEmailChange(signedInOf(res).user, field(req, "email"), meta(req));
+        switch (result.kind) {
+          case "sent":
+            return accountView(res, 200, { message: `We sent a link to ${result.email}. Open it within 24 hours to use that address.` });
+          case "no_mail":
+            return accountView(res, 503, { error: "Email is not set up on this server." });
+          case "taken":
+            return accountView(res, 409, { error: "That address belongs to another account." });
+          case "throttled":
+            res.set("Retry-After", String(result.retryAfterSeconds));
+            return accountView(res, 429, { error: `You changed your email 3 times this hour. Try again in ${Math.ceil(result.retryAfterSeconds / 60)} minutes.` });
+          case "send_failed":
+            return accountView(res, 502, { error: "The email could not be sent. Check the address, then try again." });
+        }
+      } catch (err) {
+        if (err instanceof AccountInputError) return accountView(res, 400, { error: err.message });
+        throw err;
+      }
+    });
+
+    account.post("/email/remove", async (req, res) => {
+      const ok = await channels.removeEmail(signedInOf(res).user, meta(req));
+      await refreshed(req, res);
+      accountView(res, ok ? 200 : 409, ok ? { message: "Email address removed." } : { error: "No email address is set." });
+    });
+
+    // The confirm link works without a session: the token alone names the user and the address.
+    // A GET only shows a button, so a mail scanner that fetches links does not confirm anything.
+    router.get("/account/email/confirm/:token", (req, res) => html(res, 200, pages.confirmEmailPage({ token: req.params.token })));
+    router.post("/account/email/confirm/:token", async (req, res) => {
+      const result = await channels.confirmEmail(String(req.params.token), meta(req));
+      if (result.kind === "confirmed") return html(res, 200, pages.emailConfirmedPage(result.email));
+      html(res, result.kind === "taken" ? 409 : 410, pages.emailNotConfirmedPage(result.kind));
+    });
   }
 
   account.post("/sessions/:id/revoke", async (req, res) => {
@@ -379,10 +454,18 @@ export function createAccountsHttp(accounts: Accounts, log: (line: string) => vo
     accountView(res, 200, { message: "Session revoked." });
   });
 
+  /** `deliver` empty: the link is shown on this page. telegram or email: it goes to the requester's own. */
   account.post("/invite", ...bodies, requireRole("admin"), requireRecentAuth, async (req, res) => {
+    const deliver = field(req, "deliver");
+    const input = { role: field(req, "role") || "member", phone: field(req, "phone") };
     try {
-      const { token } = await accounts.createInvite(signedInOf(res).user, { role: field(req, "role"), phone: field(req, "phone") }, meta(req));
-      accountView(res, 200, { inviteUrl: `${req.protocol}://${req.get("host")}/invite/${token}` });
+      if (DELIVERIES.includes(deliver)) {
+        const sent = await invites.send(signedInOf(res).user.id, { ...input, deliver: deliver as InviteDelivery }, "panel", meta(req));
+        if (sent.kind === "refused") return accountView(res, 400, { error: sent.reason });
+        return accountView(res, 200, { message: `Invite for ${sent.phone} (${sent.role}) sent to your ${sent.to === "telegram" ? "Telegram" : "email"}. It works once, for 7 days.` });
+      }
+      const { url } = await invites.create(signedInOf(res).user, input, "panel", meta(req));
+      accountView(res, 200, { inviteUrl: url });
     } catch (err) {
       if (err instanceof AccountInputError) return accountView(res, 400, { error: err.message });
       throw err;
@@ -401,9 +484,9 @@ export function createAccountsHttp(accounts: Accounts, log: (line: string) => vo
   admin.post("/invites", async (req, res) => {
     try {
       const body = (req.body ?? {}) as Record<string, unknown>;
-      const { token, invite } = await accounts.createInvite(signedInOf(res).user, { role: body.role, phone: body.phone }, meta(req));
+      const { url, invite } = await invites.create(signedInOf(res).user, { role: body.role, phone: body.phone }, "panel", meta(req));
       res.status(201).json({
-        url: `${req.protocol}://${req.get("host")}/invite/${token}`,
+        url,
         role: invite.role,
         phone: invite.phone,
         expiresAt: invite.expiresAt.toISOString(),
@@ -433,7 +516,7 @@ export function createAccountsHttp(accounts: Accounts, log: (line: string) => vo
     }
   });
 
-  router.use("/admin/api", admin);
+  if (surface === "panel") router.use("/admin/api", admin);
 
   return { sameOrigin: sameOriginCheck, router, guard };
 }

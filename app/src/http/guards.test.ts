@@ -38,4 +38,21 @@ describe("public guards", () => {
     expect((await fetch(`${s.base}/approve/a`, { method: "POST" })).status).toBe(200);
     await s.close();
   });
+
+  it("returns 429 after 10 sign-in or invite posts a minute from one IP", async () => {
+    const app = express();
+    app.use(rateLimit(PUBLIC_RATE_RULES, () => 0));
+    app.all(["/login", "/invite/t", "/account/email"], (_q, r) => r.send("ok"));
+    const s = await serve(app);
+    for (const path of ["/login", "/invite/t"]) {
+      const codes: number[] = [];
+      for (let i = 0; i < 11; i++) codes.push((await fetch(`${s.base}${path}`, { method: "POST" })).status);
+      expect({ path, codes: codes.slice(9) }).toEqual({ path, codes: [200, 429] });
+    }
+    const account: number[] = [];
+    for (let i = 0; i < 21; i++) account.push((await fetch(`${s.base}/account/email`, { method: "POST" })).status);
+    expect(account.slice(19)).toEqual([200, 429]);
+    expect((await fetch(`${s.base}/login`)).status).toBe(200);
+    await s.close();
+  });
 });

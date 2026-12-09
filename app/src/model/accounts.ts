@@ -35,6 +35,8 @@ export interface User {
   hasTotp: boolean;
   /** The Telegram chat this user linked with `/link`, or null. */
   telegramChatId: string | null;
+  /** An address a confirm link proved, or null. An unconfirmed address never lands here. */
+  email: string | null;
   createdAt: Date;
 }
 
@@ -89,7 +91,16 @@ export const TELEGRAM_CODE_TTL_MS = 10 * MINUTE_MS;
 export interface UserReach {
   telegramChatId: string | null;
   phone: string | null;
+  /** The confirmed email address, or null. */
+  email: string | null;
 }
+
+/** An email change waits for its confirm link this long; a user starts at most this many an hour. */
+export const EMAIL_CONFIRM_TTL_MS = 24 * 60 * MINUTE_MS;
+export const EMAIL_CHANGES_PER_HOUR = 3;
+
+/** Where an invite request came from, for the audit log. */
+export type InviteVia = "phone" | "telegram" | "panel" | "cli";
 
 /** Failures allowed before backoff starts, per bucket. An IP serves many usernames, so it gets more. */
 export const THROTTLE_FREE = { user: 5, ip: 20, telegram: 5 } as const;
@@ -140,6 +151,17 @@ export function parsePhone(raw: unknown): string {
     throw new AccountInputError("phone", "Use the international format, such as +14155550123.");
   }
   return phone;
+}
+
+const EMAIL_RE = /^[^\s@<>()",;:]+@[^\s@<>()",;:]+\.[^\s@<>()",;:]+$/;
+
+/** One plain address, stored lowercase: no display name, no list. */
+export function parseEmail(raw: unknown): string {
+  const email = String(raw ?? "").trim().toLowerCase();
+  if (email.length > 254 || !EMAIL_RE.test(email)) {
+    throw new AccountInputError("email", "Enter one email address, such as you@example.com.");
+  }
+  return email;
 }
 
 export function parseInviteRole(raw: unknown): InviteRole {

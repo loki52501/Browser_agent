@@ -131,13 +131,52 @@ function telegramSection(user: User, code?: { code: string; expiresAt: Date }): 
   return `<h2>Telegram</h2><p>Not linked.</p>${shown}<form method="post" action="/account/telegram/code"><button>Get a link code</button></form>`;
 }
 
+function emailSection(user: User, canSendEmail: boolean, waiting: { email: string; expiresAt: Date } | null): string {
+  const current = user.email
+    ? `<p>${esc(user.email)} (confirmed). Approval and verification links go here when Telegram does not reach you.</p>
+<form class="inline" method="post" action="/account/email/remove"><button>Remove</button></form>`
+    : `<p>None. Add one to get approval and verification links when Telegram does not reach you.</p>`;
+  const pending = waiting
+    ? `<p class="muted">Waiting for you to open the link sent to ${esc(waiting.email)} (until ${esc(waiting.expiresAt.toISOString().slice(0, 16).replace("T", " "))} UTC).</p>`
+    : "";
+  const form = canSendEmail
+    ? `<form method="post" action="/account/email">
+<label for="email">${user.email ? "New address" : "Address"}</label><input id="email" name="email" type="email" autocomplete="email" required>
+<button type="submit">Send a confirm link</button></form>`
+    : `<p class="muted">Email is not set up on this server.</p>`;
+  return `<h2>Email</h2>${current}${pending}${form}`;
+}
+
+export function confirmEmailPage(input: { token: string }): string {
+  return layout(
+    "Confirm your email",
+    `<h1>Confirm your email address</h1><p>Use this address for your agent's approval and verification links?</p>
+<form method="post" action="/account/email/confirm/${esc(input.token)}"><button type="submit">Confirm</button></form>`,
+  );
+}
+
+export function emailConfirmedPage(email: string): string {
+  return layout("Email confirmed", `<h1>Email confirmed</h1><p>${esc(email)} is now your address.</p><p><a href="/account">Your account</a></p>`);
+}
+
+export function emailNotConfirmedPage(reason: "invalid" | "taken"): string {
+  return layout(
+    "Email not confirmed",
+    `<h1>This link did not work</h1><p>${
+      reason === "taken" ? "That address belongs to another account." : "It was used already, replaced by a newer request, or it expired. Ask for a new one on your account page."
+    }</p><p><a href="/account">Your account</a></p>`,
+  );
+}
+
 export function accountPage(input: {
   user: User;
   currentSessionId: string;
   sessions: Session[];
   users: User[] | null;
   /** Null when the server has no channel linking (then neither section shows). */
-  channels?: { canCallCodes: boolean } | null;
+  channels?: { canCallCodes: boolean; canSendEmail?: boolean; waitingEmail?: { email: string; expiresAt: Date } | null } | null;
+  /** The panel links back to the console; the public app has no console. */
+  consoleLink?: boolean;
   telegramCode?: { code: string; expiresAt: Date };
   inviteUrl?: string;
   error?: string;
@@ -170,19 +209,24 @@ ${notice(input.error, input.message)}
 <h2>Phone</h2><form method="post" action="/account/phone">
 <label for="phone">Number</label><input id="phone" name="phone" value="${esc(user.phone ?? "")}" placeholder="+14155550123" required>
 <button type="submit">Save</button></form>
-${input.channels ? `${phoneCheck(user, input.channels.canCallCodes)}${telegramSection(user, input.telegramCode)}` : ""}
+${
+  input.channels
+    ? `${phoneCheck(user, input.channels.canCallCodes)}${telegramSection(user, input.telegramCode)}${emailSection(user, input.channels.canSendEmail ?? false, input.channels.waitingEmail ?? null)}`
+    : ""
+}
 ${
   input.users
     ? `<h2>Invite someone</h2>${input.inviteUrl ? `<p class="ok">Send this link to them. It works once, for 7 days:<br><code>${esc(input.inviteUrl)}</code></p>` : ""}
 <form method="post" action="/account/invite">
 <label for="invite-phone">Their phone</label><input id="invite-phone" name="phone" placeholder="+14155550123" required>
 <label for="invite-role">Role</label><select id="invite-role" name="role"><option value="member">member</option>${user.role === "owner" ? `<option value="admin">admin</option>` : ""}</select>
+<label for="invite-deliver">The link</label><select id="invite-deliver" name="deliver"><option value="">show it here</option><option value="telegram">send it to my Telegram</option><option value="email">send it to my email</option></select>
 <button type="submit">Create invite</button></form>
 <h2>Users</h2><table><tr><th>Username</th><th>Role</th><th>Status</th><th>Phone</th></tr>${input.users
         .map((u) => `<tr><td>${esc(u.username)}</td><td>${esc(u.role)}</td><td>${esc(u.status)}</td><td>${esc(u.phone ?? "")}</td></tr>`)
         .join("")}</table>`
     : ""
 }
-<p><a href="/">Back to the console</a></p>`,
+${input.consoleLink === false ? "" : `<p><a href="/">Back to the console</a></p>`}`,
   );
 }

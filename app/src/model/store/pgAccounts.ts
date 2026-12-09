@@ -91,6 +91,7 @@ function mapUser(row: Row): User {
     status: row.status as UserStatus,
     hasTotp: row.totp_secret_enc !== null,
     telegramChatId: row.telegram_chat_id == null ? null : String(row.telegram_chat_id),
+    email: row.email ?? null,
     createdAt: row.created_at,
   };
 }
@@ -482,13 +483,14 @@ export class AccountsStore {
 
   async reachOf(userId: UserId): Promise<UserReach> {
     const { rows } = await this.pool.query(
-      `SELECT telegram_chat_id, CASE WHEN phone_verified_at IS NOT NULL THEN phone_e164 END AS phone
+      `SELECT telegram_chat_id, CASE WHEN phone_verified_at IS NOT NULL THEN phone_e164 END AS phone, email
        FROM users WHERE id = $1 AND status = 'active'`,
       [userId],
     );
     return {
       telegramChatId: rows[0]?.telegram_chat_id == null ? null : String(rows[0].telegram_chat_id),
       phone: rows[0]?.phone ?? null,
+      email: rows[0]?.email ?? null,
     };
   }
 
@@ -613,6 +615,90 @@ export class AccountsStore {
       [userId],
     );
     return rows[0] ? String(rows[0].telegram_chat_id) : null;
+  }
+
+  /**
+   * Starts an email change: cancels the one waiting, if any, and records this one. Refused when
+   * another user has the address, or the user started `limit` changes since `windowStart`. The
+   * user's row is locked meanwhile, so two requests cannot both pass the count.
+   */
+  async openEmailChange(input: {
+    userId: UserId;
+    email: string;
+    tokenHash: string;
+    now: Date;
+    expiresAt: Date;
+    windowStart: Date;
+    limit: number;
+  }): Promise<{ kind: "ok" } | { kind: "taken" } | { kind: "throttled"; retryAt: Date }> {
+    return this.transaction(async (client) => {
+      await client.query(`SELECT id FROM users WHERE id = $1 FOR UPDATE`, [input.userId]);
+      const taken = await client.query(`SELECT 1 FROM users WHERE email = $1 AND id <> $2`, [input.email, input.userId]);
+      if (taken.rows[0]) return { kind: "taken" };
+      const recent = await client.query<{ created_at: Date }>(
+        `SELECT created_at FROM email_changes WHERE user_id = $1 AND created_at > $2 ORDER BY created_at`,
+        [input.userId, input.windowStart],
+      );
+      if (recent.rows.length >= input.limit) {
+        const oldest = recent.rows[recent.rows.length - input.limit].created_at;
+        return { kind: "throttled", retryAt: new Date(oldest.getTime() + (input.now.getTime() - input.windowStart.getTime())) };
+      }
+      await client.query(
+        `UPDATE email_changes SET cancelled_at = $2 WHERE user_id = $1 AND used_at IS NULL AND cancelled_at IS NULL`,
+        [input.userId, input.now],
+      );
+      await client.query(
+        `INSERT INTO email_changes (user_id, email, token_hash, expires_at, created_at) VALUES ($1, $2, $3, $4, $5)`,
+        [input.userId, input.email, input.tokenHash, input.expiresAt, input.now],
+      );
+      return { kind: "ok" };
+    });
+  }
+
+  /** The change waiting for its link, unexpired, or null. */
+  async waitingEmailChange(userId: UserId, now: Date): Promise<{ email: string; expiresAt: Date } | null> {
+    const { rows } = await this.pool.query(
+      `SELECT email, expires_at FROM email_changes
+       WHERE user_id = $1 AND used_at IS NULL AND cancelled_at IS NULL AND expires_at > $2`,
+      [userId, now],
+    );
+    return rows[0] ? { email: String(rows[0].email), expiresAt: rows[0].expires_at } : null;
+  }
+
+  /** Uses a waiting change's link: the address becomes the active user's, unless someone else confirmed it first. */
+  async useEmailChange(
+    tokenHash: string,
+    now: Date,
+  ): Promise<{ kind: "ok"; userId: UserId; email: string } | { kind: "invalid" } | { kind: "taken"; userId: UserId }> {
+    return this.transaction(async (client) => {
+      const { rows } = await client.query(
+        `SELECT c.id, c.user_id, c.email FROM email_changes c JOIN users u ON u.id = c.user_id
+         WHERE c.token_hash = $1 AND c.used_at IS NULL AND c.cancelled_at IS NULL AND c.expires_at > $2 AND u.status = 'active'
+         FOR UPDATE OF c`,
+        [tokenHash, now],
+      );
+      const change = rows[0];
+      if (!change) return { kind: "invalid" };
+      const userId = change.user_id as UserId;
+      const taken = await client.query(`SELECT 1 FROM users WHERE email = $1 AND id <> $2`, [change.email, userId]);
+      if (taken.rows[0]) return { kind: "taken", userId };
+      await client.query(`UPDATE email_changes SET used_at = $2 WHERE id = $1`, [change.id, now]);
+      await client.query(`UPDATE users SET email = $2, email_verified_at = $3, updated_at = now() WHERE id = $1`, [userId, change.email, now]);
+      return { kind: "ok", userId, email: String(change.email) };
+    });
+  }
+
+  /** Removes the user's address and any change waiting. Returns the address removed, or null. */
+  async removeEmail(userId: UserId, now: Date): Promise<string | null> {
+    return this.transaction(async (client) => {
+      await client.query(`UPDATE email_changes SET cancelled_at = $2 WHERE user_id = $1 AND used_at IS NULL AND cancelled_at IS NULL`, [userId, now]);
+      const { rows } = await client.query(
+        `UPDATE users u SET email = NULL, email_verified_at = NULL, updated_at = now() FROM users old
+         WHERE u.id = $1 AND old.id = u.id AND u.email IS NOT NULL RETURNING old.email`,
+        [userId],
+      );
+      return rows[0] ? String(rows[0].email) : null;
+    });
   }
 
   /** Links the chat to the owner when the owner has none and no one else has it. True when it linked. */

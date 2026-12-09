@@ -4,6 +4,24 @@ export type UserId = string & { readonly __brand: "UserId" };
 /** What a `/link <code>` sent from a Telegram chat did. */
 export type TelegramLinkOutcome = "linked" | "already_linked" | "invalid" | "chat_taken" | "throttled";
 
+/** Where a link for a user goes off the panel and the call: their linked Telegram chat or confirmed email. */
+export type LinkChannel = "telegram" | "email";
+
+/** Where an invite link is sent: the requester's own linked chat or confirmed email. */
+export type InviteDelivery = LinkChannel;
+
+/** An invite asked for on a channel, as said or typed (parsed by the accounts service). `role` defaults to member; `deliver` to Telegram, then email. */
+export interface InviteAsk {
+  phone: string;
+  role?: string;
+  deliver?: InviteDelivery;
+}
+
+/** What a channel reports back about an invite it asked for. It never carries the link. */
+export type InviteSent =
+  | { kind: "sent"; to: InviteDelivery; phone: string; role: "member" | "admin"; expiresAt: Date }
+  | { kind: "refused"; reason: string };
+
 /**
  * What the agent expects after a step: a URL (substring, or regex in `/…/`), an element
  * or text that appears, or text on the page. Checked by code after the step settles.
@@ -201,8 +219,8 @@ export interface TypeTextResult {
   focusMovedTo?: string;
 }
 
-/** Supported owner communication channels. */
-export type Channel = "terminal" | "telegram" | "phone" | "panel";
+/** Where tasks come from and messages go. `email` only carries links out (a user's confirmed address); no task starts there. */
+export type Channel = "terminal" | "telegram" | "phone" | "panel" | "email";
 
 /** What a channel may say about one inbound event it is timing (types and ids only, never text). */
 export interface ChannelEdge {
@@ -861,6 +879,8 @@ export type TaskEvent =
       level: ApprovalLevel;
       summary: string;
       approvalUrl?: string;
+      /** On a phone task: where the link was sent besides the call. */
+      linksSentTo?: LinkChannel;
       channel: Channel;
       at: number;
     }
@@ -878,6 +898,8 @@ export type TaskEvent =
       reason: string;
       url: string;
       portalUrl: string;
+      /** On a phone task: where the link was sent besides the call. */
+      linksSentTo?: LinkChannel;
       channel: Channel;
       at: number;
     }

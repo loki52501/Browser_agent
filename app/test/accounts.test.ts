@@ -3,6 +3,7 @@ import type { AddressInfo } from "node:net";
 import express from "express";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createAccountsHttp, SESSION_COOKIE } from "../src/accounts/http";
+import { InviteLinks } from "../src/accounts/invites";
 import { Accounts } from "../src/accounts/service";
 import { encryptSecret, generateTotpCode, generateTotpSecretBase32, hashPasscode, hashToken } from "../src/auth/crypto";
 import type { User } from "../src/model/accounts";
@@ -76,7 +77,7 @@ describe.skipIf(!pgAvailable)("accounts over HTTP (P2 rules)", () => {
   async function newUser(role: "admin" | "member"): Promise<{ user: User; username: string; totp: string | null }> {
     seq += 1;
     const username = `${role}${seq}`;
-    const { token } = await accounts.createInvite(owner, { role, phone: `+1555010${String(seq).padStart(4, "0")}` }, { ip: null, userAgent: null });
+    const { token } = await accounts.createInvite(owner, { role, phone: `+1555010${String(seq).padStart(4, "0")}`, via: "cli" }, { ip: null, userAgent: null });
     const totp = role === "admin" ? generateTotpSecretBase32() : null;
     const result = await accounts.acceptInvite(
       token,
@@ -113,7 +114,7 @@ describe.skipIf(!pgAvailable)("accounts over HTTP (P2 rules)", () => {
 
     const app = express();
     app.set("trust proxy", "loopback");
-    const http = createAccountsHttp(accounts);
+    const http = createAccountsHttp(accounts, { invites: new InviteLinks({ accounts, userOf: async (id) => (await store.credentials(id))?.user ?? null, publicBaseUrl: () => "https://agent.example" }) });
     app.use(http.sameOrigin, http.router, http.guard);
     app.get("/settings/api", (_req, res) => res.json({ providers: [] }));
     app.put("/settings/api/limits", (_req, res) => res.json({ ok: true }));

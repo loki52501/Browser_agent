@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import express from "express";
-import { NO_CHANNEL_TAP, type ChannelEdge, type ChannelTap, type UserId } from "../model/types";
+import { NO_CHANNEL_TAP, type ChannelEdge, type ChannelTap, type InviteAsk, type InviteSent, type LinkChannel, type UserId } from "../model/types";
 import type { Runner } from "../runner/Runner";
 import type { PhoneContext } from "./phoneContext";
 import type {
@@ -47,8 +47,9 @@ export const VAPI_SYSTEM_PROMPT = [
   "Never say a task is finished, and never invent a result, unless a system message has told you.",
   "If a tool call fails, errors or returns nothing, say plainly that you cannot reach the browser right now and nothing is running; never pretend a search is in progress.",
   "When a system message asks for a decision, put the question to the caller in one sentence and call decide with approve or cancel.",
-  "When a system message says human verification, login, MFA, or a bot check is needed, tell the caller to open the Verification Portal link sent to their Telegram or screen, and if they tell you they finished or want to cancel, call decide with approve or cancel.",
+  "When a system message says human verification, login, MFA, or a bot check is needed, tell the caller where the Verification Portal link was sent (Telegram, email or their screen, as the message says), never reading the link itself, and if they tell you they finished or want to cancel, call decide with approve or cancel.",
   "When a system message says a request is taking longer, tell the caller you will call them back with the answer and ask if they have any other questions; keep the call open. Anything else they ask goes to start_task as usual and runs alongside. When they have nothing else, say goodbye and call endCall.",
+  "When the caller asks you to invite someone (give a person an account or access), never use start_task for it. Ask for the person's phone number with the country code, read it back digit by digit, and call invite_user only after the caller says it is right. The role is member unless the caller says admin. The link goes to the caller's own Telegram, or their email if they ask for email; never read a link or code aloud, only say where it was sent, as the tool result tells you.",
   "If the caller asks the same thing again, call run_again.",
   "If they ask how it is going, call task_status.",
   "If they ask to stop or cancel the current task, call stop_task.",
@@ -173,6 +174,28 @@ export const VAPI_TOOLS: object[] = [
   {
     type: "function",
     function: {
+      name: "invite_user",
+      description:
+        "Invite a person to get their own account. Call only after reading the number back digit by digit and the caller confirming it. The single-use link goes to the caller's own Telegram or email, never into this call.",
+      parameters: {
+        type: "object",
+        properties: {
+          phone: { type: "string", description: "The invited person's phone number with country code, e.g. +14155550123." },
+          role: { type: "string", enum: ["member", "admin"], description: "member unless the caller asks for admin." },
+          deliver: {
+            type: "string",
+            enum: ["telegram", "email"],
+            description: "Where the caller gets the link: telegram (default) or email when they ask for email.",
+          },
+        },
+        required: ["phone"],
+      },
+    },
+    messages: [{ type: "request-start", content: "" }],
+  },
+  {
+    type: "function",
+    function: {
       name: "stop_task",
       description: "Stop or cancel the currently active browser task.",
       parameters: {
@@ -226,6 +249,8 @@ export type VapiCaller =
       /** The caller's details and recent requests for get_context / remember; without it they say so. */
       context?: PhoneContext;
       onCallEvent?: (event: VapiCallEvent) => Promise<void> | void;
+      /** invite_user for this caller: the link goes to their own Telegram or email, never into the call. */
+      invite?: (ask: InviteAsk) => Promise<InviteSent>;
     }
   | { kind: "refused"; reply: string; hangUpWith?: string };
 
@@ -284,6 +309,22 @@ function parseArgs(raw: unknown): Record<string, unknown> {
     }
   }
   return {};
+}
+
+/** Where a link went, as the assistant says it: Telegram unless it went by email, or the panel screen when neither. */
+function linkPlace(sentTo: LinkChannel | undefined): string {
+  return sentTo === "email" ? "email" : sentTo === "telegram" ? "Telegram" : "Telegram or screen";
+}
+
+/** A number read out digit by digit: "+14155550123" is "plus 1 4 1 5 ...". */
+export function spokenDigits(phone: string): string {
+  return phone.replace(/^\+/, "plus ").replace(/(\d)(?=\d)/g, "$1 ");
+}
+
+/** What the assistant says about an invite. The outcome has no link, so none can be spoken. */
+export function inviteSpeech(sent: InviteSent): string {
+  if (sent.kind === "refused") return `No invite was sent: ${sent.reason}`;
+  return `Done. The invite for ${spokenDigits(sent.phone)} as ${sent.role === "admin" ? "an admin" : "a member"} was sent to your ${sent.to === "telegram" ? "Telegram" : "email"}. It works once, for 7 days. Tell the caller where it went; never read a link.`;
 }
 
 async function runToolCall(
@@ -426,6 +467,18 @@ async function runToolCall(
       return st.goal
         ? oneLine(`Currently working on: ${st.goal}.`)
         : "Currently working on a task.";
+    }
+
+    case "invite_user": {
+      if (!caller.invite) return "Invites cannot be made on this call.";
+      const phone = typeof args.phone === "string" ? args.phone : "";
+      if (!phone.trim()) return "Ask for the person's phone number with the country code first.";
+      const sent = await caller.invite({
+        phone,
+        ...(typeof args.role === "string" ? { role: args.role } : {}),
+        ...(args.deliver === "email" || args.deliver === "telegram" ? { deliver: args.deliver } : {}),
+      });
+      return inviteSpeech(sent);
     }
 
     case "stop_task": {
@@ -748,14 +801,14 @@ export function createVapiSender(opts: VapiSenderOptions): ChannelSender {
       const msg =
         prompt.level === "one_tap"
           ? `The browser is ready for the next step: ${prompt.summary}. Ask the caller whether to go ahead, then call decide with their answer.`
-          : `A security-sensitive step requires the caller's approval page: ${prompt.summary}. Tell the caller to open the approval link sent to their Telegram or screen.`;
+          : `A security-sensitive step requires the caller's approval page: ${prompt.summary}. Tell the caller "I sent the approval link to your ${linkPlace(prompt.linksSentTo)}"; never read the link.`;
       await postControlMessage(prompt.userId, msg);
     },
 
     async sendHandoffRequest(prompt: ChannelHandoffPrompt): Promise<void> {
       await postControlMessage(
         prompt.userId,
-        `The website needs the caller's verification: ${prompt.reason}. Tell the caller to open the Verification Portal link sent to their Telegram or screen to complete login, MFA, or bot check, then tap Resume or tell you when done.`
+        `The website needs the caller's verification: ${prompt.reason}. Tell the caller "I sent the Verification Portal link to your ${linkPlace(prompt.linksSentTo)}"; never read the link. They open it to complete login, MFA, or bot check, then tap Resume or tell you when done.`
       );
     },
 

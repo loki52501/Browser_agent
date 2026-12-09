@@ -4,6 +4,7 @@
  * acts for anyone else.
  */
 import type { ChannelAccounts } from "./accounts/channels";
+import type { InviteLinks } from "./accounts/invites";
 import type { PhoneLine } from "./harness";
 import type { UserId } from "./model/accounts";
 import type { Runner } from "./runner/Runner";
@@ -30,8 +31,11 @@ export function phoneCallers(directory: Directory, harnessOf: HarnessOf): (call:
   };
 }
 
-/** A linked chat reaches its user's runner; `/link` and strangers go to the directory. */
-export function telegramChats(directory: Directory, harnessOf: HarnessOf): TelegramChats {
+/**
+ * A linked chat reaches its user's runner; `/link` and strangers go to the directory. `/invite`
+ * acts for the chat's user, and its link goes to that user's own chat or email.
+ */
+export function telegramChats(directory: Directory, harnessOf: HarnessOf, invites: Pick<InviteLinks, "send">): TelegramChats {
   return {
     runnerFor: async (chatId) => {
       const userId = await directory.userOfChat(chatId);
@@ -39,5 +43,9 @@ export function telegramChats(directory: Directory, harnessOf: HarnessOf): Teleg
     },
     link: (chatId, code) => directory.linkTelegram(chatId, code),
     stranger: (chatId) => directory.strangerChat(chatId),
+    invite: async (chatId, ask) => {
+      const userId = await directory.userOfChat(chatId);
+      return userId ? invites.send(userId, ask, "telegram", { ip: null, userAgent: `telegram:${chatId}` }) : null;
+    },
   };
 }

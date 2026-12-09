@@ -1,5 +1,5 @@
 import type { Store } from "../model/store/Store";
-import type { CallRecord, TaskEvent, TerminalTaskStatus } from "../model/types";
+import type { CallRecord, LinkChannel, TaskEvent, TerminalTaskStatus } from "../model/types";
 import { NOOP_TELEMETRY, type Telemetry } from "../monitor/Telemetry";
 import type { Runner } from "./Runner";
 
@@ -118,16 +118,26 @@ function formatFinishedSpeech(
 }
 
 /** Spoken on a call-back when a site needs the owner to pass a security check. */
-export const HANDOFF_CALLBACK_TEXT =
-  "Hi, it's your personal agent. A website needs you to pass a quick security check before I can finish your request. I've sent the Verification Portal link to your Telegram: open it, solve the check, then tap Resume or tell me you're done.";
+export function handoffCallbackText(sentTo: LinkChannel = "telegram"): string {
+  return `Hi, it's your personal agent. A website needs you to pass a quick security check before I can finish your request. I've sent the Verification Portal link to your ${linkPlace(sentTo)}: open it, solve the check, then tap Resume or tell me you're done.`;
+}
+export const HANDOFF_CALLBACK_TEXT = handoffCallbackText("telegram");
+
+/** Where a link went, as spoken. Links themselves are never spoken. */
+function linkPlace(sentTo: LinkChannel | undefined): string {
+  return sentTo === "email" ? "email" : "Telegram";
+}
 
 function formatApprovalSpeech(
   event: Extract<TaskEvent, { type: "approval-requested" }>
 ): string {
+  const place = linkPlace(event.linksSentTo);
   if (event.level === "one_tap") {
-    return `Approval needed: ${event.summary}. An approval link was sent to Telegram. Ask the caller to approve on Telegram or say approve or cancel.`;
+    return event.linksSentTo === "email"
+      ? `Approval needed: ${event.summary}. An approval link was sent to the caller's email. Ask the caller to say approve or cancel; never read the link.`
+      : `Approval needed: ${event.summary}. An approval link was sent to Telegram. Ask the caller to approve on Telegram or say approve or cancel.`;
   }
-  return `Security approval needed: ${event.summary}. Tell the caller that an approval link was sent to their Telegram.`;
+  return `Security approval needed: ${event.summary}. Tell the caller "I sent the approval link to your ${place}"; never read the link.`;
 }
 
 function isTerminalStatus(status: string): status is TerminalTaskStatus {
@@ -638,7 +648,7 @@ export class PhoneCallCoordinator {
           type: "add-message",
           message: {
             role: "system",
-            content: `A website needs the caller to pass a security check (${event.reason}). Tell them right away, even if you are in the middle of something else: the Verification Portal link is on their Telegram; they open it, solve the check, then tap Resume or tell you they're done (then call decide with approve).`,
+            content: `A website needs the caller to pass a security check (${event.reason}). Tell them right away, even if you are in the middle of something else, and say "I sent the link to your ${linkPlace(event.linksSentTo)}"; never read the link. They open it, solve the check, then tap Resume or tell you they're done (then call decide with approve).`,
           },
           triggerResponseEnabled: true,
         });
@@ -651,11 +661,11 @@ export class PhoneCallCoordinator {
     }
 
     // Nobody is on the line: call the task's user back, or the check expires unseen.
-    // The runner has already sent the portal link to Telegram.
+    // The runner has already sent the portal link to Telegram or email.
     await this.enqueuePhoneCallback(
       event.taskId,
       conversationId,
-      { text: HANDOFF_CALLBACK_TEXT, kind: "handoff" },
+      { text: handoffCallbackText(event.linksSentTo), kind: "handoff" },
       null
     );
   }

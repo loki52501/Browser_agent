@@ -25,6 +25,7 @@ import { freshSchema, pgAvailable, pgTestUrl } from "./pgTestDb";
 const KEY = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const SHOP = "http://127.0.0.1:4100";
 const META = { ip: null, userAgent: null };
+const noInvites = { send: async () => ({ kind: "refused" as const, reason: "Not in this test." }) };
 
 class FakeTelegram implements TelegramApi {
   sent: Array<{ chatId: string; text: string; buttons?: TelegramButton[] }> = [];
@@ -263,7 +264,7 @@ describe.skipIf(!pgAvailable)("phone calls and Telegram chats reach their own us
 
     it("runs a linked chat's messages in its user's harness, the owner's chat from the environment included", async () => {
       const api = new FakeTelegram();
-      const chats = telegramChats(channels, harnessOf);
+      const chats = telegramChats(channels, harnessOf, noInvites);
       await handleTelegramUpdate(message("200", "find shoes", 11), { api, chats });
       await handleTelegramUpdate(message("100", "find socks", 12), { api, chats });
       expect(member.submitted.at(-1)).toEqual({ channel: "telegram", externalId: "11", text: "find shoes" });
@@ -276,7 +277,7 @@ describe.skipIf(!pgAvailable)("phone calls and Telegram chats reach their own us
 
     it("gives an unknown chat one short reply and one audit row, then links it with /link", async () => {
       const api = new FakeTelegram();
-      const chats = telegramChats(channels, harnessOf);
+      const chats = telegramChats(channels, harnessOf, noInvites);
       await handleTelegramUpdate(message("300", "buy a car"), { api, chats });
       await handleTelegramUpdate(message("300", "hello?"), { api, chats });
       expect(api.sent).toEqual([{ chatId: "300", text: STRANGER_CHAT_REPLY }]);
@@ -294,7 +295,7 @@ describe.skipIf(!pgAvailable)("phone calls and Telegram chats reach their own us
 
     it("lets a chat's buttons decide only its own user's approvals", async () => {
       const api = new FakeTelegram();
-      const chats = telegramChats(channels, harnessOf);
+      const chats = telegramChats(channels, harnessOf, noInvites);
       const ownersApproval = await pendingApproval(owner, "one_tap");
       await handleTelegramUpdate({ callback_query: { id: "cb1", data: `approve:${ownersApproval}`, message: { chat: { id: 200 } } } }, { api, chats });
       expect((await stores.forUser(owner.user.id).approvals.get(ownersApproval))?.status).toBe("pending");

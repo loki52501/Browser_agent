@@ -57,6 +57,7 @@ import type {
   PageStateRaw,
   PageViewMemory,
   StepExpect,
+  LinkChannel,
 } from "../model/types";
 import { WAIT_FOR_MAX_SECONDS } from "../model/types";
 import {
@@ -137,7 +138,7 @@ const SECRET_REJECTION_REASON =
   "Passcodes and codes must only be entered on the approval page. Please change your passcode now.";
 
 const TELEGRAM_MISSING_REASON =
-  "Approval and verification links go to Telegram, and Telegram does not reach this user (no bot, or no chat linked on their account page)";
+  "Approval and verification links go to Telegram or a confirmed email, and neither reaches this user (no Telegram chat linked and no email confirmed on their account page)";
 
 const OUTCOME_UNKNOWN_TEXT =
   "Process restarted mid-step; outcome unknown. Do not assume this step succeeded or re-run blindly—inspect the page first.";
@@ -309,6 +310,12 @@ export interface TaskRunnerDeps {
   learner?: Learner;
   /** True when Telegram reaches this runner's user (a bot is set up and they linked a chat). */
   telegramConfigured?: () => boolean | Promise<boolean>;
+  /**
+   * Where a phone task's approval and verification links go besides the call: the user's linked
+   * Telegram, else their confirmed email, else null (the task cannot wait for one). Without it,
+   * `telegramConfigured` decides alone.
+   */
+  linksGoTo?: () => Promise<LinkChannel | null>;
   onAfterTaskFinished?: (taskId: string) => void | Promise<void>;
   now?: () => Date;
   /**
@@ -668,6 +675,7 @@ export class TaskRunner implements Runner {
   private readonly episodes?: EpisodeWriter;
   private readonly learner?: Learner;
   private readonly telegramConfigured?: () => boolean | Promise<boolean>;
+  private readonly linksGoTo?: () => Promise<LinkChannel | null>;
   private readonly onAfterTaskFinished?: (taskId: string) => void | Promise<void>;
   private readonly now: () => Date;
   private readonly scopeModel?: string;
@@ -738,6 +746,7 @@ export class TaskRunner implements Runner {
     this.episodes = deps.episodes;
     this.learner = deps.learner;
     this.telegramConfigured = deps.telegramConfigured;
+    this.linksGoTo = deps.linksGoTo;
     this.onAfterTaskFinished = deps.onAfterTaskFinished;
     this.now = deps.now ?? (() => new Date());
     this.scopeModel = deps.scopeModel;
@@ -3488,7 +3497,8 @@ export class TaskRunner implements Runner {
       if (classification.needsApproval) {
         needsApproval = true;
         const task = run.task;
-        if (task.channel === "phone" && (await this.telegramConfigured?.()) === false) {
+        const linksTo = await this.phoneLinksGoTo(task);
+        if (linksTo === null) {
           await this.store.toolCalls.append({
             id: run.toolCallId,
             taskId: task.id,
@@ -3518,7 +3528,8 @@ export class TaskRunner implements Runner {
           site,
           summary,
           run.settings.approvalTimeoutSeconds,
-          classification.record ?? null
+          classification.record ?? null,
+          linksTo
         );
         run.approvalIds.push(approvalResult.approval.id);
         this.recordTaskApprovalId(task.id, approvalResult.approval.id);
@@ -3530,6 +3541,7 @@ export class TaskRunner implements Runner {
           level,
           summary,
           approvalUrl: approvalResult.approvalUrl,
+          ...(linksTo ? { linksSentTo: linksTo } : {}),
           channel: task.channel,
           at: this.now().getTime(),
         });
@@ -4712,7 +4724,8 @@ export class TaskRunner implements Runner {
     takeLookAndRecordToolCall = true
   ): Promise<{ isError: boolean; cancelled: boolean; resultText: string }> {
     const startMs = Date.now();
-    if (task.channel === "phone" && (await this.telegramConfigured?.()) === false) {
+    const linksTo = await this.phoneLinksGoTo(task);
+    if (linksTo === null) {
       await this.store.toolCalls.append({
         id: toolCallId,
         taskId: task.id,
@@ -4744,7 +4757,6 @@ export class TaskRunner implements Runner {
         : settings.handoffTimeoutSeconds;
     const expiresAt = new Date(this.now().getTime() + handoffSeconds * 1000);
 
-    const copyToTelegram = task.channel === "phone" && (await this.telegramConfigured?.()) === true;
     const handoff = await this.store.transaction(async (tx) => {
       const created = await tx.handoffs.create({
         taskId: task.id,
@@ -4762,6 +4774,7 @@ export class TaskRunner implements Runner {
         reason,
         url: currentUrl || this.shopUrl,
         portalUrl,
+        ...(linksTo ? { linksSentTo: linksTo } : {}),
       };
       await tx.outbox.enqueue({
         taskId: task.id,
@@ -4771,11 +4784,11 @@ export class TaskRunner implements Runner {
         payload,
         nextAttemptAt: this.now(),
       });
-      if (copyToTelegram) {
+      if (linksTo) {
         await tx.outbox.enqueue({
           taskId: task.id,
           conversationId: task.conversationId,
-          channel: "telegram",
+          channel: linksTo,
           kind: "handoff_request",
           payload,
           nextAttemptAt: this.now(),
@@ -4791,6 +4804,7 @@ export class TaskRunner implements Runner {
       reason,
       url: currentUrl || this.shopUrl,
       portalUrl,
+      ...(linksTo ? { linksSentTo: linksTo } : {}),
       channel: task.channel,
       at: this.now().getTime(),
     });
@@ -5395,6 +5409,18 @@ export class TaskRunner implements Runner {
     if (started) this.launchAiTask(started);
   }
 
+  /**
+   * Where a phone task's approval or verification link goes besides the call: Telegram, else a
+   * confirmed email; null when neither reaches the user; undefined for a task off the phone, or
+   * when the runner cannot tell (no copy is sent then).
+   */
+  private async phoneLinksGoTo(task: TaskRecord): Promise<LinkChannel | null | undefined> {
+    if (task.channel !== "phone") return undefined;
+    if (this.linksGoTo) return this.linksGoTo();
+    const telegram = await this.telegramConfigured?.();
+    return telegram === undefined ? undefined : telegram ? "telegram" : null;
+  }
+
   private async createPendingApproval(
     task: TaskRecord,
     toolCallId: string,
@@ -5403,7 +5429,8 @@ export class TaskRunner implements Runner {
     site: string,
     summary: string,
     ttlSeconds: number,
-    facts: GateDecisionRecord | null = null
+    facts: GateDecisionRecord | null = null,
+    linksTo: LinkChannel | undefined = undefined
   ): Promise<{ approval: ApprovalRecord; rawToken: string; approvalUrl?: string }> {
     let approval: ApprovalRecord;
     let rawToken: string;
@@ -5449,7 +5476,6 @@ export class TaskRunner implements Runner {
         ? `${baseUrl}/approve/${encodeURIComponent(approval.id)}?token=${encodeURIComponent(rawToken)}`
         : undefined;
 
-    const copyToTelegram = task.channel === "phone" && (await this.telegramConfigured?.()) === true;
     await this.store.transaction(async (tx) => {
       await tx.tasks.updateStatus(task.id, "waiting_approval");
       const payload = {
@@ -5458,6 +5484,7 @@ export class TaskRunner implements Runner {
         level,
         summary,
         ...(approvalUrl ? { approvalUrl } : {}),
+        ...(linksTo ? { linksSentTo: linksTo } : {}),
       };
       await tx.outbox.enqueue({
         taskId: task.id,
@@ -5467,11 +5494,11 @@ export class TaskRunner implements Runner {
         payload,
         nextAttemptAt: this.now(),
       });
-      if (copyToTelegram) {
+      if (linksTo) {
         await tx.outbox.enqueue({
           taskId: task.id,
           conversationId: task.conversationId,
-          channel: "telegram",
+          channel: linksTo,
           kind: "approval_request",
           payload,
           nextAttemptAt: this.now(),

@@ -5,8 +5,9 @@ export type MailMessage = {
   text: string;
 };
 
-/** Email delivery adapter for fallback approval verification codes. */
+/** Email delivery: approval fallback codes, and links sent to a user's own confirmed address. */
 export interface MailAdapter {
   isConfigured(): boolean;
+  send(message: MailMessage): Promise<void>;
   sendCode(to: string, code: string, summary: string): Promise<void>;
 }

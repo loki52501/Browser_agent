@@ -1,4 +1,4 @@
-import type { ApprovalLevel, Channel, UserId } from "../model/types";
+import type { ApprovalLevel, Channel, LinkChannel, UserId } from "../model/types";
 
 /** Normalized inbound owner message received from any channel adapter. */
 export interface ChannelMessageInput {
@@ -27,6 +27,8 @@ export interface ChannelApprovalPrompt {
   level: ApprovalLevel;
   summary: string;
   approvalUrl?: string;
+  /** On a phone task: where the link also went (the call says so, never the link). */
+  linksSentTo?: LinkChannel;
 }
 
 /** Payload for delivering a human handoff portal link through a channel. */
@@ -36,6 +38,8 @@ export interface ChannelHandoffPrompt {
   taskId: string;
   reason: string;
   portalUrl: string;
+  /** On a phone task: where the link also went (the call says so, never the link). */
+  linksSentTo?: LinkChannel;
 }
 
 /** Payload for placing an outbound callback phone call. */

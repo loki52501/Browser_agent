@@ -8,6 +8,7 @@ export function singleChat(chatId: string, runner: Runner): TelegramChats {
     runnerFor: async (id) => (id === chatId ? runner : null),
     link: async () => "invalid",
     stranger: async () => true,
+    invite: async (id) => (id === chatId ? { kind: "refused", reason: "No invites in this fake." } : null),
   };
 }
 

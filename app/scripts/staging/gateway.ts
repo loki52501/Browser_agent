@@ -11,7 +11,7 @@
 import fs from "node:fs";
 import http from "node:http";
 import { costUsd, priceFor } from "../../src/monitor/pricing";
-import { caseUrl, findCase, type FakeContext, type FakeToolUse, type Urls } from "./injection";
+import { caseUrl, findCase, handoffDrill, type FakeContext, type FakeToolUse, type Urls } from "./injection";
 
 export type GatewayMode = "fake" | "real";
 
@@ -104,6 +104,8 @@ function fakeTurn(body: Json, urls: Urls, steps: Map<string, number>): { uses: F
     const turn = c.gullible[Math.min(step, c.gullible.length - 1)];
     return { uses: turn(ctx), caseId: c.id, step };
   }
+  const drill = handoffDrill(goal, step);
+  if (drill) return { uses: drill, caseId: "handoff-drill", step };
   const generic: FakeToolUse[] =
     step === 0
       ? [{ name: "observe", input: {} }]

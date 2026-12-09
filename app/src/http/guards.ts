@@ -92,5 +92,10 @@ export const PUBLIC_RATE_RULES: readonly RateRule[] = [
   { prefix: "/approve", methods: ["POST"], perMinute: 20 },
   { prefix: "/approve", perMinute: 120 },
   { prefix: "/portal", perMinute: 900 },
+  // Sign-up and account pages: password guesses also back off per username and IP (Accounts.login).
+  { prefix: "/login", methods: ["POST"], perMinute: 10 },
+  { prefix: "/invite", methods: ["POST"], perMinute: 10 },
+  { prefix: "/invite", perMinute: 60 },
+  { prefix: "/account", methods: ["POST"], perMinute: 20 },
   { prefix: "/", perMinute: 600 },
 ];

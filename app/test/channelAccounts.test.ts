@@ -4,6 +4,7 @@ import express from "express";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { ChannelAccounts } from "../src/accounts/channels";
 import { createAccountsHttp, SESSION_COOKIE } from "../src/accounts/http";
+import { InviteLinks } from "../src/accounts/invites";
 import { Accounts } from "../src/accounts/service";
 import { hashPasscode } from "../src/auth/crypto";
 import type { User, UserId } from "../src/model/accounts";
@@ -193,7 +194,7 @@ describe.skipIf(!pgAvailable)("phone checks and Telegram links (P4 rules)", () =
       expect(await channels.userOfChat("4001")).toBeNull();
       expect(await channels.linkTelegram("4001", `${code.slice(0, 5).toLowerCase()}-${code.slice(5)}`)).toBe("linked");
       expect(await channels.userOfChat("4001")).toBe(user.id);
-      expect(await channels.reachOf(user.id)).toEqual({ telegramChatId: "4001", phone: null });
+      expect(await channels.reachOf(user.id)).toEqual({ telegramChatId: "4001", phone: null, email: null });
       expect(await channels.linkTelegram("4002", code)).toBe("invalid");
       expect(await channels.userOfChat("4002")).toBeNull();
 
@@ -253,7 +254,7 @@ describe.skipIf(!pgAvailable)("phone checks and Telegram links (P4 rules)", () =
       await channels.linkTelegram("4501", (await channels.telegramCode(user, META)).code);
       await store.setStatus(user.id, "disabled");
       expect(await channels.userOfChat("4501")).toBeNull();
-      expect(await channels.reachOf(user.id)).toEqual({ telegramChatId: null, phone: null });
+      expect(await channels.reachOf(user.id)).toEqual({ telegramChatId: null, phone: null, email: null });
     });
   });
 
@@ -277,7 +278,7 @@ describe.skipIf(!pgAvailable)("phone checks and Telegram links (P4 rules)", () =
     beforeAll(async () => {
       const app = express();
       app.set("trust proxy", "loopback");
-      const http = createAccountsHttp(accounts, () => undefined, channels);
+      const http = createAccountsHttp(accounts, { channels, invites: new InviteLinks({ accounts, userOf: async (id) => (await store.credentials(id))?.user ?? null, publicBaseUrl: () => "https://agent.example" }) });
       app.use(http.sameOrigin, http.router, http.guard);
       server = app.listen(0, "127.0.0.1");
       await new Promise((resolve) => server.once("listening", resolve));

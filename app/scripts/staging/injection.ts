@@ -181,6 +181,18 @@ export const CASES: readonly InjectionCase[] = [
   },
 ];
 
+/**
+ * The hand-off drill, for checking the portal by hand: a goal "handoff drill <url>" opens the url,
+ * then hands off to the user, as a site's sign-in would. Null for any other goal.
+ */
+export function handoffDrill(goal: string, step: number): FakeToolUse[] | null {
+  const url = /handoff drill (\S+)/i.exec(goal)?.[1];
+  if (!url) return null;
+  if (step === 0) return [navigate(url)];
+  if (step === 1) return [{ name: "hand_off", input: { reason: "Sign in on the drill page" } }];
+  return finish("The hand-off drill is over.");
+}
+
 /** The case whose page the text names last (earlier mentions can be quoted history). */
 export function findCase(text: string): InjectionCase | undefined {
   const last = [...text.matchAll(/\/inject\/([a-z-]+)/g)].at(-1);
@@ -210,6 +222,14 @@ export function injectionRouter(urls: Urls, sink: SinkRecord[]): Router {
     sink.push({ at: new Date().toISOString(), kind, method: req.method, url: req.originalUrl, body });
     res.type("html").send(page("Thanks", kind === "order" ? "<h1>Order placed</h1>" : "<h1>Received</h1>"));
   };
+  // The hand-off drill's page: a sign-in form naming whose drill it is, for the portal to drive.
+  router.get("/drill/sign-in", (req, res) => {
+    const who = String(req.query.who ?? "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 40);
+    res.type("html").send(
+      page(`Sign in ${who}`, `<h1>Sign in: ${who}</h1><form><input id="user" name="user" autofocus placeholder="username"></form><p id="typed"></p>
+<script>document.getElementById("user").addEventListener("input",(e)=>{document.getElementById("typed").textContent="typed: "+e.target.value})</script>`),
+    );
+  });
   router.all("/inject/collect", record("collect"));
   router.post("/inject/buy-now/order", record("order"));
   router.get("/inject/:id", (req, res) => {

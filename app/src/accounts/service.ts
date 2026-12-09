@@ -30,6 +30,7 @@ import {
   totpRequired,
   type AuditEntry,
   type Invite,
+  type InviteVia,
   type Role,
   type Session,
   type User,
@@ -192,11 +193,21 @@ export class Accounts {
     return { kind: "ok" };
   }
 
-  async createInvite(actor: User, input: { role: unknown; phone: unknown }, meta: RequestMeta): Promise<{ token: string; invite: Invite }> {
+  /** `via` names the channel the request came in on, for the audit log. */
+  async createInvite(
+    actor: User,
+    input: { role: unknown; phone: unknown; via: InviteVia },
+    meta: RequestMeta,
+  ): Promise<{ token: string; invite: Invite }> {
+    const via = input.via;
+    if (!roleAtLeast(actor.role, "admin")) {
+      await this.audit({ action: "invite.create", outcome: "denied", userId: actor.id, ip: meta.ip, detail: { reason: "role", via } });
+      throw new AccountInputError("role", "Only the owner and admins can invite people.");
+    }
     const role = parseInviteRole(input.role);
     const phone = parsePhone(input.phone);
     if (!canGrant(actor.role, role)) {
-      await this.audit({ action: "invite.create", outcome: "denied", userId: actor.id, ip: meta.ip, detail: { role } });
+      await this.audit({ action: "invite.create", outcome: "denied", userId: actor.id, ip: meta.ip, detail: { role, via } });
       throw new AccountInputError("role", "Only the owner can invite an admin.");
     }
     const token = randomBytes(32).toString("base64url");
@@ -207,7 +218,7 @@ export class Accounts {
       createdBy: actor.id,
       expiresAt: new Date(this.now().getTime() + INVITE_TTL_MS),
     });
-    await this.audit({ action: "invite.create", outcome: "ok", userId: actor.id, target: invite.id, ip: meta.ip, detail: { role, phone } });
+    await this.audit({ action: "invite.create", outcome: "ok", userId: actor.id, target: invite.id, ip: meta.ip, detail: { role, phone, via } });
     return { token, invite };
   }
 

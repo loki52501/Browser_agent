@@ -5,6 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createAccountsHttp, SESSION_COOKIE } from "../src/accounts/http";
 import { createSecurityRouter } from "../src/accounts/security";
 import type { AuditPageResponse, SecuritySummaryResponse, SessionsResponse } from "../src/accounts/securityApi";
+import { InviteLinks } from "../src/accounts/invites";
 import { Accounts } from "../src/accounts/service";
 import { encryptSecret, generateTotpCode, generateTotpSecretBase32, hashPasscode } from "../src/auth/crypto";
 import { PUBLIC_RATE_RULES, RateLimitCounter, rateLimit } from "../src/http/guards";
@@ -78,7 +79,7 @@ describe.skipIf(!pgAvailable)("Security view API over HTTP (P6)", () => {
   async function newUser(role: "admin" | "member"): Promise<Seeded> {
     seq += 1;
     const username = `${role}${seq}`;
-    const { token } = await accounts.createInvite(owner, { role, phone: `+1555020${String(seq).padStart(4, "0")}` }, { ip: null, userAgent: null });
+    const { token } = await accounts.createInvite(owner, { role, phone: `+1555020${String(seq).padStart(4, "0")}`, via: "cli" }, { ip: null, userAgent: null });
     const totp = role === "admin" ? generateTotpSecretBase32() : null;
     const result = await accounts.acceptInvite(
       token,
@@ -107,7 +108,7 @@ describe.skipIf(!pgAvailable)("Security view API over HTTP (P6)", () => {
 
     const app = express();
     app.set("trust proxy", "loopback");
-    const http = createAccountsHttp(accounts);
+    const http = createAccountsHttp(accounts, { invites: new InviteLinks({ accounts, userOf: async (id) => (await store.credentials(id))?.user ?? null, publicBaseUrl: () => "https://agent.example" }) });
     app.use(http.sameOrigin, http.router, http.guard);
     app.use(API, createSecurityRouter({ accounts, store, rateLimits: () => rateHits.snapshot() }));
     app.get("/monitor/api/overview", (_req, res) => res.json({ ok: true }));

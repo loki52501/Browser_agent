@@ -175,7 +175,15 @@ Invite someone (the link works once, for 7 days):
 npm run user:invite -- --role member --phone +14155550123
 ```
 
-Set `PANEL_PUBLIC_URL` to the address people open (for example your `tailscale serve` URL) so the link starts with it.
+The link starts with the public base URL the approval and portal links use (`PORTAL_BASE_URL`, else `app/.tunnel-url`): the sign-up pages (`/invite/:token`, `/login`, `/logout`, `/account`) are served on the public port 4300 as well as on the panel.
+
+The owner and admins can also ask for an invite without the terminal. The link goes only to the requester's own linked Telegram chat, or to their confirmed email:
+
+- Telegram, from a linked chat: `/invite +14155550123`, `/invite +14155550123 admin` (owner only), `/invite +14155550123 email`.
+- Phone: "invite +1 415 555 0123". The assistant reads the number back, then says where the link went. It never reads a link aloud.
+- Panel: the invite form on `/account` shows the link, or sends it to your Telegram or email.
+
+Members cannot invite. The browser agent has no invite tool.
 
 The session cookie is `__Host-sid` with `Secure`, so browsers keep it only over HTTPS or on `localhost`. Open the panel at `http://localhost:4200` through an SSH tunnel, or over HTTPS with `tailscale serve`:
 

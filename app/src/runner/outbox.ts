@@ -1,6 +1,6 @@
 import type { UserId } from "../model/accounts";
 import type { Store } from "../model/store/Store";
-import type { ApprovalLevel, Channel, OutboxRecord } from "../model/types";
+import type { ApprovalLevel, Channel, LinkChannel, OutboxRecord } from "../model/types";
 import { NOOP_TELEMETRY, type Telemetry } from "../monitor/Telemetry";
 
 /** An outbound text delivery: the user it is for, and optional metadata. */
@@ -20,6 +20,7 @@ export interface OutboxApprovalPrompt {
   level: ApprovalLevel;
   summary: string;
   approvalUrl?: string;
+  linksSentTo?: LinkChannel;
 }
 
 /** Payload for delivering a human handoff portal link through an outbox sender. */
@@ -29,6 +30,7 @@ export interface OutboxHandoffPrompt {
   taskId: string;
   reason: string;
   portalUrl: string;
+  linksSentTo?: LinkChannel;
 }
 
 /** Payload for placing an outbound callback phone call. */
@@ -94,6 +96,11 @@ function stringField(
 ): string | undefined {
   const val = payload[key];
   return typeof val === "string" && val.length > 0 ? val : undefined;
+}
+
+function linkChannelField(payload: Record<string, unknown>): LinkChannel | undefined {
+  const val = payload.linksSentTo;
+  return val === "telegram" || val === "email" ? val : undefined;
 }
 
 function extractText(payload: Record<string, unknown>): string {
@@ -294,6 +301,7 @@ export class OutboxWorker {
           level: payload.level === "full" ? "full" : "one_tap",
           summary: stringField(payload, "summary") ?? extractText(payload),
           approvalUrl: stringField(payload, "approvalUrl"),
+          linksSentTo: linkChannelField(payload),
         };
         if (sender.sendApprovalRequest) {
           await sender.sendApprovalRequest(prompt);
@@ -316,6 +324,7 @@ export class OutboxWorker {
           taskId: stringField(payload, "taskId") ?? row.taskId ?? "",
           reason: stringField(payload, "reason") ?? extractText(payload),
           portalUrl: stringField(payload, "portalUrl") ?? "",
+          linksSentTo: linkChannelField(payload),
         };
         if (sender.sendHandoffRequest) {
           await sender.sendHandoffRequest(prompt);

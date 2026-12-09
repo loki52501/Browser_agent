@@ -13,6 +13,7 @@ import { NoopMailAdapter, SmtpMailAdapter } from "./adapters/mail/smtp";
 import { ChannelAccounts } from "./accounts/channels";
 import { createAccountsHttp, signedInUser } from "./accounts/http";
 import { createSecurityRouter } from "./accounts/security";
+import { InviteLinks } from "./accounts/invites";
 import { Accounts } from "./accounts/service";
 import { createApprovalRouter } from "./auth/approvalPage";
 import { AuthServiceImpl } from "./auth/service";
@@ -23,6 +24,7 @@ import {
   httpTelegramApi,
   startTelegram,
 } from "./channels/telegram";
+import { createEmailSender } from "./channels/email";
 import { createTerminalSender, startTerminal } from "./channels/terminal";
 import {
   createVapiCodeCaller,
@@ -33,6 +35,7 @@ import {
   type VapiCallEvent,
 } from "./channels/vapi";
 import { loadConfig } from "./config";
+import { publicBaseUrl } from "./publicBaseUrl";
 import { webToolsFromEnv } from "./adapters/web/parallel";
 import { ParallelHelperRunner } from "./runner/helpers";
 import { PhoneContextService } from "./channels/phoneContext";
@@ -49,7 +52,7 @@ import { roleAtLeast, type AuditEntry, type UserId } from "./model/accounts";
 import { Harnesses, type Harness, type HarnessKind } from "./harness";
 import type { TaskQueue } from "./runner/taskQueue";
 import { createMonitor, readCodeVersion } from "./monitor";
-import type { Channel, TaskEvent } from "./model/types";
+import type { Channel, LinkChannel, TaskEvent } from "./model/types";
 import { DeterministicGate } from "./runner/gate";
 import { detectVerificationGate, HandoffManager } from "./runner/handoff";
 import { createMemoryGuard, watchMemory } from "./runner/memoryGuard";
@@ -62,7 +65,8 @@ import { RoutingLlm } from "./runner/settings/routingLlm";
 import { ModelSettingsService } from "./runner/settings/service";
 import { TaskRunner } from "./runner/taskRunner";
 import { mountWebPages } from "./webPages";
-import { PUBLIC_RATE_RULES, RateLimitCounter, rateLimit, securityHeaders } from "./http/guards";
+import { RateLimitCounter } from "./http/guards";
+import { createPublicApp } from "./http/publicApp";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = path.resolve(__dirname, "..");
@@ -101,19 +105,6 @@ function loadDotEnvIfPresent(filePath: string): void {
     if (key && process.env[key] === undefined) {
       process.env[key] = val;
     }
-  }
-}
-
-function readTunnelUrl(): string | undefined {
-  const tunnelPath = path.join(APP_ROOT, ".tunnel-url");
-  if (!fs.existsSync(tunnelPath)) {
-    return undefined;
-  }
-  try {
-    const raw = fs.readFileSync(tunnelPath, "utf8").trim().replace(/\/+$/, "");
-    return raw.startsWith("https://") ? raw : undefined;
-  } catch {
-    return undefined;
   }
 }
 
@@ -289,12 +280,47 @@ async function main(): Promise<void> {
     vapiAssistantId: config.vapiAssistantId,
     vapiPhoneNumberId: config.vapiPhoneNumberId,
   };
-  // Telegram chats and phone numbers name users (P4). The owner's chat and number from .env
-  // were theirs before accounts existed, so they stay theirs.
+  const mail: MailAdapter =
+    config.smtpHost && config.mailFrom
+      ? new SmtpMailAdapter({
+          host: config.smtpHost,
+          port: config.smtpPort,
+          secure: config.smtpSecure,
+          user: config.smtpUser,
+          pass: config.smtpPass,
+          from: config.mailFrom,
+        })
+      : new NoopMailAdapter();
+  // The base of every link sent out (approval, portal, invite, email confirm): the public app.
+  const getPublicBaseUrl = () => publicBaseUrl(config, APP_ROOT);
+  // Telegram chats, phone numbers and email addresses name users (P4). The owner's chat and
+  // number from .env were theirs before accounts existed, so they stay theirs.
   const channelAccounts = new ChannelAccounts({
     store: accountsStore,
     audit: (entry) => accounts.audit(entry),
     callCode: vapiCanCall(vapiOutbound) ? createVapiCodeCaller(vapiOutbound) : null,
+    mail,
+    publicBaseUrl: getPublicBaseUrl,
+  });
+  const telegramApi = config.telegramBotToken
+    ? httpTelegramApi(config.telegramBotToken)
+    : undefined;
+  /** A user's confirmed email; the owner's falls back to OWNER_EMAIL. */
+  const emailOf = async (userId: UserId): Promise<string | null> =>
+    (await channelAccounts.reachOf(userId)).email ?? (userId === owner.user.id ? config.ownerEmail?.trim() || null : null);
+  /** Where a phone task's approval and portal links go: Telegram, else email, else nowhere. */
+  const linksGoTo = async (userId: UserId): Promise<LinkChannel | null> => {
+    if (telegramApi && (await channelAccounts.reachOf(userId)).telegramChatId) return "telegram";
+    return mail.isConfigured() && (await emailOf(userId)) ? "email" : null;
+  };
+  // Invites asked for by call, Telegram or the panel; the link goes to the requester's own chat or email.
+  const inviteLinks = new InviteLinks({
+    accounts,
+    userOf: async (id) => (await accountsStore.credentials(id))?.user ?? null,
+    publicBaseUrl: getPublicBaseUrl,
+    telegram: telegramApi ? async (chatId, text) => void (await telegramApi.sendMessage(chatId, text)) : undefined,
+    mail,
+    ownerEmail: config.ownerEmail,
   });
   for (const line of await channelAccounts.adoptOwnerChannels({ telegramChatId: config.telegramChatId, phone: config.ownerPhoneNumber })) {
     console.log(`[accounts] ${line}`);
@@ -349,34 +375,15 @@ async function main(): Promise<void> {
   const tracedLlm = monitor.llm(llm);
   console.log(`CATScan monitoring: ${monitor.mode} (payloads ${monitor.config.payloads})`);
   const judge = new RuleJudge();
-  const mail: MailAdapter =
-    config.smtpHost && config.mailFrom
-      ? new SmtpMailAdapter({
-          host: config.smtpHost,
-          port: config.smtpPort,
-          secure: config.smtpSecure,
-          user: config.smtpUser,
-          pass: config.smtpPass,
-          from: config.mailFrom,
-        })
-      : new NoopMailAdapter();
 
   const signatureBuilder = new DefaultSignatureBuilder({
     classifyPageType: (snapshot) => judge.classifyPageType(snapshot),
   });
   const gate = new DeterministicGate({ shopUrl });
 
-  const telegramApi = config.telegramBotToken
-    ? httpTelegramApi(config.telegramBotToken)
-    : undefined;
   /** Telegram reaches a user when a bot is set up and they linked a chat. */
   const telegramReaches = async (userId: UserId) =>
     Boolean(telegramApi) && (await channelAccounts.reachOf(userId)).telegramChatId !== null;
-
-  const getPublicBaseUrl = () =>
-    config.portalBaseUrl ??
-    readTunnelUrl() ??
-    `http://127.0.0.1:${config.panelPort}`;
 
   const webTools = monitor.web(webToolsFromEnv());
   // read_page never reads the app's own pages (the panel, the phone webhook, the public base URL).
@@ -462,7 +469,7 @@ async function main(): Promise<void> {
       telemetry,
       limits: () => modelSettings.limits(),
     });
-    const channels: ReadonlySet<Channel> | "all" = isOwner ? "all" : new Set<Channel>(["panel", "telegram", "phone"]);
+    const channels: ReadonlySet<Channel> | "all" = isOwner ? "all" : new Set<Channel>(["panel", "telegram", "phone", "email"]);
     const runner = new TaskRunner({
       store: userStore,
       queue,
@@ -487,6 +494,7 @@ async function main(): Promise<void> {
       episodes,
       learner: new PostTaskLearner({ store: userStore, completer: tracedLlm, episodeWriter: episodes, model: config.plannerModel }),
       telegramConfigured: () => telegramReaches(userId),
+      linksGoTo: () => linksGoTo(userId),
       scopeModel: config.plannerModel,
       log: (line) => console.warn(line),
       telemetry,
@@ -516,6 +524,8 @@ async function main(): Promise<void> {
           return `${st.status.replace(/_/g, " ")}: ${st.goal}${st.pendingQuestion ? ` (waiting for your answer: ${st.pendingQuestion})` : ""}`;
         },
       }),
+      // invite_user on this user's calls: deterministic, never a planner tool.
+      invite: (ask) => inviteLinks.send(userId, ask, "phone", { ip: null, userAgent: "vapi" }),
       onCallEvent: (ev: VapiCallEvent) =>
         phoneCalls.handleCallEvent(
           ev.type === "status-update"
@@ -581,7 +591,8 @@ async function main(): Promise<void> {
     panelApp.set("trust proxy", "loopback");
     panelApp.use("/approve", approvalRouter);
     panelApp.use("/portal", portalRouter);
-    const accountsHttp = createAccountsHttp(accounts, (line) => console.warn(line), channelAccounts);
+    const accountsLog = (line: string) => console.warn(line);
+    const accountsHttp = createAccountsHttp(accounts, { invites: inviteLinks, channels: channelAccounts, log: accountsLog });
     panelApp.use(accountsHttp.sameOrigin, accountsHttp.router, accountsHttp.guard);
     panelApp.use("/monitor/api/security", createSecurityRouter({ accounts, store: accountsStore, rateLimits: () => publicRateHits.snapshot() }));
     // CATScan's read API: the private panel port only, never the public phone app. Admins see
@@ -595,20 +606,25 @@ async function main(): Promise<void> {
     panelApp.use("/", perUser((h) => createPanelRouter(h.runner)));
     panelServer = await startHttpServer(panelApp, config.panelPort);
 
-    const vapiApp = express();
-    vapiApp.set("trust proxy", "loopback");
-    vapiApp.use(securityHeaders(), rateLimit(PUBLIC_RATE_RULES, Date.now, publicRateHits));
-    vapiApp.use("/approve", approvalRouter);
-    vapiApp.use("/portal", portalRouter);
-    if (config.vapiWebhookSecret) {
-      vapiApp.use(
-        createVapiRouter({
-          secret: config.vapiWebhookSecret,
-          callerOf: phoneCallers(channelAccounts, harnessOf),
-          tap: monitor.channelTap,
-        })
-      );
-    }
+    const vapiApp = createPublicApp({
+      rateHits: publicRateHits,
+      approvals: approvalRouter,
+      portal: portalRouter,
+      accounts: createAccountsHttp(accounts, {
+        invites: inviteLinks,
+        channels: channelAccounts,
+        log: accountsLog,
+        surface: "public",
+        trustedOrigins: () => [getPublicBaseUrl()],
+      }),
+      vapi: config.vapiWebhookSecret
+        ? createVapiRouter({
+            secret: config.vapiWebhookSecret,
+            callerOf: phoneCallers(channelAccounts, harnessOf),
+            tap: monitor.channelTap,
+          })
+        : undefined,
+    });
     vapiServer = await startHttpServer(vapiApp, config.vapiPort);
   } catch (err) {
     unsubscribeLogs();
@@ -635,6 +651,13 @@ async function main(): Promise<void> {
     },
   });
   outbox.registerSender(createTerminalSender());
+  // Approval and portal links for a user Telegram does not reach: their own confirmed address.
+  outbox.registerSender(
+    createEmailSender({
+      send: mail.isConfigured() ? (message) => mail.send(message) : undefined,
+      addressOf: emailOf,
+    })
+  );
   // The panel shows results on its live dashboard; its outbox messages are logged, not retried.
   outbox.registerSender({
     channel: "panel",
@@ -662,7 +685,7 @@ async function main(): Promise<void> {
   const telegramHandle = telegramApi
     ? startTelegram({
         api: telegramApi,
-        chats: telegramChats(channelAccounts, harnessOf),
+        chats: telegramChats(channelAccounts, harnessOf, inviteLinks),
         tap: monitor.channelTap,
       })
     : undefined;
