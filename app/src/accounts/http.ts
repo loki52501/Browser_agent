@@ -12,6 +12,8 @@ export const SESSION_COOKIE = "__Host-sid";
  */
 export function panelAccess(path: string): { role: Role; stepUpWrites: boolean } {
   if (/^\/settings(\/|$)/.test(path)) return { role: "admin", stepUpWrites: true };
+  // Everyone reads their own sign-ins and sessions; the Security API scopes by role and asks for re-auth itself.
+  if (/^\/monitor(\/api)?\/security(\/|$)/.test(path)) return { role: "member", stepUpWrites: false };
   if (/^\/monitor(\/|$)/.test(path)) return { role: "admin", stepUpWrites: false };
   return { role: "owner", stepUpWrites: false };
 }

@@ -1,4 +1,5 @@
 import type { NextFunction, Request, RequestHandler, Response } from "express";
+import type { RateLimitSnapshot } from "../accounts/securityApi";
 
 const SECURITY_HEADERS: Record<string, string> = {
   "Content-Security-Policy":
@@ -25,8 +26,39 @@ export interface RateRule {
   perMinute: number;
 }
 
+const MAX_IPS_COUNTED = 1000;
+
+/** The 429s a rate limit answered since this process started, for the Security page. In memory, like the limit. */
+export class RateLimitCounter {
+  readonly since: number;
+  private total = 0;
+  private readonly byRule = new Map<string, number>();
+  private readonly byIp = new Map<string, number>();
+
+  constructor(now: () => number = Date.now) {
+    this.since = now();
+  }
+
+  record(rule: RateRule, ip: string): void {
+    this.total += 1;
+    const name = `${rule.methods?.join(",") ?? "any"} ${rule.prefix}`;
+    this.byRule.set(name, (this.byRule.get(name) ?? 0) + 1);
+    if (this.byIp.has(ip) || this.byIp.size < MAX_IPS_COUNTED) this.byIp.set(ip, (this.byIp.get(ip) ?? 0) + 1);
+  }
+
+  snapshot(topIps = 10): RateLimitSnapshot {
+    const desc = (m: Map<string, number>) => [...m].sort((a, b) => b[1] - a[1]);
+    return {
+      since: this.since,
+      total: this.total,
+      byRule: desc(this.byRule).map(([rule, count]) => ({ rule, count })),
+      byIp: desc(this.byIp).slice(0, topIps).map(([ip, count]) => ({ ip, count })),
+    };
+  }
+}
+
 /** Fixed one-minute windows per client IP and rule. In memory: one process serves the public port. */
-export function rateLimit(rules: readonly RateRule[], now: () => number = Date.now): RequestHandler {
+export function rateLimit(rules: readonly RateRule[], now: () => number = Date.now, counter?: RateLimitCounter): RequestHandler {
   const windows = new Map<string, { start: number; count: number }>();
   let lastSweep = now();
   return (req: Request, res: Response, next: NextFunction) => {
@@ -47,6 +79,7 @@ export function rateLimit(rules: readonly RateRule[], now: () => number = Date.n
     }
     w.count += 1;
     if (w.count > rule.perMinute) {
+      counter?.record(rule, req.ip ?? "unknown");
       res.setHeader("Retry-After", String(Math.ceil((w.start + 60_000 - t) / 1000)));
       res.status(429).json({ error: "too many requests" });
       return;

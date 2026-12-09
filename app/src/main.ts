@@ -10,6 +10,7 @@ import { AnthropicLlm } from "./adapters/llm/anthropic";
 import type { MailAdapter } from "./adapters/mail/Mail";
 import { NoopMailAdapter, SmtpMailAdapter } from "./adapters/mail/smtp";
 import { createAccountsHttp } from "./accounts/http";
+import { createSecurityRouter } from "./accounts/security";
 import { Accounts } from "./accounts/service";
 import { createApprovalRouter } from "./auth/approvalPage";
 import { AuthServiceImpl } from "./auth/service";
@@ -53,7 +54,7 @@ import { RoutingLlm } from "./runner/settings/routingLlm";
 import { ModelSettingsService } from "./runner/settings/service";
 import { TaskRunner } from "./runner/taskRunner";
 import { mountWebPages } from "./webPages";
-import { PUBLIC_RATE_RULES, rateLimit, securityHeaders } from "./http/guards";
+import { PUBLIC_RATE_RULES, RateLimitCounter, rateLimit, securityHeaders } from "./http/guards";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = path.resolve(__dirname, "..");
@@ -463,6 +464,7 @@ async function main(): Promise<void> {
 
   let panelServer: { url: string; close(): Promise<void> } | undefined;
   let vapiServer: { url: string; close(): Promise<void> } | undefined;
+  const publicRateHits = new RateLimitCounter();
   try {
     const panelApp = express();
     // Behind `tailscale serve` or an SSH tunnel every request arrives from loopback; the client is in X-Forwarded-For.
@@ -471,6 +473,7 @@ async function main(): Promise<void> {
     panelApp.use("/portal", portalRouter);
     const accountsHttp = createAccountsHttp(accounts, (line) => console.warn(line));
     panelApp.use(accountsHttp.sameOrigin, accountsHttp.router, accountsHttp.guard);
+    panelApp.use("/monitor/api/security", createSecurityRouter({ accounts, store: accountsStore, rateLimits: () => publicRateHits.snapshot() }));
     // CATScan's read API: the private panel port only, never the public phone app.
     panelApp.use("/monitor/api", monitor.router({ status: () => runner.status(), screenshotDir: path.resolve(APP_ROOT, config.screenshotDir) }));
     // Private port only: the settings API never goes on the public app below.
@@ -481,7 +484,7 @@ async function main(): Promise<void> {
 
     const vapiApp = express();
     vapiApp.set("trust proxy", "loopback");
-    vapiApp.use(securityHeaders(), rateLimit(PUBLIC_RATE_RULES));
+    vapiApp.use(securityHeaders(), rateLimit(PUBLIC_RATE_RULES, Date.now, publicRateHits));
     vapiApp.use("/approve", approvalRouter);
     vapiApp.use("/portal", portalRouter);
     if (config.vapiWebhookSecret) {
