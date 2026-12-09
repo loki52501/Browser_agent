@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
+import { Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
 const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -36,9 +37,17 @@ export function flag(name: string): string | undefined {
 
 /** Line prompts; secret answers are not echoed on a terminal. Piped stdin works too, one answer per line. */
 export function createPrompter() {
-  const rl = createInterface({ input: process.stdin, output: process.stdout, terminal: Boolean(process.stdin.isTTY) });
+  let muted = false;
+  const output = new Writable({
+    write(chunk, encoding, callback) {
+      if (!muted) process.stdout.write(chunk, encoding);
+      callback();
+    },
+  });
+  const tty = Boolean(process.stdin.isTTY);
+  const rl = createInterface({ input: process.stdin, output: tty ? output : process.stdout, terminal: tty });
   const close = () => rl.close();
-  if (!process.stdin.isTTY) {
+  if (!tty) {
     const lines = rl[Symbol.asyncIterator]();
     const ask = async (question: string): Promise<string> => {
       process.stdout.write(question);
@@ -49,16 +58,12 @@ export function createPrompter() {
     };
     return { ask, askSecret: ask, close };
   }
-  let muted = false;
-  const output = rl as unknown as { _writeToOutput(text: string): void };
-  const write = output._writeToOutput.bind(rl);
-  output._writeToOutput = (text) => write(muted ? "" : text);
   const ask = async (question: string): Promise<string> => (await rl.question(question)).trim();
   const askSecret = async (question: string): Promise<string> => {
-    const answer = rl.question(question);
+    process.stdout.write(question);
     muted = true;
     try {
-      return await answer;
+      return (await rl.question("")).trim();
     } finally {
       muted = false;
       process.stdout.write("\n");

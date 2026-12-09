@@ -6,6 +6,7 @@
 import { ApiFailure, type Api } from "../types";
 import * as agg from "./aggregate";
 import { spanDetail } from "./payloads";
+import { mockSecurity } from "./security";
 import { createMockSettings } from "./settings";
 import { buildWorld, type World } from "./world";
 
@@ -46,5 +47,6 @@ export const mockApi: Api = {
   channels: (range) => answer((w) => agg.channels(w, range)),
   store: (range) => answer((w) => agg.store(w, range)),
   system: () => answer((w) => agg.system(w)),
+  security: mockSecurity,
   settings,
 };

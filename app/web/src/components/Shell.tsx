@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, DATA_SOURCE } from "../api";
 import type { TraceSummary } from "../api/types";
 import { LAYERS, PRODUCT } from "../lib/domain";
-import { RANGES, rangeKey, type RangeKey } from "../lib/range";
+import { defaultRangeFor, RANGES, rangeKey, type RangeKey } from "../lib/range";
 import { href, Link, navigate, setParams, useLocation } from "../lib/router";
 
 export const NAV = [
@@ -15,6 +15,7 @@ export const NAV = [
   { path: "/monitor/channels", label: "Channels" },
   { path: "/monitor/store", label: "Store" },
   { path: "/monitor/system", label: "System" },
+  { path: "/monitor/security", label: "Security" },
 ] as const;
 
 type Theme = "light" | "dark";
@@ -55,7 +56,8 @@ export function Shell({ children }: { children: ReactNode }) {
   const [theme, toggleTheme] = useTheme();
   const [palette, setPalette] = useState(false);
   const running = useRunning();
-  const range = rangeKey(loc.params);
+  const pageDefault = defaultRangeFor(loc.path);
+  const range = rangeKey(loc.params, pageDefault);
   const inSettings = loc.path.startsWith("/settings");
   const inConsole = loc.path === "/";
 
@@ -96,7 +98,7 @@ export function Shell({ children }: { children: ReactNode }) {
         <div className="topbar-right">
           {DATA_SOURCE === "mock" ? <span className="mock-flag" title="Seeded sample data in the browser (a VITE_DATA=mock build), not the app's own data.">sample data</span> : null}
           {!inSettings && !inConsole ? (
-            <select className="select" aria-label="Time range" value={range} onChange={(e) => setParams({ range: e.target.value === "24h" ? null : e.target.value })}>
+            <select className="select" aria-label="Time range" value={range} onChange={(e) => setParams({ range: e.target.value === pageDefault ? null : e.target.value })}>
               {(Object.keys(RANGES) as RangeKey[]).map((k) => (
                 <option key={k} value={k}>
                   {RANGES[k].label}

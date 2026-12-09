@@ -149,6 +149,8 @@ export function StackedBars({ stacks, fmt, height = 170, onPick }: { stacks: Ser
   const bw = Math.max(2, slot - 4);
   const hv = useHover(W, (px) => clampIndex(Math.floor((px - PAD.l) / slot), xs.length));
   const xc = (k: number) => PAD.l + slot * k + slot / 2;
+  // Labels a day or more apart name the day, even when each bar is an hour.
+  const labelEvery = Math.max(1, Math.ceil(xs.length / 7));
   return (
     <div className="chart" ref={wrap}>
       <div className="chart-legend">
@@ -179,9 +181,9 @@ export function StackedBars({ stacks, fmt, height = 170, onPick }: { stacks: Ser
             </g>
           ))}
           {xs.map((t, k) =>
-            k % Math.max(1, Math.ceil(xs.length / 7)) === 0 ? (
+            k % labelEvery === 0 ? (
               <text key={t} x={xc(k)} y={height - 6} textAnchor="middle">
-                {timeLabel(t, step)}
+                {timeLabel(t, step * labelEvery)}
               </text>
             ) : null,
           )}
@@ -204,7 +206,7 @@ export function StackedBars({ stacks, fmt, height = 170, onPick }: { stacks: Ser
       </svg>
       {hv.i !== null && totals[hv.i]! > 0 ? (
         <Tip left={`${(xc(hv.i) / W) * 100}%`} top={0}>
-          <div style={{ opacity: 0.75 }}>{timeLabel(xs[hv.i]!, step)}</div>
+          <div style={{ opacity: 0.75 }}>{labelEvery * step >= 86_400_000 && step < 86_400_000 ? `${timeLabel(xs[hv.i]!, 86_400_000)}, ${timeLabel(xs[hv.i]!, step)}` : timeLabel(xs[hv.i]!, step)}</div>
           {stacks
             .filter((s) => (s.points[hv.i!]?.value ?? 0) > 0)
             .map((s) => (

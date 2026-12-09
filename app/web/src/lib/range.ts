@@ -11,9 +11,14 @@ export const RANGES = {
 export type RangeKey = keyof typeof RANGES;
 export const DEFAULT_RANGE: RangeKey = "24h";
 
-export function rangeKey(params: URLSearchParams): RangeKey {
+/** Security reads a week by default: a slow password guesser shows over days, not one afternoon. */
+export function defaultRangeFor(path: string): RangeKey {
+  return path === "/monitor/security" ? "7d" : DEFAULT_RANGE;
+}
+
+export function rangeKey(params: URLSearchParams, fallback: RangeKey = DEFAULT_RANGE): RangeKey {
   const k = params.get("range");
-  return k && k in RANGES ? (k as RangeKey) : DEFAULT_RANGE;
+  return k && k in RANGES ? (k as RangeKey) : fallback;
 }
 
 /** The range as epoch ms, rounded to the minute so the same address asks the same question. */

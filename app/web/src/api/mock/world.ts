@@ -261,6 +261,7 @@ class TraceBuilder {
     const s: SpanRecord = {
       spanId: `${this.id.slice(0, 8)}-${(this.seq++).toString(36).padStart(3, "0")}`,
       traceId: this.id,
+      userId: null,
       parentSpanId: i.parent?.spanId ?? null,
       kind: i.kind,
       layer: KIND_LAYER[i.kind],
@@ -623,6 +624,7 @@ function summarize(b: TraceBuilder, t0: number, extras: { queueMs: number; first
   const workMs = Object.values(layerMs).reduce((x, y) => x + y, 0);
   return {
     traceId: b.id,
+    userId: null,
     taskId: extras.taskId,
     channel: extras.channel,
     goal: b.goal.text,

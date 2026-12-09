@@ -25,6 +25,62 @@ export type AcceptInviteOutcome =
   | { kind: "username_taken" }
   | { kind: "phone_taken" };
 
+/** Whose audit rows: one user's (their id, plus sign-ins typed against their username), or null for everyone's. */
+export type AuditScope = { userId: UserId; username: string } | null;
+
+export interface AuditFilter {
+  scope: AuditScope;
+  action?: string;
+  outcome?: AuditEntry["outcome"];
+  ip?: string;
+  from?: Date;
+  to?: Date;
+}
+
+export interface AuditRecord {
+  id: string;
+  at: Date;
+  userId: UserId | null;
+  username: string | null;
+  action: string;
+  target: string | null;
+  ip: string | null;
+  outcome: AuditEntry["outcome"];
+  detail: Record<string, unknown>;
+}
+
+/** A WHERE clause built from parts; `$?` in a part takes the next parameter. */
+class Where {
+  readonly params: unknown[] = [];
+  private readonly parts: string[] = [];
+
+  add(sql: string, ...values: unknown[]): void {
+    let out = sql;
+    for (const value of values) {
+      this.params.push(value);
+      out = out.replace("$?", `$${this.params.length}`);
+    }
+    this.parts.push(out);
+  }
+
+  sql(): string {
+    return this.parts.length ? `WHERE ${this.parts.join(" AND ")}` : "";
+  }
+}
+
+function auditWhere(filter: AuditFilter): Where {
+  const where = new Where();
+  if (filter.scope) {
+    where.add(`(a.user_id = $? OR (a.user_id IS NULL AND a.action = 'login' AND a.target = $?))`, filter.scope.userId, filter.scope.username);
+  }
+  if (filter.action) where.add(`a.action = $?`, filter.action);
+  if (filter.outcome) where.add(`a.outcome = $?`, filter.outcome);
+  if (filter.ip) where.add(`a.ip = $?`, filter.ip);
+  if (filter.from) where.add(`a.at >= $?`, filter.from);
+  if (filter.to) where.add(`a.at < $?`, filter.to);
+  return where;
+}
+
 function mapUser(row: Row): User {
   return {
     id: row.id as UserId,
@@ -288,6 +344,123 @@ export class AccountsStore {
       `INSERT INTO audit_log (at, user_id, action, target, ip, outcome, detail_json) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
       [now, entry.userId ?? null, entry.action, entry.target ?? null, entry.ip ?? null, entry.outcome, JSON.stringify(entry.detail ?? {})],
     );
+  }
+
+  /** Audit rows newest first, `id < cursor`, and one past the limit so the caller knows a next page exists. */
+  async auditPage(filter: AuditFilter, cursor: string | null, limit: number): Promise<AuditRecord[]> {
+    const where = auditWhere(filter);
+    if (cursor) where.add(`a.id < $?`, cursor);
+    const { rows } = await this.pool.query(
+      `SELECT a.*, u.username FROM audit_log a LEFT JOIN users u ON u.id = a.user_id
+       ${where.sql()} ORDER BY a.id DESC LIMIT ${Math.floor(limit) + 1}`,
+      where.params,
+    );
+    return rows.map((r) => ({
+      id: String(r.id),
+      at: r.at,
+      userId: r.user_id ?? null,
+      username: r.username ?? null,
+      action: r.action,
+      target: r.target ?? null,
+      ip: r.ip ?? null,
+      outcome: r.outcome,
+      detail: r.detail_json ?? {},
+    }));
+  }
+
+  /** Sign-ins per time bucket (`bucketMs` from the epoch), split ok and fail. */
+  async loginBuckets(filter: AuditFilter, bucketMs: number): Promise<Array<{ t: number; ok: number; fail: number }>> {
+    const where = auditWhere({ ...filter, action: "login" });
+    const bucket = Math.floor(bucketMs);
+    const { rows } = await this.pool.query(
+      `SELECT floor(extract(epoch FROM a.at) * 1000 / ${bucket}) * ${bucket} AS t,
+              count(*) FILTER (WHERE a.outcome = 'ok') AS ok,
+              count(*) FILTER (WHERE a.outcome = 'fail') AS fail
+       FROM audit_log a ${where.sql()} GROUP BY 1 ORDER BY 1`,
+      where.params,
+    );
+    return rows.map((r) => ({ t: Number(r.t), ok: Number(r.ok), fail: Number(r.fail) }));
+  }
+
+  /** Failed sign-ins grouped by the IP they came from. */
+  async failedLoginsByIp(filter: AuditFilter, limit: number): Promise<Array<{ ip: string; count: number; usernames: number; lastAt: Date }>> {
+    const where = auditWhere({ ...filter, action: "login", outcome: "fail" });
+    const { rows } = await this.pool.query(
+      `SELECT coalesce(a.ip, 'unknown') AS ip, count(*) AS count, count(DISTINCT a.target) AS usernames, max(a.at) AS last_at
+       FROM audit_log a ${where.sql()} GROUP BY 1 ORDER BY count DESC, last_at DESC LIMIT ${Math.floor(limit)}`,
+      where.params,
+    );
+    return rows.map((r) => ({ ip: r.ip, count: Number(r.count), usernames: Number(r.usernames), lastAt: r.last_at }));
+  }
+
+  /** Failed sign-ins grouped by the username typed, and whether an account has it. */
+  async failedLoginsByUsername(
+    filter: AuditFilter,
+    limit: number,
+  ): Promise<Array<{ username: string; known: boolean; count: number; ips: number; lastAt: Date }>> {
+    const where = auditWhere({ ...filter, action: "login", outcome: "fail" });
+    const { rows } = await this.pool.query(
+      `SELECT coalesce(a.target, '') AS username, bool_or(EXISTS (SELECT 1 FROM users k WHERE k.username = a.target)) AS known,
+              count(*) AS count, count(DISTINCT a.ip) AS ips, max(a.at) AS last_at
+       FROM audit_log a ${where.sql()} GROUP BY 1 ORDER BY count DESC, last_at DESC LIMIT ${Math.floor(limit)}`,
+      where.params,
+    );
+    return rows.map((r) => ({ username: r.username, known: Boolean(r.known), count: Number(r.count), ips: Number(r.ips), lastAt: r.last_at }));
+  }
+
+  /** Row counts per action, outcome and `detail.reason`, for the summary tiles. */
+  async auditCounts(filter: AuditFilter): Promise<Array<{ action: string; outcome: string; reason: string | null; count: number }>> {
+    const where = auditWhere(filter);
+    const { rows } = await this.pool.query(
+      `SELECT a.action, a.outcome, a.detail_json->>'reason' AS reason, count(*) AS count
+       FROM audit_log a ${where.sql()} GROUP BY 1, 2, 3`,
+      where.params,
+    );
+    return rows.map((r) => ({ action: r.action, outcome: r.outcome, reason: r.reason ?? null, count: Number(r.count) }));
+  }
+
+  /** Which of these actions have ever been written, by anyone. */
+  async actionsSeen(actions: string[]): Promise<Set<string>> {
+    const { rows } = await this.pool.query(`SELECT DISTINCT action FROM audit_log WHERE action = ANY($1)`, [actions]);
+    return new Set(rows.map((r) => String(r.action)));
+  }
+
+  /** Every action in this scope, any time. */
+  async auditActions(scope: AuditScope): Promise<string[]> {
+    const where = auditWhere({ scope });
+    const { rows } = await this.pool.query(`SELECT DISTINCT a.action FROM audit_log a ${where.sql()} ORDER BY 1`, where.params);
+    return rows.map((r) => String(r.action));
+  }
+
+  /** Usernames whose sign-in bucket is backing off right now. */
+  async lockedUsernames(now: Date): Promise<Array<{ username: string; until: Date }>> {
+    const { rows } = await this.pool.query(
+      `SELECT substr(key, 6) AS username, next_at FROM login_throttle WHERE key LIKE 'user:%' AND next_at > $1 ORDER BY next_at DESC`,
+      [now],
+    );
+    return rows.map((r) => ({ username: r.username, until: r.next_at }));
+  }
+
+  /** Live sessions with their user, one user's or (null) everyone's. */
+  async liveSessionsWithUsers(userId: UserId | null, now: Date): Promise<Array<{ session: Session; username: string; role: Role }>> {
+    const { rows } = await this.pool.query(
+      `SELECT s.*, u.username, u.role FROM sessions s JOIN users u ON u.id = s.user_id
+       WHERE s.revoked_at IS NULL AND s.idle_expires_at > $1 AND s.absolute_expires_at > $1
+         AND u.status = 'active' AND ($2::uuid IS NULL OR s.user_id = $2)
+       ORDER BY s.last_seen_at DESC`,
+      [now, userId],
+    );
+    return rows.map((r) => ({ session: mapSession(r), username: r.username, role: r.role as Role }));
+  }
+
+  /** Whose live session this is, or null when it is unknown or already ended. */
+  async liveSessionHolder(sessionId: string, now: Date): Promise<{ userId: UserId; role: Role } | null> {
+    const { rows } = await this.pool.query(
+      `SELECT s.user_id, u.role FROM sessions s JOIN users u ON u.id = s.user_id
+       WHERE s.id = $1 AND s.revoked_at IS NULL AND s.idle_expires_at > $2 AND s.absolute_expires_at > $2`,
+      [sessionId, now],
+    );
+    return rows[0] ? { userId: rows[0].user_id as UserId, role: rows[0].role as Role } : null;
   }
 
   private async transaction<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {

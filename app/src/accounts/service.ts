@@ -89,6 +89,11 @@ function canManage(actor: Role, target: Role): boolean {
   return actor === "owner" ? target !== "owner" : actor === "admin" && target === "member";
 }
 
+/** Anyone may end their own sessions; the owner and admins also those of the users they manage. */
+export function mayEndSession(actor: User, holder: { userId: UserId; role: Role }): boolean {
+  return holder.userId === actor.id || canManage(actor.role, holder.role);
+}
+
 /** Only the owner hands out admin. */
 function canGrant(actor: Role, role: Role): boolean {
   return role === "member" ? roleAtLeast(actor, "admin") : role === "admin" && actor === "owner";
@@ -287,6 +292,27 @@ export class Accounts {
     const ok = isUuid(sessionId) && (await this.store.revokeSession(signedIn.user.id, sessionId, this.now()));
     await this.audit({ action: "session.revoke", outcome: ok ? "ok" : "fail", userId: signedIn.user.id, target: sessionId, ip: meta.ip });
     return ok;
+  }
+
+  /**
+   * Ends a live session from the Security page: the reader's own, or one of a user they manage.
+   * Every try is audited, refusals included, with whose session it was.
+   */
+  async endSession(signedIn: SignedIn, sessionId: string, meta: RequestMeta): Promise<"ok" | "not_found" | "forbidden"> {
+    const now = this.now();
+    const holder = isUuid(sessionId) ? await this.store.liveSessionHolder(sessionId, now) : null;
+    const entry = { action: "session.revoke", userId: signedIn.user.id, target: sessionId, ip: meta.ip };
+    if (!holder) {
+      await this.audit({ ...entry, outcome: "fail", detail: { reason: "not_found" } });
+      return "not_found";
+    }
+    if (!mayEndSession(signedIn.user, holder)) {
+      await this.audit({ ...entry, outcome: "denied", detail: { of: holder.userId } });
+      return "forbidden";
+    }
+    const ok = await this.store.revokeSession(holder.userId, sessionId, now);
+    await this.audit({ ...entry, outcome: ok ? "ok" : "fail", detail: { of: holder.userId } });
+    return ok ? "ok" : "not_found";
   }
 
   listUsers(): Promise<User[]> {
