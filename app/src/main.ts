@@ -333,10 +333,12 @@ async function main(): Promise<void> {
   if (owner?.user.status !== "active") {
     console.warn("[accounts] No one can sign in to the panel yet. Run `npm run user:bootstrap` in app/ to set up the owner.");
   }
+  const audit = (entry: Parameters<Accounts["audit"]>[0]) => accounts.audit(entry);
 
   const auth = new AuthServiceImpl({
     store,
     encryptionKey: config.authEncryptionKey!,
+    audit,
     mail,
     ownerEmail: config.ownerEmail,
     maxAttempts: settings.approvalMaxAttempts,
@@ -361,7 +363,7 @@ async function main(): Promise<void> {
     model: config.plannerModel,
   });
   const gate = new DeterministicGate({ shopUrl });
-  const handoffs = new HandoffManager(store, settings.handoffTimeoutSeconds);
+  const handoffs = new HandoffManager(store, settings.handoffTimeoutSeconds, audit);
 
   const telegramApi = config.telegramBotToken
     ? httpTelegramApi(config.telegramBotToken)
