@@ -1,5 +1,6 @@
 import express, { type Request, type Response } from "express";
 import { AccountInputError, roleAtLeast, SESSION_ABSOLUTE_MS, type Role, type User } from "../model/accounts";
+import type { ChannelAccounts } from "./channels";
 import * as pages from "./pages";
 import type { Accounts, RequestMeta, SignedIn } from "./service";
 
@@ -75,6 +76,7 @@ function userJson(u: User) {
     status: u.status,
     phone: u.phone,
     phoneVerified: u.phoneVerifiedAt !== null,
+    telegramLinked: u.telegramChatId !== null,
     hasTotp: u.hasTotp,
     createdAt: u.createdAt.toISOString(),
   };
@@ -100,7 +102,11 @@ export interface AccountsHttp {
   guard: express.RequestHandler;
 }
 
-export function createAccountsHttp(accounts: Accounts, log: (line: string) => void = () => undefined): AccountsHttp {
+/**
+ * `channels` adds the phone check by call and the Telegram link code to /account; without it those
+ * sections do not show.
+ */
+export function createAccountsHttp(accounts: Accounts, log: (line: string) => void = () => undefined, channels?: ChannelAccounts): AccountsHttp {
   const setSessionCookie = (res: Response, token: string) =>
     res.cookie(SESSION_COOKIE, token, { httpOnly: true, secure: true, sameSite: "strict", path: "/", maxAge: SESSION_ABSOLUTE_MS });
   const clearSessionCookie = (res: Response) =>
@@ -239,7 +245,11 @@ export function createAccountsHttp(accounts: Accounts, log: (line: string) => vo
   const account = express.Router();
   account.use(requireSession);
 
-  const accountView = async (res: Response, status: number, extra: { error?: string; message?: string; inviteUrl?: string } = {}) => {
+  const accountView = async (
+    res: Response,
+    status: number,
+    extra: { error?: string; message?: string; inviteUrl?: string; telegramCode?: { code: string; expiresAt: Date } } = {},
+  ) => {
     const { user, session } = signedInOf(res);
     html(
       res,
@@ -249,6 +259,7 @@ export function createAccountsHttp(accounts: Accounts, log: (line: string) => vo
         currentSessionId: session.id,
         sessions: await accounts.listSessions(user),
         users: roleAtLeast(user.role, "admin") ? await accounts.listUsers() : null,
+        channels: channels ? { canCallCodes: channels.canCallCodes } : null,
         ...extra,
       }),
     );
@@ -315,6 +326,48 @@ export function createAccountsHttp(accounts: Accounts, log: (line: string) => vo
       throw err;
     }
   });
+
+  if (channels) {
+    account.post("/phone/verify", async (req, res) => {
+      const result = await channels.startPhoneCheck(signedInOf(res).user, meta(req));
+      switch (result.kind) {
+        case "calling":
+          return accountView(res, 200, { message: "Calling your phone now. Type the 6-digit code it reads out below. It works for 10 minutes." });
+        case "no_phone":
+          return accountView(res, 400, { error: "Save a phone number first. (Calls cannot be placed when Vapi is not set up.)" });
+        case "throttled":
+          res.set("Retry-After", String(result.retryAfterSeconds));
+          return accountView(res, 429, { error: `That number was called 3 times this hour. Try again in ${Math.ceil(result.retryAfterSeconds / 60)} minutes.` });
+        case "call_failed":
+          return accountView(res, 502, { error: "The call could not be placed. Check the number, then try again." });
+      }
+    });
+
+    account.post("/phone/confirm", ...bodies, async (req, res) => {
+      const result = await channels.confirmPhone(signedInOf(res).user, field(req, "code"), meta(req));
+      if (result === "verified") {
+        await refreshed(req, res);
+        return accountView(res, 200, { message: "Phone verified. Calls from it now reach your agent." });
+      }
+      const errors = {
+        wrong_code: [401, "That code did not match. Check it and try again."],
+        no_check: [410, "That code expired or was used. Get a new call."],
+        too_many_tries: [429, "Too many wrong codes. Get a new call."],
+      } as const;
+      const [status, error] = errors[result];
+      accountView(res, status, { error });
+    });
+
+    account.post("/telegram/code", async (req, res) => {
+      accountView(res, 200, { telegramCode: await channels.telegramCode(signedInOf(res).user, meta(req)) });
+    });
+
+    account.post("/telegram/unlink", async (req, res) => {
+      const ok = await channels.unlinkTelegram(signedInOf(res).user, meta(req));
+      await refreshed(req, res);
+      accountView(res, ok ? 200 : 409, ok ? { message: "Telegram unlinked. That chat no longer reaches your agent." } : { error: "No Telegram chat is linked." });
+    });
+  }
 
   account.post("/sessions/:id/revoke", async (req, res) => {
     const signedIn = signedInOf(res);

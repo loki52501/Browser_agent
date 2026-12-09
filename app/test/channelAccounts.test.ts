@@ -1,5 +1,9 @@
+import type { Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import express from "express";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { ChannelAccounts } from "../src/accounts/channels";
+import { createAccountsHttp, SESSION_COOKIE } from "../src/accounts/http";
 import { Accounts } from "../src/accounts/service";
 import { hashPasscode } from "../src/auth/crypto";
 import type { User, UserId } from "../src/model/accounts";
@@ -264,6 +268,81 @@ describe.skipIf(!pgAvailable)("phone checks and Telegram links (P4 rules)", () =
     expect((await auditRows("caller.unknown")).filter((r) => r.target === "+15550990000")).toEqual([
       expect.objectContaining({ outcome: "denied", user_id: null, detail_json: { call: "vapi-call-9" } }),
     ]);
+  });
+
+  describe("on /account", () => {
+    let server: Server;
+    let base: string;
+
+    beforeAll(async () => {
+      const app = express();
+      app.set("trust proxy", "loopback");
+      const http = createAccountsHttp(accounts, () => undefined, channels);
+      app.use(http.sameOrigin, http.router, http.guard);
+      server = app.listen(0, "127.0.0.1");
+      await new Promise((resolve) => server.once("listening", resolve));
+      base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    });
+
+    afterAll(async () => {
+      await new Promise((resolve) => server?.close(resolve));
+    });
+
+    async function signIn(user: User): Promise<string> {
+      const result = await accounts.login({ username: user.username, password: "x" }, META);
+      if (result.kind !== "ok") throw new Error(`sign-in failed: ${result.kind}`);
+      return result.token;
+    }
+
+    const post = async (cookie: string, path: string, form: Record<string, string> = {}) => {
+      const res = await fetch(`${base}${path}`, {
+        method: "POST",
+        headers: { cookie: `${SESSION_COOKIE}=${cookie}`, origin: base, "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams(form).toString(),
+        redirect: "manual",
+      });
+      return { status: res.status, body: await res.text() };
+    };
+
+    it("verifies the signed-in user's number by call and code, and shows a /link code for Telegram", async () => {
+      const user = await member();
+      const cookie = await signIn(user);
+      const page = await fetch(`${base}/account`, { headers: { cookie: `${SESSION_COOKIE}=${cookie}` } });
+      expect(await page.text()).toContain("Call me with a code");
+
+      const calling = await post(cookie, "/account/phone/verify");
+      expect(calling.status).toBe(200);
+      expect(calls).toEqual([{ phone: user.phone, code: expect.stringMatching(/^\d{6}$/) }]);
+      expect((await post(cookie, "/account/phone/confirm", { code: wrong(lastCode()) })).status).toBe(401);
+      const verified = await post(cookie, "/account/phone/confirm", { code: lastCode() });
+      expect(verified.status).toBe(200);
+      expect(verified.body).toContain("(verified)");
+      expect(verified.body).not.toContain("Call me with a code");
+
+      const shown = await post(cookie, "/account/telegram/code");
+      const code = /\/link ([A-Z2-9]{10})/.exec(shown.body)?.[1];
+      expect(code).toBeDefined();
+      expect(await channels.linkTelegram("4701", code!)).toBe("linked");
+      const linked = await fetch(`${base}/account`, { headers: { cookie: `${SESSION_COOKIE}=${cookie}` } });
+      expect(await linked.text()).toContain("Linked to chat 4701");
+      expect((await post(cookie, "/account/telegram/unlink")).status).toBe(200);
+      expect(await channels.userOfChat("4701")).toBeNull();
+    });
+
+    it("refuses a fourth call in an hour with 429, and a cross-site post", async () => {
+      const user = await member();
+      const cookie = await signIn(user);
+      for (let i = 0; i < 3; i++) expect((await post(cookie, "/account/phone/verify")).status).toBe(200);
+      const fourth = await post(cookie, "/account/phone/verify");
+      expect(fourth.status).toBe(429);
+      expect(calls).toHaveLength(3);
+      const crossSite = await fetch(`${base}/account/phone/verify`, {
+        method: "POST",
+        headers: { cookie: `${SESSION_COOKIE}=${cookie}`, origin: "https://evil.example" },
+        redirect: "manual",
+      });
+      expect(crossSite.status).toBe(403);
+    });
   });
 
   it("keeps the owner's chat and number from the environment as the owner's, once", async () => {

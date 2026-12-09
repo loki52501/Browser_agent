@@ -109,11 +109,36 @@ function sessionRows(sessions: Session[], currentId: string): string {
     .join("");
 }
 
+function phoneCheck(user: User, canCallCodes: boolean): string {
+  if (!user.phone || user.phoneVerifiedAt) return "";
+  if (!canCallCodes) return `<p class="muted">Checking a number by call is not set up on this server.</p>`;
+  return `<p>Calls from this number reach your agent once it is verified. We call it and read a 6-digit code.</p>
+<form method="post" action="/account/phone/verify"><button>Call me with a code</button></form>
+<form method="post" action="/account/phone/confirm">
+<label for="phone-code">Code from the call</label><input id="phone-code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]*" required>
+<button type="submit">Verify</button></form>`;
+}
+
+function telegramSection(user: User, code?: { code: string; expiresAt: Date }): string {
+  const shown = code
+    ? `<p class="ok">Send this to the agent's Telegram bot from the chat you want to link. It works once, for 10 minutes:<br><code>/link ${esc(code.code)}</code></p>`
+    : "";
+  if (user.telegramChatId) {
+    return `<h2>Telegram</h2><p>Linked to chat ${esc(user.telegramChatId)}. Tasks, approvals and portal links for you go there.</p>${shown}
+<form class="inline" method="post" action="/account/telegram/code"><button>Link a different chat</button></form>
+<form class="inline" method="post" action="/account/telegram/unlink"><button>Unlink</button></form>`;
+  }
+  return `<h2>Telegram</h2><p>Not linked.</p>${shown}<form method="post" action="/account/telegram/code"><button>Get a link code</button></form>`;
+}
+
 export function accountPage(input: {
   user: User;
   currentSessionId: string;
   sessions: Session[];
   users: User[] | null;
+  /** Null when the server has no channel linking (then neither section shows). */
+  channels?: { canCallCodes: boolean } | null;
+  telegramCode?: { code: string; expiresAt: Date };
   inviteUrl?: string;
   error?: string;
   message?: string;
@@ -145,6 +170,7 @@ ${notice(input.error, input.message)}
 <h2>Phone</h2><form method="post" action="/account/phone">
 <label for="phone">Number</label><input id="phone" name="phone" value="${esc(user.phone ?? "")}" placeholder="+14155550123" required>
 <button type="submit">Save</button></form>
+${input.channels ? `${phoneCheck(user, input.channels.canCallCodes)}${telegramSection(user, input.telegramCode)}` : ""}
 ${
   input.users
     ? `<h2>Invite someone</h2>${input.inviteUrl ? `<p class="ok">Send this link to them. It works once, for 7 days:<br><code>${esc(input.inviteUrl)}</code></p>` : ""}
