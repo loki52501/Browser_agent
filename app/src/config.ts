@@ -15,6 +15,10 @@ export interface AppConfig {
   /** Expected memory of one agent tab (MB). */
   memoryTabMb: number;
   profileDir: string;
+  /** Members' Chromium profiles, one folder per user id (PROFILES_DIR). */
+  profilesDir: string;
+  /** A member's Chromium closes after this many minutes with no command and no active task. */
+  memberBrowserIdleMinutes: number;
   screenshotDir: string;
   shopCurrency: string;
   allowRealWeb: boolean;
@@ -142,6 +146,8 @@ export function loadConfig(
     memoryFloorMb: parseIntEnv(env, "MEMORY_FLOOR_MB", 400),
     memoryTabMb: parseIntEnv(env, "MEMORY_TAB_MB", 250),
     profileDir: optionalString(env, "PROFILE_DIR") ?? ".profile",
+    profilesDir: optionalString(env, "PROFILES_DIR") ?? "profiles",
+    memberBrowserIdleMinutes: parseIntEnv(env, "MEMBER_BROWSER_IDLE_MINUTES", 10),
     screenshotDir: optionalString(env, "SCREENSHOT_DIR") ?? "screenshots",
     shopCurrency: optionalString(env, "SHOP_CURRENCY") ?? "₹",
     allowRealWeb: parseBoolEnv(env, "ALLOW_REAL_WEB", true),

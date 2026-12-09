@@ -1,10 +1,10 @@
 import fs from "node:fs";
 import type { Server } from "node:http";
-import os from "node:os";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import express from "express";
+import { idleEngine } from "./adapters/engine/idleEngine";
 import { AgentBrowserEngine } from "./adapters/engine/agentBrowser";
 import { RuleJudge } from "./adapters/judge/ruleJudge";
 import { AnthropicLlm } from "./adapters/llm/anthropic";
@@ -392,17 +392,19 @@ async function main(): Promise<void> {
   const memory = createMemoryGuard({ floorMb: config.memoryFloorMb, tabMb: config.memoryTabMb });
   watchMemory(memory);
   const screenshotRoot = path.resolve(APP_ROOT, config.screenshotDir);
+  const profilesRoot = path.resolve(APP_ROOT, config.profilesDir);
+  fs.mkdirSync(profilesRoot, { recursive: true, mode: 0o700 });
   console.log(`Web tools (Parallel): ${webTools ? "enabled" : "disabled (no PARALLEL_API_KEY)"}; helpers: up to ${modelSettings.limits().maxHelpers} in parallel, each when a tab fits above ${config.memoryFloorMb} MB free (now ${memory.freeMb()} MB)`);
   console.log(
     config.browserCdp
-      ? `Browser: the owner's tasks share the browser at CDP ${config.browserCdp} (a tab each); members' tasks launch a fresh ${config.browserHeadless ? "headless " : ""}Chromium of their own`
+      ? `Browser: the owner's tasks share the browser at CDP ${config.browserCdp} (a tab each); members' tasks run their own ${config.browserHeadless ? "headless " : ""}Chromium on profiles/<user>, closed after ${config.memberBrowserIdleMinutes} idle min`
       : "Browser: agent-browser's own Chromium (one per helper)",
   );
 
   /**
    * One user's harness. The owner keeps the shared browser and the terminal; a member's tasks run
-   * in a freshly launched Chromium (never the CDP browser with the owner's logins) until P5 keeps
-   * a profile. Everyone is reached on the panel, their linked Telegram chat and their verified phone.
+   * in their own Chromium and profile (never the CDP browser with the owner's logins), launched on
+   * use and closed when idle. Everyone is reached on the panel, their linked Telegram chat and their verified phone.
    */
   const buildHarness = async (userId: UserId, kind: HarnessKind, queue: TaskQueue): Promise<Harness> => {
     const isOwner = kind === "owner";
@@ -411,16 +413,25 @@ async function main(): Promise<void> {
     const audit = (entry: AuditEntry) => accounts.audit({ ...entry, userId: entry.userId ?? userId });
     const screenshotDir = isOwner ? screenshotRoot : path.join(screenshotRoot, "users", userId);
     fs.mkdirSync(screenshotDir, { recursive: true });
-    const profileDir = isOwner ? null : fs.mkdtempSync(path.join(os.tmpdir(), "agent-member-"));
+    // A member's own Chromium profile: their cookies and logins survive restarts, and no other
+    // user's browser opens it. Chromium runs only while they use it (idleEngine).
+    const profileDir = isOwner ? null : path.join(profilesRoot, userId);
+    if (profileDir) fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
     const engine = isOwner
       ? ownerEngine
-      : new AgentBrowserEngine({
-          allowedOrigin: config.allowRealWeb ? "*" : shopUrl,
-          chromePath: config.chromePath,
-          profileDir: profileDir!,
-          session: `member-${userId}`,
-          headless: config.browserHeadless,
-          tabGroup: "lead",
+      : idleEngine({
+          make: () =>
+            new AgentBrowserEngine({
+              allowedOrigin: config.allowRealWeb ? "*" : shopUrl,
+              chromePath: config.chromePath,
+              profileDir: profileDir!,
+              session: `member-${userId}`,
+              headless: config.browserHeadless,
+              tabGroup: "lead",
+            }),
+          idleMs: config.memberBrowserIdleMinutes * 60_000,
+          hasActiveTask: async () => (await userStore.tasks.getActive()) !== null,
+          log: (line) => console.log(`[browser ${userId}] ${line}`),
         });
     await engine.start();
     const tracedEngine = monitor.engine(engine);
@@ -526,8 +537,8 @@ async function main(): Promise<void> {
       close: async () => {
         phoneCalls.dispose();
         if (isOwner) return;
+        // The profile stays: it is the user's, like their memory.
         await engine.stop().catch(() => {});
-        fs.rmSync(profileDir!, { recursive: true, force: true });
       },
     };
   };
