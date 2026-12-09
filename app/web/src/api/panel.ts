@@ -3,6 +3,7 @@
  * unchanged: the dashboard, the four actions, the owner's answers, the live browser picture and
  * the /events stream. Each action resolves to the line the console shows after it.
  */
+import { leaveIfSignedOut } from "./session";
 import type { PanelDashboard } from "./types";
 
 /** POST /api/task and POST /api/answer without a task: what the runner did with the message. */
@@ -32,6 +33,7 @@ async function post<T>(url: string, body?: unknown): Promise<{ ok: boolean; data
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const data = (await res.json().catch(() => ({}))) as T & { error?: string };
+  leaveIfSignedOut(res, data);
   return { ok: res.ok, data };
 }
 
@@ -60,6 +62,7 @@ export interface Frame {
 export const panel = {
   dashboard: async (): Promise<PanelDashboard> => {
     const res = await fetch("/api/dashboard", { cache: "no-store" });
+    leaveIfSignedOut(res, null);
     if (!res.ok) throw new Error(`/api/dashboard answered ${res.status}`);
     return (await res.json()) as PanelDashboard;
   },

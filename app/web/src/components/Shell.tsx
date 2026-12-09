@@ -122,6 +122,9 @@ export function Shell({ children }: { children: ReactNode }) {
           <Link className="btn small" to="/settings" aria-current={inSettings ? "page" : undefined}>
             Settings
           </Link>
+          <a className="btn small ghost" href="/account">
+            Account
+          </a>
         </div>
       </header>
       <main className="page" id="main">

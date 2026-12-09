@@ -1,3 +1,4 @@
+import { leaveIfSignedOut } from "./session";
 import { ApiFailure, type Api } from "./types";
 
 function qs(params: object): string {
@@ -26,6 +27,7 @@ async function call<T>(method: string, url: string, body?: unknown): Promise<T> 
     throw new ApiFailure(`${url} did not answer with JSON (status ${res.status}). Is the monitoring API mounted on this app?`, res.status);
   }
   if (!res.ok) {
+    leaveIfSignedOut(res, json);
     const err = json as { error?: string; field?: string } | null;
     throw new ApiFailure(err?.error ?? `${method} ${url} answered ${res.status}`, res.status, err?.field);
   }
