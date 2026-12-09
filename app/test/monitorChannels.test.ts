@@ -10,7 +10,7 @@ import { OutboxWorker } from "../src/runner/outbox";
 import { PhoneCallCoordinator } from "../src/runner/phoneCalls";
 import type { Runner } from "../src/runner/Runner";
 import { TaskRunner } from "../src/runner/taskRunner";
-import { FakeAuth, FakeEngine, FakeLlm, FakeStore } from "./fakes";
+import { anyCaller, FakeAuth, FakeEngine, FakeLlm, FakeStore, singleChat } from "./fakes";
 import { memoryTracer } from "./monitorHarness";
 
 const shopUrl = "http://127.0.0.1:4100";
@@ -260,13 +260,13 @@ describe("channel edges", () => {
     llm.queueCall(new Error("stop here"));
     const tap = channelTap(m.tracer);
     const api = telegramApi();
-    await handleTelegramUpdate({ message: { chat: { id: 42 }, message_id: 7, text: "Find a ball" } }, { api, ownerChatId: "42", runner, tap });
-    await handleTelegramUpdate({ message: { chat: { id: 99 }, message_id: 8, text: "/start" } }, { api, ownerChatId: "42", runner, tap });
+    await handleTelegramUpdate({ message: { chat: { id: 42 }, message_id: 7, text: "Find a ball" } }, { api, chats: singleChat("42", runner), tap });
+    await handleTelegramUpdate({ message: { chat: { id: 99 }, message_id: 8, text: "/start" } }, { api, chats: singleChat("42", runner), tap });
     await runner.waitForIdle();
 
     const edges = m.spans.filter((s) => s.kind === "channel.edge");
-    const owner = edges.find((s) => s.attrs.owner === true)!;
-    const stranger = edges.find((s) => s.attrs.owner === false)!;
+    const owner = edges.find((s) => s.attrs.linked === true)!;
+    const stranger = edges.find((s) => s.attrs.linked === false)!;
     const channelIn = m.spans.find((s) => s.kind === "channel.in")!;
     expect(channelIn.parentSpanId).toBe(owner.spanId);
     expect(owner.traceId).toBe(channelIn.traceId);
@@ -279,7 +279,7 @@ describe("channel edges", () => {
     const { m, runner, llm } = setup();
     llm.queueCall(new Error("stop here"));
     const tap = channelTap(m.tracer);
-    const deps = { secret: "s3cret", runner, tap };
+    const deps = { secret: "s3cret", callerOf: anyCaller({ runner }), tap };
     const denied = await handleVapiWebhook({ message: { type: "tool-calls", toolCallList: [] } }, "wrong", deps);
     const ok = await handleVapiWebhook(
       { message: { type: "tool-calls", call: { id: "call-1" }, toolCallList: [{ id: "t1", function: { name: "start_task", arguments: { goal: "Find a ball" } } }] } },

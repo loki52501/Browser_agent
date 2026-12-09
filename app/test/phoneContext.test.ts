@@ -2,6 +2,7 @@ import { Readable } from "node:stream";
 import { describe, expect, it } from "vitest";
 import { formatPhoneContext, normaliseFactKey, PhoneContextService } from "../src/channels/phoneContext";
 import { createVapiRouter, VAPI_SYSTEM_PROMPT, VAPI_TOOLS } from "../src/channels/vapi";
+import { anyCaller } from "./fakes";
 import type { EpisodeRecord, PersonaFact } from "../src/model/types";
 
 const now = new Date("2026-12-03T23:00:00.000Z");
@@ -61,14 +62,16 @@ describe("phone context", () => {
     const saved: Array<[string, string]> = [];
     const router = createVapiRouter({
       secret: "s3cret",
-      runner: {} as never,
-      context: new PhoneContextService({
-        listFacts: async () => saved.map(([k, v]) => fact(k, v)),
-        setFact: async (k, v) => {
-          saved.push([k, v]);
-        },
-        recentEpisodes: async () => [],
-        currentActivity: async () => "idle",
+      callerOf: anyCaller({
+        runner: {} as never,
+        context: new PhoneContextService({
+          listFacts: async () => saved.map(([k, v]) => fact(k, v)),
+          setFact: async (k, v) => {
+            saved.push([k, v]);
+          },
+          recentEpisodes: async () => [],
+          currentActivity: async () => "idle",
+        }),
       }),
     });
     const call = (toolCallList: unknown[]) => {

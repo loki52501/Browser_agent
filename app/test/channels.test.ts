@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createTelegramSender,
   handleTelegramUpdate,
+  STRANGER_CHAT_REPLY,
   type TelegramApi,
   type TelegramButton,
 } from "../src/channels/telegram";
@@ -31,6 +32,7 @@ import {
   summariseEvents,
 } from "../src/channels/panel/server";
 import type { ApprovalLevel, PageSignature, TaskEvent } from "../src/model/types";
+import { anyCaller, FAKE_USER_ID, singleChat } from "./fakes";
 import type { LiveBrowserFrame, Runner, RunnerStatus } from "../src/runner/Runner";
 
 function createFakeRunner(overrides?: Partial<Runner>): {
@@ -171,7 +173,7 @@ describe("telegram channel", () => {
           text: "  buy the cricket bat  ",
         },
       },
-      { api, ownerChatId: "111", runner }
+      { api, chats: singleChat("111", runner) }
     );
 
     expect(mocks.submitMessage).toHaveBeenCalledWith({
@@ -185,25 +187,23 @@ describe("telegram channel", () => {
   it("handles /start, strangers, stop, again, in-flight, and rejected_secret replies", async () => {
     const { runner, mocks } = createFakeRunner();
 
+    // A stranger reaches no runner; it gets the short reply only when the chats say so (once).
+    let replies = 1;
+    const chats = { ...singleChat("111", runner), stranger: async () => replies-- > 0 };
     await handleTelegramUpdate(
       { message: { message_id: 1, chat: { id: "999" }, text: "buy bat" } },
-      { api, ownerChatId: "111", runner }
+      { api, chats }
     );
-    expect(mocks.submitMessage).not.toHaveBeenCalled();
-    expect(api.sent).toEqual([]);
-
     await handleTelegramUpdate(
       { message: { message_id: 2, chat: { id: "999" }, text: "/start" } },
-      { api, ownerChatId: "111", runner }
+      { api, chats }
     );
-    expect(api.sent.at(-1)).toEqual({
-      chatId: "999",
-      text: "This bot is private. Your chat id is 999.",
-    });
+    expect(mocks.submitMessage).not.toHaveBeenCalled();
+    expect(api.sent).toEqual([{ chatId: "999", text: STRANGER_CHAT_REPLY }]);
 
     await handleTelegramUpdate(
       { message: { message_id: 3, chat: { id: "111" }, text: "/start" } },
-      { api, ownerChatId: "111", runner }
+      { api, chats: singleChat("111", runner) }
     );
     expect(api.sent.at(-1)?.text).toContain("Ready.");
 
@@ -214,7 +214,7 @@ describe("telegram channel", () => {
     });
     await handleTelegramUpdate(
       { message: { message_id: 4, chat: { id: "111" }, text: "/stop" } },
-      { api, ownerChatId: "111", runner }
+      { api, chats: singleChat("111", runner) }
     );
     expect(mocks.submitMessage).toHaveBeenLastCalledWith({
       channel: "telegram",
@@ -230,7 +230,7 @@ describe("telegram channel", () => {
     });
     await handleTelegramUpdate(
       { message: { message_id: 5, chat: { id: "111" }, text: "4111..." } },
-      { api, ownerChatId: "111", runner }
+      { api, chats: singleChat("111", runner) }
     );
     expect(api.sent.at(-1)).toEqual({
       chatId: "111",
@@ -249,7 +249,7 @@ describe("telegram channel", () => {
           message: { chat: { id: "111" } },
         },
       },
-      { api, ownerChatId: "111", runner }
+      { api, chats: singleChat("111", runner) }
     );
     expect(mocks.resolveOneTapApproval).toHaveBeenCalledWith(
       "appr-1",
@@ -265,7 +265,7 @@ describe("telegram channel", () => {
           message: { chat: { id: "111" } },
         },
       },
-      { api, ownerChatId: "111", runner }
+      { api, chats: singleChat("111", runner) }
     );
     expect(mocks.resolveOneTapApproval).toHaveBeenCalledWith("appr-2", "deny");
 
@@ -277,7 +277,7 @@ describe("telegram channel", () => {
           message: { chat: { id: "111" } },
         },
       },
-      { api, ownerChatId: "111", runner }
+      { api, chats: singleChat("111", runner) }
     );
     expect(mocks.resolveHandoff).toHaveBeenCalledWith("ho-1", "resumed");
 
@@ -289,7 +289,7 @@ describe("telegram channel", () => {
           message: { chat: { id: "111" } },
         },
       },
-      { api, ownerChatId: "111", runner }
+      { api, chats: singleChat("111", runner) }
     );
     expect(mocks.resolveHandoff).toHaveBeenCalledWith("ho-2", "cancelled");
 
@@ -301,7 +301,7 @@ describe("telegram channel", () => {
           message: { chat: { id: "111" } },
         },
       },
-      { api, ownerChatId: "111", runner }
+      { api, chats: singleChat("111", runner) }
     );
     expect(mocks.submitMessage).toHaveBeenCalledWith({
       channel: "telegram",
@@ -311,10 +311,11 @@ describe("telegram channel", () => {
   });
 
   it("renders one_tap vs full approvals, handoffs, and optional photos via createTelegramSender", async () => {
-    const sender = createTelegramSender({ api, ownerChatId: "111" });
+    const sender = createTelegramSender({ api, chatOf: async () => "111" });
     expect(sender.isConfigured()).toBe(true);
 
     await sender.sendApprovalRequest?.({
+      userId: FAKE_USER_ID,
       approvalId: "a1",
       taskId: "t1",
       level: "one_tap",
@@ -330,6 +331,7 @@ describe("telegram channel", () => {
     });
 
     await sender.sendApprovalRequest?.({
+      userId: FAKE_USER_ID,
       approvalId: "a2",
       taskId: "t1",
       level: "full",
@@ -348,6 +350,7 @@ describe("telegram channel", () => {
     });
 
     await sender.sendApprovalRequest?.({
+      userId: FAKE_USER_ID,
       approvalId: "a3",
       taskId: "t1",
       level: "full",
@@ -360,6 +363,7 @@ describe("telegram channel", () => {
     );
 
     await sender.sendHandoffRequest?.({
+      userId: FAKE_USER_ID,
       handoffId: "h1",
       taskId: "t1",
       reason: "Sign in required",
@@ -380,6 +384,7 @@ describe("telegram channel", () => {
     writeFileSync(shotPath, "fake-png");
 
     await sender.sendText("Order placed", {
+      userId: FAKE_USER_ID,
       metadata: { screenshotPath: shotPath, showRunAgain: true },
     });
     expect(api.photos).toHaveLength(1);
@@ -489,6 +494,7 @@ describe("terminal channel", () => {
     const senderLines: string[] = [];
     const sender = createTerminalSender({ out: (l) => senderLines.push(l) });
     await sender.sendApprovalRequest?.({
+      userId: FAKE_USER_ID,
       approvalId: "a1",
       taskId: "t1",
       level: "one_tap",
@@ -526,7 +532,7 @@ describe("vapi channel", () => {
         },
       },
       "s3cret",
-      { secret: "s3cret", runner }
+      { secret: "s3cret", callerOf: anyCaller({ runner }) }
     );
     expect(mocks.submitMessage).toHaveBeenNthCalledWith(1, {
       channel: "phone",
@@ -550,7 +556,7 @@ describe("vapi channel", () => {
         },
       },
       "s3cret",
-      { secret: "s3cret", runner }
+      { secret: "s3cret", callerOf: anyCaller({ runner }) }
     );
     expect(mocks.submitMessage).toHaveBeenLastCalledWith({ channel: "phone", callId: "call-2", text: "parking", newRequest: true });
     expect(JSON.stringify(queued)).toContain("2 earlier requests are answered first");
@@ -565,7 +571,7 @@ describe("vapi channel", () => {
     const unauthorized = await handleVapiWebhook(
       { message: { type: "tool-calls" } },
       "wrong",
-      { secret: "s3cret", runner }
+      { secret: "s3cret", callerOf: anyCaller({ runner }) }
     );
     expect(unauthorized.status).toBe(401);
 
@@ -583,10 +589,12 @@ describe("vapi channel", () => {
       "s3cret",
       {
         secret: "s3cret",
-        runner,
-        onCallEvent: (e) => {
-          callEvents.push(e);
-        },
+        callerOf: anyCaller({
+          runner,
+          onCallEvent: (e) => {
+            callEvents.push(e);
+          },
+        }),
       }
     );
     expect(statusUpdate.status).toBe(200);
@@ -619,7 +627,7 @@ describe("vapi channel", () => {
         },
       },
       "s3cret",
-      { secret: "s3cret", runner }
+      { secret: "s3cret", callerOf: anyCaller({ runner }) }
     );
     expect(mocks.submitMessage).toHaveBeenCalledWith({
       channel: "phone",
@@ -664,7 +672,7 @@ describe("vapi channel", () => {
         },
       },
       "s3cret",
-      { secret: "s3cret", runner }
+      { secret: "s3cret", callerOf: anyCaller({ runner }) }
     );
     expect(mocks.resolveOneTapApproval).toHaveBeenCalledWith(
       "appr-1",
@@ -686,10 +694,12 @@ describe("vapi channel", () => {
       "s3cret",
       {
         secret: "s3cret",
-        runner,
-        onCallEvent: (e) => {
-          callEvents.push(e);
-        },
+        callerOf: anyCaller({
+          runner,
+          onCallEvent: (e) => {
+            callEvents.push(e);
+          },
+        }),
       }
     );
     expect(callEvents.at(-1)).toEqual({
@@ -702,7 +712,7 @@ describe("vapi channel", () => {
 
   it("mounts /vapi webhook without /portal and places outbound calls via createVapiSender", async () => {
     const { runner } = createFakeRunner();
-    const router = createVapiRouter({ secret: "s3cret", runner });
+    const router = createVapiRouter({ secret: "s3cret", callerOf: anyCaller({ runner }) });
 
     const payload = JSON.stringify({
       message: {
@@ -788,14 +798,15 @@ describe("vapi channel", () => {
       vapiApiKey: "key-123",
       vapiAssistantId: "asst-1",
       vapiPhoneNumberId: "num-1",
-      ownerPhoneNumber: "+15550001111",
+      phoneOf: async () => "+15550001111",
       fetchFn: fakeFetch,
     });
 
-    await sender.sendText("Task done");
+    await sender.sendText("Task done", { userId: FAKE_USER_ID });
     expect(fetchCalls[0].url).toBe("https://control.vapi/active");
 
     const callResult = await sender.placeOutboundCall?.({
+      userId: FAKE_USER_ID,
       text: "Your order completed.",
     });
     expect(callResult).toEqual({ placed: true, vapiCallId: "vapi-out-1" });

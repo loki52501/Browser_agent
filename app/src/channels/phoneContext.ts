@@ -1,7 +1,7 @@
 /**
- * What the voice assistant knows about the owner during a call: stated facts (name, home
- * area, preferences), what the browser is doing now, and the owner's recent requests with
- * their results. The assistant reads it with `get_context` at the start of every call and
+ * What the voice assistant knows about the caller (the user whose verified number is calling):
+ * stated facts (name, home area, preferences), what the browser is doing now, and their recent
+ * requests with their results. The assistant reads it with `get_context` at the start of every call and
  * saves new lasting details with `remember`, so calls are stateful across the conversation.
  */
 import type { EpisodeRecord, PersonaFact } from "../model/types";

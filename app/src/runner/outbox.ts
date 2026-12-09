@@ -3,8 +3,9 @@ import type { Store } from "../model/store/Store";
 import type { ApprovalLevel, Channel, OutboxRecord } from "../model/types";
 import { NOOP_TELEMETRY, type Telemetry } from "../monitor/Telemetry";
 
-/** Optional metadata attached to an outbound channel text delivery. */
+/** An outbound text delivery: the user it is for, and optional metadata. */
 export interface OutboxSendOptions {
+  userId: UserId;
   taskId?: string;
   conversationId?: string;
   kind?: string;
@@ -13,6 +14,7 @@ export interface OutboxSendOptions {
 
 /** Payload for delivering an approval prompt through an outbox sender. */
 export interface OutboxApprovalPrompt {
+  userId: UserId;
   approvalId: string;
   taskId: string;
   level: ApprovalLevel;
@@ -22,6 +24,7 @@ export interface OutboxApprovalPrompt {
 
 /** Payload for delivering a human handoff portal link through an outbox sender. */
 export interface OutboxHandoffPrompt {
+  userId: UserId;
   handoffId: string;
   taskId: string;
   reason: string;
@@ -30,6 +33,7 @@ export interface OutboxHandoffPrompt {
 
 /** Payload for placing an outbound callback phone call. */
 export interface OutboxCallRequest {
+  userId: UserId;
   text: string;
   taskId?: string;
   conversationId?: string;
@@ -49,7 +53,7 @@ export interface OutboxCallResult {
 export interface OutboxSender {
   readonly channel: Channel;
   isConfigured(): boolean;
-  sendText(text: string, opts?: OutboxSendOptions): Promise<void>;
+  sendText(text: string, opts: OutboxSendOptions): Promise<void>;
   sendApprovalRequest?(prompt: OutboxApprovalPrompt): Promise<void>;
   sendHandoffRequest?(prompt: OutboxHandoffPrompt): Promise<void>;
   placeOutboundCall?(req: OutboxCallRequest): Promise<OutboxCallResult>;
@@ -60,8 +64,8 @@ export interface OutboxWorkerOptions {
   /** Claims every user's pending rows. */
   store: Store;
   /**
-   * The channels that reach a row's user, and that user's store for retries. The senders are the
-   * owner's (one Telegram chat, one phone number), so a member reaches only the panel until P4.
+   * The channels that reach a row's user, and that user's store for retries. Each sender
+   * addresses the row's user (their linked chat, their verified phone, their live call).
    * Default: every channel, and `store`.
    */
   userOf?: (userId: UserId) => { channels: ReadonlySet<Channel> | "all"; store: Store } | Promise<{ channels: ReadonlySet<Channel> | "all"; store: Store }>;
@@ -273,6 +277,7 @@ export class OutboxWorker {
         const text = extractText(payload);
         const metadata = isRecord(payload.metadata) ? payload.metadata : payload;
         await sender.sendText(text, {
+          userId: row.userId,
           taskId: row.taskId ?? undefined,
           conversationId: row.conversationId ?? undefined,
           kind: row.kind,
@@ -283,6 +288,7 @@ export class OutboxWorker {
 
       case "approval_request": {
         const prompt: OutboxApprovalPrompt = {
+          userId: row.userId,
           approvalId: stringField(payload, "approvalId") ?? "",
           taskId: stringField(payload, "taskId") ?? row.taskId ?? "",
           level: payload.level === "full" ? "full" : "one_tap",
@@ -295,6 +301,7 @@ export class OutboxWorker {
         }
         const suffix = prompt.approvalUrl ? `\n${prompt.approvalUrl}` : "";
         await sender.sendText(`${prompt.summary}${suffix}`, {
+          userId: row.userId,
           taskId: row.taskId ?? undefined,
           conversationId: row.conversationId ?? undefined,
           kind: row.kind,
@@ -304,6 +311,7 @@ export class OutboxWorker {
 
       case "handoff_request": {
         const prompt: OutboxHandoffPrompt = {
+          userId: row.userId,
           handoffId: stringField(payload, "handoffId") ?? "",
           taskId: stringField(payload, "taskId") ?? row.taskId ?? "",
           reason: stringField(payload, "reason") ?? extractText(payload),
@@ -315,6 +323,7 @@ export class OutboxWorker {
         }
         const suffix = prompt.portalUrl ? `\n${prompt.portalUrl}` : "";
         await sender.sendText(`${prompt.reason}${suffix}`, {
+          userId: row.userId,
           taskId: row.taskId ?? undefined,
           conversationId: row.conversationId ?? undefined,
           kind: row.kind,
@@ -330,6 +339,7 @@ export class OutboxWorker {
         }
         const text = extractText(payload);
         const res = await sender.placeOutboundCall({
+          userId: row.userId,
           text,
           taskId: row.taskId ?? undefined,
           conversationId: row.conversationId ?? undefined,

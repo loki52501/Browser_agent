@@ -10,12 +10,14 @@ import { RuleJudge } from "./adapters/judge/ruleJudge";
 import { AnthropicLlm } from "./adapters/llm/anthropic";
 import type { MailAdapter } from "./adapters/mail/Mail";
 import { NoopMailAdapter, SmtpMailAdapter } from "./adapters/mail/smtp";
+import { ChannelAccounts } from "./accounts/channels";
 import { createAccountsHttp, signedInUser } from "./accounts/http";
 import { createSecurityRouter } from "./accounts/security";
 import { Accounts } from "./accounts/service";
 import { createApprovalRouter } from "./auth/approvalPage";
 import { AuthServiceImpl } from "./auth/service";
 import { createPanelRouter } from "./channels/panel/server";
+import { phoneCallers, telegramChats } from "./channelRouting";
 import {
   createTelegramSender,
   httpTelegramApi,
@@ -23,8 +25,11 @@ import {
 } from "./channels/telegram";
 import { createTerminalSender, startTerminal } from "./channels/terminal";
 import {
+  createVapiCodeCaller,
   createVapiRouter,
   createVapiSender,
+  vapiCanCall,
+  type VapiCaller,
   type VapiCallEvent,
 } from "./channels/vapi";
 import { loadConfig } from "./config";
@@ -279,6 +284,21 @@ async function main(): Promise<void> {
   if (owner.user.status !== "active") {
     console.warn("[accounts] No one can sign in to the panel yet. Run `npm run user:bootstrap` in app/ to set up the owner.");
   }
+  const vapiOutbound = {
+    vapiApiKey: config.vapiApiKey,
+    vapiAssistantId: config.vapiAssistantId,
+    vapiPhoneNumberId: config.vapiPhoneNumberId,
+  };
+  // Telegram chats and phone numbers name users (P4). The owner's chat and number from .env
+  // were theirs before accounts existed, so they stay theirs.
+  const channelAccounts = new ChannelAccounts({
+    store: accountsStore,
+    audit: (entry) => accounts.audit(entry),
+    callCode: vapiCanCall(vapiOutbound) ? createVapiCodeCaller(vapiOutbound) : null,
+  });
+  for (const line of await channelAccounts.adoptOwnerChannels({ telegramChatId: config.telegramChatId, phone: config.ownerPhoneNumber })) {
+    console.log(`[accounts] ${line}`);
+  }
 
   const settings = await store.settings.get();
   const shopUrl = `http://127.0.0.1:${config.shopPort}`;
@@ -349,8 +369,9 @@ async function main(): Promise<void> {
   const telegramApi = config.telegramBotToken
     ? httpTelegramApi(config.telegramBotToken)
     : undefined;
-  const telegramConfigured = () =>
-    Boolean(telegramApi && config.telegramChatId);
+  /** Telegram reaches a user when a bot is set up and they linked a chat. */
+  const telegramReaches = async (userId: UserId) =>
+    Boolean(telegramApi) && (await channelAccounts.reachOf(userId)).telegramChatId !== null;
 
   const getPublicBaseUrl = () =>
     config.portalBaseUrl ??
@@ -379,9 +400,9 @@ async function main(): Promise<void> {
   );
 
   /**
-   * One user's harness. The owner keeps the shared browser, the phone and Telegram; a member's
-   * tasks run in a freshly launched Chromium (never the CDP browser with the owner's logins) and
-   * reach the member only on the panel, until P4 links their channels and P5 keeps a profile.
+   * One user's harness. The owner keeps the shared browser and the terminal; a member's tasks run
+   * in a freshly launched Chromium (never the CDP browser with the owner's logins) until P5 keeps
+   * a profile. Everyone is reached on the panel, their linked Telegram chat and their verified phone.
    */
   const buildHarness = async (userId: UserId, kind: HarnessKind, queue: TaskQueue): Promise<Harness> => {
     const isOwner = kind === "owner";
@@ -430,7 +451,7 @@ async function main(): Promise<void> {
       telemetry,
       limits: () => modelSettings.limits(),
     });
-    const channels: ReadonlySet<Channel> | "all" = isOwner ? "all" : new Set<Channel>(["panel"]);
+    const channels: ReadonlySet<Channel> | "all" = isOwner ? "all" : new Set<Channel>(["panel", "telegram", "phone"]);
     const runner = new TaskRunner({
       store: userStore,
       queue,
@@ -454,13 +475,43 @@ async function main(): Promise<void> {
       skills: new SkillManager(userStore),
       episodes,
       learner: new PostTaskLearner({ store: userStore, completer: tracedLlm, episodeWriter: episodes, model: config.plannerModel }),
-      telegramConfigured: isOwner ? telegramConfigured : () => false,
+      telegramConfigured: () => telegramReaches(userId),
       scopeModel: config.plannerModel,
       log: (line) => console.warn(line),
       telemetry,
       limits: () => modelSettings.limits(),
       timeZone: () => modelSettings.timeZone(),
     });
+    // This user's calls: the live call's control URL, the call-back promise, and call-backs.
+    const phoneCalls = new PhoneCallCoordinator({
+      store: userStore,
+      runner,
+      telegramConfigured: () => telegramReaches(userId),
+      telemetry,
+    });
+    const persona = new PersonaManager(userStore);
+    const caller: Extract<VapiCaller, { kind: "user" }> = {
+      kind: "user",
+      runner: createVapiRunnerProxy(runner, phoneCalls),
+      context: new PhoneContextService({
+        listFacts: () => userStore.persona.listFacts(),
+        setFact: async (key, value) => {
+          await persona.setStatedFact(key, value, "phone");
+        },
+        recentEpisodes: (limit) => userStore.episodes.listRecent(limit),
+        currentActivity: async () => {
+          const st = await runner.status();
+          if (st.status === "idle" || !st.goal) return "idle";
+          return `${st.status.replace(/_/g, " ")}: ${st.goal}${st.pendingQuestion ? ` (waiting for your answer: ${st.pendingQuestion})` : ""}`;
+        },
+      }),
+      onCallEvent: (ev: VapiCallEvent) =>
+        phoneCalls.handleCallEvent(
+          ev.type === "status-update"
+            ? { kind: "status-update", callId: ev.vapiCallId, status: ev.status, controlUrl: ev.controlUrl }
+            : { kind: "end-of-call-report", callId: ev.vapiCallId, endedReason: ev.endedReason, transcript: ev.transcript },
+        ),
+    };
     return {
       userId,
       kind,
@@ -471,7 +522,9 @@ async function main(): Promise<void> {
       engine: tracedEngine,
       screenshotDir,
       channels,
+      phone: { caller, liveControlUrl: () => phoneCalls.getActiveControlUrl() },
       close: async () => {
+        phoneCalls.dispose();
         if (isOwner) return;
         await engine.stop().catch(() => {});
         fs.rmSync(profileDir!, { recursive: true, force: true });
@@ -490,13 +543,8 @@ async function main(): Promise<void> {
     }
   });
 
-  // Telegram and the phone stay the owner's until P4 maps chats and callers to users.
-  const phoneCoordinator = new PhoneCallCoordinator({
-    store: ownerHarness.store,
-    runner: ownerHarness.runner,
-    telegramConfigured,
-    telemetry: monitor.telemetry.forUser(owner.user.id),
-  });
+  // A verified number reaches its user's harness, and a linked chat its user's runner.
+  const harnessOf = (userId: UserId) => harnesses.for(userId);
 
   // The approval and portal pages have no session: the token names the task, the task its user.
   const approvalRouter = createApprovalRouter({ forToken: (token) => harnesses.forApprovalToken(token) });
@@ -522,7 +570,7 @@ async function main(): Promise<void> {
     panelApp.set("trust proxy", "loopback");
     panelApp.use("/approve", approvalRouter);
     panelApp.use("/portal", portalRouter);
-    const accountsHttp = createAccountsHttp(accounts, (line) => console.warn(line));
+    const accountsHttp = createAccountsHttp(accounts, (line) => console.warn(line), channelAccounts);
     panelApp.use(accountsHttp.sameOrigin, accountsHttp.router, accountsHttp.guard);
     panelApp.use("/monitor/api/security", createSecurityRouter({ accounts, store: accountsStore, rateLimits: () => publicRateHits.snapshot() }));
     // CATScan's read API: the private panel port only, never the public phone app. Admins see
@@ -542,49 +590,17 @@ async function main(): Promise<void> {
     vapiApp.use("/approve", approvalRouter);
     vapiApp.use("/portal", portalRouter);
     if (config.vapiWebhookSecret) {
-      const vapiRunner = createVapiRunnerProxy(ownerHarness.runner, phoneCoordinator);
-      const ownerPersona = new PersonaManager(ownerHarness.store);
       vapiApp.use(
         createVapiRouter({
           secret: config.vapiWebhookSecret,
-          runner: vapiRunner,
+          callerOf: phoneCallers(channelAccounts, harnessOf),
           tap: monitor.channelTap,
-          context: new PhoneContextService({
-            listFacts: () => ownerHarness.store.persona.listFacts(),
-            setFact: async (key, value) => {
-              await ownerPersona.setStatedFact(key, value, "phone");
-            },
-            recentEpisodes: (limit) => ownerHarness.store.episodes.listRecent(limit),
-            currentActivity: async () => {
-              const st = await ownerHarness.runner.status();
-              if (st.status === "idle" || !st.goal) return "idle";
-              return `${st.status.replace(/_/g, " ")}: ${st.goal}${st.pendingQuestion ? ` (waiting for your answer: ${st.pendingQuestion})` : ""}`;
-            },
-          }),
-          onCallEvent: async (ev: VapiCallEvent) => {
-            if (ev.type === "status-update") {
-              await phoneCoordinator.handleCallEvent({
-                kind: "status-update",
-                callId: ev.vapiCallId,
-                status: ev.status,
-                controlUrl: ev.controlUrl,
-              });
-            } else {
-              await phoneCoordinator.handleCallEvent({
-                kind: "end-of-call-report",
-                callId: ev.vapiCallId,
-                endedReason: ev.endedReason,
-                transcript: ev.transcript,
-              });
-            }
-          },
         })
       );
     }
     vapiServer = await startHttpServer(vapiApp, config.vapiPort);
   } catch (err) {
     unsubscribeLogs();
-    phoneCoordinator.dispose();
     await vapiServer?.close().catch(() => {});
     await panelServer?.close().catch(() => {});
     await harnesses.close().catch(() => {});
@@ -616,19 +632,18 @@ async function main(): Promise<void> {
       console.log(`[panel] ${text.length > 300 ? `${text.slice(0, 300)}…` : text}`);
     },
   });
+  // Each message goes to its own user's linked chat, live call or verified number.
   outbox.registerSender(
     createTelegramSender({
       api: telegramApi,
-      ownerChatId: config.telegramChatId,
+      chatOf: async (userId) => (await channelAccounts.reachOf(userId)).telegramChatId,
     })
   );
   outbox.registerSender(
     createVapiSender({
-      getControlUrl: () => phoneCoordinator.getActiveControlUrl(),
-      vapiApiKey: config.vapiApiKey,
-      vapiAssistantId: config.vapiAssistantId,
-      vapiPhoneNumberId: config.vapiPhoneNumberId,
-      ownerPhoneNumber: config.ownerPhoneNumber,
+      ...vapiOutbound,
+      getControlUrl: async (userId) => (await harnesses.for(userId)).phone.liveControlUrl(),
+      phoneOf: async (userId) => (await channelAccounts.reachOf(userId)).phone,
     })
   );
   outbox.start();
@@ -636,13 +651,12 @@ async function main(): Promise<void> {
   const telegramHandle = telegramApi
     ? startTelegram({
         api: telegramApi,
-        ownerChatId: config.telegramChatId,
-        runner: ownerHarness.runner,
+        chats: telegramChats(channelAccounts, harnessOf),
         tap: monitor.channelTap,
       })
     : undefined;
 
-  const terminalHandle = startTerminal({ runner: ownerHarness.runner, showEvents: true });
+  const terminalHandle = startTerminal({ runner: ownerHarness.runner, userId: owner.user.id, showEvents: true });
 
   await harnesses.resumePending();
 
@@ -651,7 +665,10 @@ async function main(): Promise<void> {
     `Vapi + Approve + Portal:  ${vapiServer.url}${config.vapiWebhookSecret ? "/vapi" : " (webhook disabled: VAPI_WEBHOOK_SECRET unset)"}`
   );
   console.log(
-    `Telegram: ${telegramHandle ? (config.telegramChatId ? "listening" : "listening (TELEGRAM_CHAT_ID unset)") : "disabled"}`
+    `Telegram: ${telegramHandle ? "listening (chats linked with /link reach their users)" : "disabled"}`
+  );
+  console.log(
+    `Phone: ${channelAccounts.canCallCodes ? "verified numbers reach their users; /account checks a number by call" : "verified numbers reach their users; number checks off (Vapi outbound not configured)"}`
   );
   console.log(
     `Memory: ${settings.memoryEnabled ? "enabled" : "disabled"} (knowledge entries loaded dynamically)`
@@ -664,7 +681,6 @@ async function main(): Promise<void> {
     unsubscribeLogs();
     terminalHandle.stop();
     telegramHandle?.stop();
-    phoneCoordinator.dispose();
     await outbox.stop().catch(() => {});
     await vapiServer.close().catch(() => {});
     await panelServer.close().catch(() => {});

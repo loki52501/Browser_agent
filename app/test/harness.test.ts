@@ -8,6 +8,7 @@ import { createPanelRouter } from "../src/channels/panel/server";
 import { Harnesses, type Harness, type HarnessKind } from "../src/harness";
 import type { UserId } from "../src/model/accounts";
 import { runMigrations } from "../src/model/store/migrator";
+import { AccountsStore } from "../src/model/store/pgAccounts";
 import { createPgStores, ownerUserId, type PgStores } from "../src/model/store/pgStore";
 import type { Channel, TaskEvent } from "../src/model/types";
 import { createMonitor } from "../src/monitor";
@@ -71,7 +72,7 @@ describe.skipIf(!pgAvailable)("one harness per user, one task slot for all", () 
 
   const build = async (userId: UserId, kind: HarnessKind, queue: TaskQueue): Promise<Harness> => {
     const store = stores.forUser(userId);
-    const channels: ReadonlySet<Channel> | "all" = kind === "owner" ? "all" : new Set<Channel>(["panel"]);
+    const channels: ReadonlySet<Channel> | "all" = kind === "owner" ? "all" : new Set<Channel>(["panel", "telegram", "phone"]);
     const auth = new AuthServiceImpl({ store, encryptionKey: KEY });
     const engine = new FakeEngine({ initialUrl: `${SHOP}/`, pages: { "/": { title: "Shop", elements: [], pageText: "Blue Jersey $40. Red Jersey $40." } } });
     const runner = new TaskRunner({
@@ -84,8 +85,10 @@ describe.skipIf(!pgAvailable)("one harness per user, one task slot for all", () 
       allowRealWeb: false,
       auth,
       telemetry: monitor.telemetry.forUser(userId),
+      telegramConfigured: async () => (await new AccountsStore(stores.allPool).reachOf(userId)).telegramChatId !== null,
     });
-    return { userId, kind, store, runner, auth, handoffs: new HandoffManager(store, 600), engine, screenshotDir: "", channels, close: async () => undefined };
+    const phone = { caller: { kind: "user" as const, runner }, liveControlUrl: () => undefined };
+    return { userId, kind, store, runner, auth, handoffs: new HandoffManager(store, 600), engine, screenshotDir: "", channels, phone, close: async () => undefined };
   };
 
   beforeAll(async () => {
@@ -160,13 +163,20 @@ describe.skipIf(!pgAvailable)("one harness per user, one task slot for all", () 
     await owner.store.tasks.finish(task.id, "cancelled", "test over");
   });
 
-  it("delivers a member's messages on the panel only, and their send_message refuses the owner's phone", async () => {
+  it("hands each delivery to its sender for the row's own user, and keeps the owner's terminal from members", async () => {
     const member = await harnesses.for(memberId);
+    const owner = await harnesses.owner();
     const conv = await member.store.conversations.getOrCreateActive("panel", 6);
-    await member.store.outbox.enqueue({ conversationId: conv.id, channel: "telegram", kind: "text", payload: { text: "to telegram" }, maxAttempts: 1 });
-    await member.store.outbox.enqueue({ conversationId: conv.id, channel: "panel", kind: "text", payload: { text: "to panel" } });
-    const sent: Array<{ channel: Channel; text: string }> = [];
-    const sender = (channel: Channel): OutboxSender => ({ channel, isConfigured: () => true, sendText: async (text) => void sent.push({ channel, text }) });
+    const ownerConv = await owner.store.conversations.getOrCreateActive("panel", 6);
+    await member.store.outbox.enqueue({ conversationId: conv.id, channel: "telegram", kind: "text", payload: { text: "to member telegram" } });
+    await member.store.outbox.enqueue({ conversationId: conv.id, channel: "terminal", kind: "text", payload: { text: "to member terminal" }, maxAttempts: 1 });
+    await owner.store.outbox.enqueue({ conversationId: ownerConv.id, channel: "telegram", kind: "text", payload: { text: "to owner telegram" } });
+    const sent: Array<{ channel: Channel; userId: UserId; text: string }> = [];
+    const sender = (channel: Channel): OutboxSender => ({
+      channel,
+      isConfigured: () => true,
+      sendText: async (text, opts) => void sent.push({ channel, userId: opts.userId, text }),
+    });
     const worker = new OutboxWorker({
       store: stores.all,
       userOf: async (userId) => {
@@ -175,20 +185,24 @@ describe.skipIf(!pgAvailable)("one harness per user, one task slot for all", () 
       },
     });
     worker.registerSender(sender("telegram"));
-    worker.registerSender(sender("panel"));
+    worker.registerSender(sender("terminal"));
     await worker.dispatchOnce();
-    expect(sent.filter((m) => m.text.startsWith("to "))).toEqual([{ channel: "panel", text: "to panel" }]);
+    expect(sent.filter((m) => m.text.startsWith("to ")).sort((a, b) => a.text.localeCompare(b.text))).toEqual([
+      { channel: "telegram", userId: memberId, text: "to member telegram" },
+      { channel: "telegram", userId: ownerId, text: "to owner telegram" },
+    ]);
 
+    // Telegram reaches a user only once they linked a chat.
     const llm = llms.get(memberId)!;
-    llm.queueToolCall("send_message", { channel: "phone", text: "call me" });
-    const res = await member.runner.submitMessage({ channel: "panel", text: "Call me" });
+    llm.queueToolCall("send_message", { channel: "telegram", text: "ping me" });
+    const res = await member.runner.submitMessage({ channel: "panel", text: "Ping me" });
     await member.runner.waitForIdle();
     const calls = await member.store.toolCalls.listByTask((res as { taskId: string }).taskId);
     const send = calls.find((c) => c.toolName === "send_message");
     expect(send?.isError).toBe(true);
-    expect(send?.resultText).toContain("does not reach this user");
-    const phoneRows = (await member.store.outbox.listByTask((res as { taskId: string }).taskId)).filter((r) => r.channel === "phone");
-    expect(phoneRows).toEqual([]);
+    expect(send?.resultText).toContain("Telegram does not reach this user");
+    const telegramRows = (await member.store.outbox.listByTask((res as { taskId: string }).taskId)).filter((r) => r.channel === "telegram");
+    expect(telegramRows).toEqual([]);
   });
 
   it("serves each signed-in user their own panel state and event stream", async () => {

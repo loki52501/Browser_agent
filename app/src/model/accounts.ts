@@ -1,6 +1,6 @@
 import { COMMON_PASSWORDS } from "./commonPasswords";
 
-export type { UserId } from "./types";
+export type { TelegramLinkOutcome, UserId } from "./types";
 import type { UserId } from "./types";
 
 /** Lowest rank first: a role can do everything the roles before it can. */
@@ -90,8 +90,6 @@ export interface UserReach {
   telegramChatId: string | null;
   phone: string | null;
 }
-
-export type TelegramLinkOutcome = "linked" | "already_linked" | "invalid" | "chat_taken" | "throttled";
 
 /** Failures allowed before backoff starts, per bucket. An IP serves many usernames, so it gets more. */
 export const THROTTLE_FREE = { user: 5, ip: 20, telegram: 5 } as const;

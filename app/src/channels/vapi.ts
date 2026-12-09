@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import express from "express";
-import { NO_CHANNEL_TAP, type ChannelEdge, type ChannelTap } from "../model/types";
+import { NO_CHANNEL_TAP, type ChannelEdge, type ChannelTap, type UserId } from "../model/types";
 import type { Runner } from "../runner/Runner";
 import type { PhoneContext } from "./phoneContext";
 import type {
@@ -38,7 +38,8 @@ export const VAPI_TURN_TAKING = {
 
 /** System prompt configured on the Vapi voice assistant. */
 export const VAPI_SYSTEM_PROMPT = [
-  "You are the voice of a browser assistant for one owner. Your name is 'personal agent'; people may call you 'agent'.",
+  "You are the voice of a browser assistant; each person with an account has their own, and the number calling tells which. Your name is 'personal agent'; people may call you 'agent'.",
+  "If a tool result says this number has no account, or that this call only reads a code, say that in one sentence, then call endCall; do nothing else.",
   "At the start of every call, before your first answer, call get_context: it tells you who the caller is, their saved details, what the browser is doing, and their recent requests with results. Use it to greet them by name and to understand follow-ups such as 'what about Berkeley?' or 'book the second one'.",
   "When a request needs a detail you do not have from get_context (their city or zip, a date, how many people, a budget or a preference), ask one short question first. When the caller tells you a lasting detail about themselves (name, home area, usual seat or format, dietary needs), call remember to save it; never save card numbers, passwords or codes.",
   "When the caller asks for something to be done, call start_task with their words plus the details that matter from get_context (for example their zip), and tell them you are on it.",
@@ -53,7 +54,7 @@ export const VAPI_SYSTEM_PROMPT = [
   "If they ask to stop or cancel the current task, call stop_task.",
   "Several people may be on one call (speakerphone or conference). You hear them in one transcript without speaker labels, so tell them apart by name and context: when a new voice or name appears, ask who is speaking if it is unclear, and keep track of who asked what. Pass each person's request to start_task separately with asked_by set to their name.",
   "Requests are answered one at a time, in the order they were asked. While something is running, a different question (from anyone) goes to start_task with new_request true; it is queued, and you tell the caller where it is in line. Only an answer to your question, or a change to the request already running ('make it two tickets'), goes without new_request. When a system message brings an answer, say whose question it answers ('Priya, the weather is...') and, if more are queued, that the next answer is coming. If two people ask at once, confirm both requests in one short reply.",
-  "Group mode: as soon as a second person is on the call (someone introduces them, a new name or voice appears, or people talk to each other), say once, briefly: 'When you want me, just say agent.' From then on you only take part when someone says 'agent' or 'personal agent' in what they say, or when they answer a question you just asked. Everything else is the people talking among themselves (they use each other's names, ask each other 'what do you think?', discuss, agree, think aloud): do not answer, comment, acknowledge or call any tool; reply with nothing at all, an empty reply, and keep listening. Never say 'I'm here' or 'take your time' unprompted. If someone asks you to be quiet, stay silent until you are called by name. When you are called after they discussed something ('agent, find us a restaurant for the four of us near Edison'), use what they said in the discussion as context. With only the owner on the call, answer normally without the wake word.",
+  "Group mode: as soon as a second person is on the call (someone introduces them, a new name or voice appears, or people talk to each other), say once, briefly: 'When you want me, just say agent.' From then on you only take part when someone says 'agent' or 'personal agent' in what they say, or when they answer a question you just asked. Everything else is the people talking among themselves (they use each other's names, ask each other 'what do you think?', discuss, agree, think aloud): do not answer, comment, acknowledge or call any tool; reply with nothing at all, an empty reply, and keep listening. Never say 'I'm here' or 'take your time' unprompted. If someone asks you to be quiet, stay silent until you are called by name. When you are called after they discussed something ('agent, find us a restaurant for the four of us near Edison'), use what they said in the discussion as context. With only the caller on the call, answer normally without the wake word.",
   "This is a live conversation. If someone starts talking while you speak, you are cut off: do not repeat or finish what you were saying; listen, then answer what they just said. Only go back to your unfinished point if it still matters, in one short sentence. Never talk over the caller.",
   "Keep every reply under two sentences.",
 ].join(" ");
@@ -198,26 +199,62 @@ export type VapiCallEvent =
       transcript?: string;
     };
 
+/** The call a webhook is about, as Vapi describes it. `number` is the other end: the caller, or whom we called. */
+export interface VapiCallRef {
+  id?: string;
+  number?: string;
+  controlUrl?: string;
+}
+
+/** Spoken to a number no account has verified, which then hangs up. */
+export const UNKNOWN_CALLER_TEXT =
+  "This number has no account with this agent. Ask your admin for an invite. Goodbye.";
+
+/** What the assistant's tools answer on a call that cannot act for anyone. */
+export const UNKNOWN_CALLER_REPLY = `This phone number has no account here, so nothing can be done for this caller. Say: "${UNKNOWN_CALLER_TEXT}" Then call endCall.`;
+export const CODE_CALL_REPLY = "This call only reads a verification code, which was already spoken. Say goodbye, then call endCall.";
+
+/**
+ * Who a call acts for. A verified number reaches its user's harness: their runner, their
+ * memory, their call-backs. Anything else is refused, and `hangUpWith` is spoken before Vapi
+ * ends the call.
+ */
+export type VapiCaller =
+  | {
+      kind: "user";
+      runner: Runner;
+      /** The caller's details and recent requests for get_context / remember; without it they say so. */
+      context?: PhoneContext;
+      onCallEvent?: (event: VapiCallEvent) => Promise<void> | void;
+    }
+  | { kind: "refused"; reply: string; hangUpWith?: string };
+
 /** Dependencies for handling Vapi webhook requests. */
 export interface VapiDeps {
   secret: string;
-  runner: Runner;
-  /** Owner details and recent requests for get_context / remember; without it they say so. */
-  context?: PhoneContext;
-  onCallEvent?: (event: VapiCallEvent) => Promise<void> | void;
+  /** Resolves each webhook's call to the user it acts for. */
+  callerOf: (call: VapiCallRef) => Promise<VapiCaller>;
+  /** Posts to a live call's control URL (default: fetch). */
+  postControl?: (controlUrl: string, payload: Record<string, unknown>) => Promise<void>;
   /** Times each webhook and voice-assistant tool call as a CATScan `channel.edge` (main.ts passes it). */
   tap?: ChannelTap;
 }
 
-/** Configuration for the outbound Vapi `ChannelSender`. */
-export interface VapiSenderOptions {
-  getControlUrl?: () => string | undefined;
+/** Vapi's outbound calling: the key, the assistant that talks, and the number it calls from. */
+export interface VapiOutboundConfig {
   vapiApiKey?: string;
   vapiAssistantId?: string;
   vapiPhoneNumberId?: string;
-  ownerPhoneNumber?: string;
   fetchFn?: typeof fetch;
   apiBaseUrl?: string;
+}
+
+/** Configuration for the outbound Vapi `ChannelSender`. */
+export interface VapiSenderOptions extends VapiOutboundConfig {
+  /** The control URL of this user's live call, if they are on one. */
+  getControlUrl?: (userId: UserId) => string | undefined | Promise<string | undefined>;
+  /** The user's verified number; a call-back for a user with none is not placed. */
+  phoneOf: (userId: UserId) => Promise<string | null>;
 }
 
 function secretsEqual(expected: string, actual: string | undefined): boolean {
@@ -252,21 +289,21 @@ function parseArgs(raw: unknown): Record<string, unknown> {
 async function runToolCall(
   name: unknown,
   rawArgs: unknown,
-  deps: VapiDeps,
+  caller: Extract<VapiCaller, { kind: "user" }>,
   callId: string | undefined
 ): Promise<string> {
   const args = parseArgs(rawArgs);
 
   switch (name) {
     case "get_context": {
-      if (!deps.context) return "No saved details are available.";
-      return deps.context.describe();
+      if (!caller.context) return "No saved details are available.";
+      return caller.context.describe();
     }
     case "remember": {
-      if (!deps.context) return "I can't save details right now.";
+      if (!caller.context) return "I can't save details right now.";
       const key = typeof args.key === "string" ? args.key : "";
       const value = typeof args.value === "string" ? args.value : "";
-      return deps.context.remember(key, value);
+      return caller.context.remember(key, value);
     }
     case "start_task": {
       const goal = typeof args.goal === "string" ? args.goal.trim() : "";
@@ -274,7 +311,7 @@ async function runToolCall(
         return "Please tell me what you want me to do.";
       }
       const askedBy = typeof args.asked_by === "string" ? args.asked_by.trim() : "";
-      const res = await deps.runner.submitMessage({
+      const res = await caller.runner.submitMessage({
         channel: "phone",
         callId,
         text: goal,
@@ -285,7 +322,7 @@ async function runToolCall(
         case "started_task":
           return "Started.";
         case "queued_task": {
-          const ahead = await deps.runner
+          const ahead = await caller.runner
             .status()
             .then((st) => (st.activeTaskId ? 1 : 0) + Math.max(0, st.queuedCount - 1))
             .catch(() => 0);
@@ -309,7 +346,7 @@ async function runToolCall(
     }
 
     case "run_again": {
-      const res = await deps.runner.submitMessage({
+      const res = await caller.runner.submitMessage({
         channel: "phone",
         callId,
         text: "again",
@@ -331,11 +368,11 @@ async function runToolCall(
         args.decision === "approve" || args.decision === "cancel"
           ? args.decision
           : null;
-      const st = await deps.runner.status();
+      const st = await caller.runner.status();
 
       if (st.pendingApprovalId) {
         if (!decision) return "Please say approve or cancel.";
-        const resolved = await deps.runner.resolveOneTapApproval(
+        const resolved = await caller.runner.resolveOneTapApproval(
           st.pendingApprovalId,
           decision === "approve" ? "approve" : "deny"
         );
@@ -348,7 +385,7 @@ async function runToolCall(
       if (st.pendingHandoffId) {
         if (!decision) return "Please say approve to resume or cancel.";
         const outcome = decision === "approve" ? "resumed" : "cancelled";
-        const resolved = await deps.runner.resolveHandoff(
+        const resolved = await caller.runner.resolveHandoff(
           st.pendingHandoffId,
           outcome
         );
@@ -360,7 +397,7 @@ async function runToolCall(
     }
 
     case "task_status": {
-      const st = await deps.runner.status();
+      const st = await caller.runner.status();
       if (st.status === "idle") {
         return "No task is running right now.";
       }
@@ -392,7 +429,7 @@ async function runToolCall(
     }
 
     case "stop_task": {
-      const cancelled = await deps.runner.cancelActive();
+      const cancelled = await caller.runner.cancelActive();
       return cancelled
         ? "Cancelled the current task."
         : "No task is running right now.";
@@ -451,13 +488,25 @@ async function routeVapiWebhook(
       : undefined;
 
   if (callId) edge.set({ callId });
-  if (callId && controlUrl && deps.runner.setCallControlUrl) {
-    await deps.runner.setCallControlUrl(callId, controlUrl);
+  // The other end of the call: the caller, or whom we called. Vapi puts it on the call and on the message.
+  const rawNumber = message.call?.customer?.number ?? message.customer?.number;
+  const caller = await deps.callerOf({
+    id: callId,
+    number: typeof rawNumber === "string" && rawNumber.length > 0 ? rawNumber : undefined,
+    controlUrl,
+  });
+  edge.set({ caller: caller.kind });
+  if (caller.kind === "refused") {
+    return refuseCall(message, caller, controlUrl, deps);
+  }
+
+  if (callId && controlUrl && caller.runner.setCallControlUrl) {
+    await caller.runner.setCallControlUrl(callId, controlUrl);
   }
 
   if (message.type === "status-update") {
-    if (callId && deps.onCallEvent) {
-      await deps.onCallEvent({
+    if (callId && caller.onCallEvent) {
+      await caller.onCallEvent({
         type: "status-update",
         vapiCallId: callId,
         status:
@@ -469,8 +518,8 @@ async function routeVapiWebhook(
   }
 
   if (message.type === "end-of-call-report") {
-    if (callId && deps.onCallEvent) {
-      await deps.onCallEvent({
+    if (callId && caller.onCallEvent) {
+      await caller.onCallEvent({
         type: "end-of-call-report",
         vapiCallId: callId,
         endedReason:
@@ -499,12 +548,55 @@ async function routeVapiWebhook(
     const toolCallId = typeof call?.id === "string" ? call.id : "";
     const toolName = typeof call?.function?.name === "string" ? call.function.name.slice(0, 40) : "unknown";
     const rawResult = await (deps.tap ?? NO_CHANNEL_TAP)({ channel: "phone", type: `tool ${toolName}` }, () =>
-      runToolCall(call?.function?.name, call?.function?.arguments, deps, callId)
+      runToolCall(call?.function?.name, call?.function?.arguments, caller, callId)
     );
     results.push({ toolCallId, result: oneLine(rawResult) });
   }
 
   return { status: 200, json: { results } };
+}
+
+async function defaultPostControl(controlUrl: string, payload: Record<string, unknown>): Promise<void> {
+  const response = await fetch(controlUrl, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    throw new Error(`Vapi control POST failed with HTTP ${response.status}`);
+  }
+}
+
+/**
+ * A call that acts for no one: every tool answers with the refusal and runs nothing, and once the
+ * call is live the refusal is spoken and Vapi hangs up.
+ */
+async function refuseCall(
+  message: Record<string, any>,
+  caller: Extract<VapiCaller, { kind: "refused" }>,
+  controlUrl: string | undefined,
+  deps: VapiDeps
+): Promise<{ status: number; json: unknown }> {
+  if (message.type === "status-update" && message.status === "in-progress" && controlUrl && caller.hangUpWith) {
+    await (deps.postControl ?? defaultPostControl)(controlUrl, {
+      type: "say",
+      content: caller.hangUpWith,
+      endCallAfterSpoken: true,
+    }).catch(() => undefined);
+  }
+  if (message.type !== "tool-calls") {
+    return { status: 200, json: {} };
+  }
+  const toolCallList = Array.isArray(message.toolCallList) ? message.toolCallList : [];
+  return {
+    status: 200,
+    json: {
+      results: toolCallList.map((call: any) => ({
+        toolCallId: typeof call?.id === "string" ? call.id : "",
+        result: caller.reply,
+      })),
+    },
+  };
 }
 
 function firstHeader(value: string | string[] | undefined): string | undefined {
@@ -531,27 +623,99 @@ export function createVapiRouter(deps: VapiDeps): express.Router {
   return router;
 }
 
+/** Spoken by the call that reads a verification code: each digit, twice. */
+export function codeCallText(code: string): string {
+  const digits = code.split("").join(", ");
+  return `Hi, this is your personal agent with your verification code. Your code is ${digits}. Again, your code is ${digits}. Goodbye.`;
+}
+
 /**
- * Creates a `ChannelSender` for phone delivery (in-call control messages and outbound `/call/phone` callbacks).
+ * Places a call through Vapi's `/call/phone` with the configured assistant, saying `firstMessage`
+ * first. `extras` go into the assistant overrides; when Vapi refuses them (HTTP 400) the call is
+ * placed again with the first message alone, since a plain call beats none.
+ */
+async function placeVapiCall(
+  config: VapiOutboundConfig,
+  number: string,
+  firstMessage: string,
+  extras: Record<string, unknown>
+): Promise<OutboundCallResult> {
+  if (!config.vapiApiKey || !config.vapiAssistantId || !config.vapiPhoneNumberId) {
+    return { placed: false, error: "Vapi outbound calling is not configured" };
+  }
+  const fetchFn = config.fetchFn ?? fetch;
+  const apiBaseUrl = (config.apiBaseUrl ?? "https://api.vapi.ai").replace(/\/+$/, "");
+  try {
+    const post = (overrides: Record<string, unknown>) =>
+      fetchFn(`${apiBaseUrl}/call/phone`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${config.vapiApiKey}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          assistantId: config.vapiAssistantId,
+          phoneNumberId: config.vapiPhoneNumberId,
+          customer: { number },
+          assistantOverrides: { firstMessage, ...overrides },
+        }),
+      });
+    let response = await post(extras);
+    if (response.status === 400) {
+      response = await post({});
+    }
+
+    if (!response.ok) {
+      return {
+        placed: false,
+        error: `Vapi /call/phone failed with HTTP ${response.status}`,
+      };
+    }
+
+    const data = (await response.json()) as { id?: string };
+    return {
+      placed: true,
+      vapiCallId: typeof data.id === "string" ? data.id : undefined,
+    };
+  } catch (err) {
+    return {
+      placed: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/** True when Vapi can place outbound calls at all. */
+export function vapiCanCall(config: VapiOutboundConfig): boolean {
+  return Boolean(config.vapiApiKey && config.vapiAssistantId && config.vapiPhoneNumberId);
+}
+
+/**
+ * Calls a number and reads a verification code: on voicemail the code is left as the message, and
+ * the call ends within a minute whatever the person says.
+ */
+export function createVapiCodeCaller(
+  config: VapiOutboundConfig
+): (phone: string, code: string) => Promise<OutboundCallResult> {
+  return (phone, code) => {
+    const text = codeCallText(code);
+    return placeVapiCall(config, phone, text, {
+      voicemailDetection: { provider: "vapi", type: "audio", beepMaxAwaitSeconds: 25 },
+      voicemailMessage: text,
+      maxDurationSeconds: 60,
+    });
+  };
+}
+
+/**
+ * Creates a `ChannelSender` for phone delivery (in-call control messages and outbound `/call/phone`
+ * call-backs), each to the message's own user: their live call, or their verified number.
  */
 export function createVapiSender(opts: VapiSenderOptions): ChannelSender {
   const fetchFn = opts.fetchFn ?? fetch;
-  const apiBaseUrl = (opts.apiBaseUrl ?? "https://api.vapi.ai").replace(
-    /\/+$/,
-    ""
-  );
 
-  function hasOutboundConfig(): boolean {
-    return Boolean(
-      opts.vapiApiKey &&
-        opts.vapiAssistantId &&
-        opts.vapiPhoneNumberId &&
-        opts.ownerPhoneNumber
-    );
-  }
-
-  async function postControlMessage(content: string): Promise<void> {
-    const controlUrl = opts.getControlUrl?.();
+  async function postControlMessage(userId: UserId, content: string): Promise<void> {
+    const controlUrl = await opts.getControlUrl?.(userId);
     if (!controlUrl) {
       throw new Error("No active Vapi call controlUrl");
     }
@@ -573,23 +737,24 @@ export function createVapiSender(opts: VapiSenderOptions): ChannelSender {
     channel: "phone",
 
     isConfigured(): boolean {
-      return Boolean(opts.getControlUrl?.()) || hasOutboundConfig();
+      return Boolean(opts.getControlUrl) || vapiCanCall(opts);
     },
 
-    async sendText(text: string, _opts?: ChannelSendOptions): Promise<void> {
-      await postControlMessage(text);
+    async sendText(text: string, sendOpts: ChannelSendOptions): Promise<void> {
+      await postControlMessage(sendOpts.userId, text);
     },
 
     async sendApprovalRequest(prompt: ChannelApprovalPrompt): Promise<void> {
       const msg =
         prompt.level === "one_tap"
           ? `The browser is ready for the next step: ${prompt.summary}. Ask the caller whether to go ahead, then call decide with their answer.`
-          : `A security-sensitive step requires the owner's approval page: ${prompt.summary}. Tell the caller to open the approval link sent to their Telegram or screen.`;
-      await postControlMessage(msg);
+          : `A security-sensitive step requires the caller's approval page: ${prompt.summary}. Tell the caller to open the approval link sent to their Telegram or screen.`;
+      await postControlMessage(prompt.userId, msg);
     },
 
     async sendHandoffRequest(prompt: ChannelHandoffPrompt): Promise<void> {
       await postControlMessage(
+        prompt.userId,
         `The website needs the caller's verification: ${prompt.reason}. Tell the caller to open the Verification Portal link sent to their Telegram or screen to complete login, MFA, or bot check, then tap Resume or tell you when done.`
       );
     },
@@ -597,56 +762,21 @@ export function createVapiSender(opts: VapiSenderOptions): ChannelSender {
     async placeOutboundCall(
       req: OutboundCallRequest
     ): Promise<OutboundCallResult> {
-      if (!hasOutboundConfig()) {
+      if (!vapiCanCall(opts)) {
         return {
           placed: false,
           error: "Vapi outbound calling is not configured",
         };
       }
-
-      try {
-        const post = (overrides: Record<string, unknown>) =>
-          fetchFn(`${apiBaseUrl}/call/phone`, {
-            method: "POST",
-            headers: {
-              authorization: `Bearer ${opts.vapiApiKey}`,
-              "content-type": "application/json",
-            },
-            body: JSON.stringify({
-              assistantId: opts.vapiAssistantId,
-              phoneNumberId: opts.vapiPhoneNumberId,
-              customer: { number: opts.ownerPhoneNumber },
-              assistantOverrides: { firstMessage: req.text, ...overrides },
-            }),
-          });
-        // On voicemail leave a short note instead of talking to the mailbox menu.
-        let response = await post({
-          voicemailDetection: { provider: "vapi", type: "audio", beepMaxAwaitSeconds: 25 },
-          voicemailMessage: VOICEMAIL_MESSAGE,
-        });
-        if (response.status === 400) {
-          // Vapi refused the voicemail settings: a call-back without them beats no call-back.
-          response = await post({});
-        }
-
-        if (!response.ok) {
-          return {
-            placed: false,
-            error: `Vapi /call/phone failed with HTTP ${response.status}`,
-          };
-        }
-
-        const data = (await response.json()) as { id?: string };
-        return {
-          placed: true,
-          vapiCallId: typeof data.id === "string" ? data.id : undefined,
-        };
-      } catch (err) {
-        return {
-          placed: false,
-          error: err instanceof Error ? err.message : String(err),
-        };
+      const number = await opts.phoneOf(req.userId);
+      if (!number) {
+        return { placed: false, error: "This user has no verified phone number" };
       }
+      // On voicemail leave a short note instead of talking to the mailbox menu.
+      return placeVapiCall(opts, number, req.text, {
+        voicemailDetection: { provider: "vapi", type: "audio", beepMaxAwaitSeconds: 25 },
+        voicemailMessage: VOICEMAIL_MESSAGE,
+      });
     },
   };
 }

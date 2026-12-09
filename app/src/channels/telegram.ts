@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { basename } from "node:path";
-import { NO_CHANNEL_TAP, type ChannelEdge, type ChannelTap } from "../model/types";
+import { NO_CHANNEL_TAP, type ChannelEdge, type ChannelTap, type TelegramLinkOutcome, type UserId } from "../model/types";
 import type { Runner, SubmitMessageResult } from "../runner/Runner";
 import type {
   ChannelApprovalPrompt,
@@ -28,14 +28,35 @@ export interface TelegramApi {
   sendPhoto(chatId: string, filePath: string, caption: string): Promise<void>;
 }
 
+/** Who a chat is. A chat reaches the harness of the user who linked it, and no other. */
+export interface TelegramChats {
+  /** The runner of the user who linked this chat, or null for a chat no account has linked. */
+  runnerFor(chatId: string): Promise<Runner | null>;
+  /** `/link <code>` sent from this chat. */
+  link(chatId: string, code: string): Promise<TelegramLinkOutcome>;
+  /** Anything else from an unlinked chat: true when it gets its one short reply. */
+  stranger(chatId: string): Promise<boolean>;
+}
+
 /** Dependencies for handling a single inbound Telegram update. */
 export interface TelegramUpdateDeps {
   api: TelegramApi;
-  ownerChatId: string | undefined;
-  runner: Runner;
+  chats: TelegramChats;
   /** Times each update as a CATScan `channel.edge` (main.ts passes it). */
   tap?: ChannelTap;
 }
+
+/** The one reply an unlinked chat gets. */
+export const STRANGER_CHAT_REPLY =
+  "This bot is private. If you have an account, open your account page, get a link code and send it here as /link <code>.";
+
+const LINK_REPLIES: Record<TelegramLinkOutcome, string> = {
+  linked: "Linked. This chat now reaches your agent: send a task, say 'again' to replay, or 'stop' to cancel.",
+  already_linked: "This chat is already linked to your account.",
+  invalid: "That code did not work. Codes work once, for 10 minutes. Get a new one on your account page.",
+  chat_taken: "This chat is linked to another account. Unlink it there first.",
+  throttled: "Too many wrong codes from this chat. Wait a while, then try again.",
+};
 
 /** Dependencies for `startTelegram` polling loop. */
 export interface StartTelegramDeps extends TelegramUpdateDeps {
@@ -45,7 +66,8 @@ export interface StartTelegramDeps extends TelegramUpdateDeps {
 /** Options for constructing the outbound Telegram `ChannelSender`. */
 export interface TelegramSenderOptions {
   api?: TelegramApi;
-  ownerChatId?: string;
+  /** The chat a user linked; a message for a user with none is not sent. */
+  chatOf: (userId: UserId) => Promise<string | null>;
 }
 
 /**
@@ -192,25 +214,30 @@ function extractButtons(
 export function createTelegramSender(
   opts: TelegramSenderOptions
 ): ChannelSender {
-  const { api, ownerChatId } = opts;
+  const { api, chatOf } = opts;
 
-  function requireConfigured(): { api: TelegramApi; chatId: string } {
-    if (!api || !ownerChatId) {
+  /** The task's user's own chat: never another user's, and never a default. */
+  async function chatFor(userId: UserId): Promise<{ api: TelegramApi; chatId: string }> {
+    if (!api) {
       throw new Error("Telegram sender is not configured");
     }
-    return { api, chatId: ownerChatId };
+    const chatId = await chatOf(userId);
+    if (!chatId) {
+      throw new Error("This user has not linked a Telegram chat");
+    }
+    return { api, chatId };
   }
 
   return {
     channel: "telegram",
 
     isConfigured(): boolean {
-      return Boolean(api && ownerChatId);
+      return Boolean(api);
     },
 
-    async sendText(text: string, sendOpts?: ChannelSendOptions): Promise<void> {
-      const { api: client, chatId } = requireConfigured();
-      const meta = sendOpts?.metadata;
+    async sendText(text: string, sendOpts: ChannelSendOptions): Promise<void> {
+      const { api: client, chatId } = await chatFor(sendOpts.userId);
+      const meta = sendOpts.metadata;
       const screenshotPath =
         meta && typeof meta.screenshotPath === "string"
           ? meta.screenshotPath
@@ -241,7 +268,7 @@ export function createTelegramSender(
     },
 
     async sendApprovalRequest(prompt: ChannelApprovalPrompt): Promise<void> {
-      const { api: client, chatId } = requireConfigured();
+      const { api: client, chatId } = await chatFor(prompt.userId);
       if (prompt.level === "one_tap") {
         await client.sendMessage(chatId, prompt.summary, [
           { text: "Approve", data: `approve:${prompt.approvalId}` },
@@ -265,7 +292,7 @@ export function createTelegramSender(
     },
 
     async sendHandoffRequest(prompt: ChannelHandoffPrompt): Promise<void> {
-      const { api: client, chatId } = requireConfigured();
+      const { api: client, chatId } = await chatFor(prompt.userId);
       const buttons: TelegramButton[] = [];
       if (prompt.portalUrl.startsWith("https://")) {
         buttons.push({
@@ -294,7 +321,8 @@ export function createTelegramSender(
 }
 
 /**
- * Processes a single Telegram `getUpdates` payload and routes owner commands/callbacks to `Runner`.
+ * Processes a single Telegram `getUpdates` payload: `/link` codes, then a linked chat's messages
+ * and buttons to its user's `Runner`.
  */
 export async function handleTelegramUpdate(
   update: Record<string, any>,
@@ -309,7 +337,7 @@ async function routeTelegramUpdate(
   deps: TelegramUpdateDeps,
   edge: ChannelEdge
 ): Promise<void> {
-  const { api, ownerChatId, runner } = deps;
+  const { api, chats } = deps;
 
   if (update?.message) {
     const rawChatId = update.message.chat?.id;
@@ -319,13 +347,18 @@ async function routeTelegramUpdate(
       typeof update.message.text === "string" ? update.message.text : "";
     const trimmed = text.trim();
 
-    edge.set({ owner: Boolean(ownerChatId) && chatId === ownerChatId });
-    if (!ownerChatId || chatId !== ownerChatId) {
-      if (trimmed === "/start") {
-        await api.sendMessage(
-          chatId,
-          `This bot is private. Your chat id is ${chatId}.`
-        );
+    const link = /^\/link(?:@\w+)?\s+(\S.*)$/i.exec(trimmed);
+    if (link) {
+      edge.set({ routing: "link" });
+      await api.sendMessage(chatId, LINK_REPLIES[await chats.link(chatId, link[1])]);
+      return;
+    }
+
+    const runner = await chats.runnerFor(chatId);
+    edge.set({ linked: runner !== null });
+    if (!runner) {
+      if (await chats.stranger(chatId)) {
+        await api.sendMessage(chatId, STRANGER_CHAT_REPLY);
       }
       return;
     }
@@ -361,8 +394,10 @@ async function routeTelegramUpdate(
     if (rawChatId === undefined || rawChatId === null) return;
     const chatId = String(rawChatId);
 
-    edge.set({ owner: Boolean(ownerChatId) && chatId === ownerChatId });
-    if (!ownerChatId || chatId !== ownerChatId) {
+    // A button decides only for the chat's own user: their store finds no one else's approval.
+    const runner = await chats.runnerFor(chatId);
+    edge.set({ linked: runner !== null });
+    if (!runner) {
       return;
     }
 
@@ -397,10 +432,10 @@ async function routeTelegramUpdate(
 }
 
 /**
- * Starts long-polling Telegram updates and forwarding them to `Runner`.
+ * Starts long-polling Telegram updates and forwarding each to its chat's user.
  */
 export function startTelegram(deps: StartTelegramDeps): { stop(): void } {
-  const { api, ownerChatId, runner, pollTimeoutSec = 25 } = deps;
+  const { api, chats, pollTimeoutSec = 25 } = deps;
   let stopped = false;
   let sleepTimer: ReturnType<typeof setTimeout> | null = null;
   let wakeSleep: (() => void) | null = null;
@@ -431,7 +466,7 @@ export function startTelegram(deps: StartTelegramDeps): { stop(): void } {
             offset = rec.update_id + 1;
           }
           if (stopped) break;
-          await handleTelegramUpdate(rec, { api, ownerChatId, runner, tap: deps.tap });
+          await handleTelegramUpdate(rec, { api, chats, tap: deps.tap });
         }
       } catch {
         if (!stopped) {

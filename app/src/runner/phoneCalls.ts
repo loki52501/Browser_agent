@@ -35,7 +35,7 @@ export interface PhoneCallCoordinatorDeps {
   /** Optional threshold override in milliseconds (used mainly by tests). */
   thresholdMs?: number;
   /** False when no Telegram bot is set up: nothing is then queued for Telegram. */
-  telegramConfigured?: () => boolean;
+  telegramConfigured?: () => boolean | Promise<boolean>;
   /** What is spoken into a live call is a `channel.out`; each call is a `call` span. */
   telemetry?: Telemetry;
 }
@@ -146,7 +146,7 @@ export class PhoneCallCoordinator {
   ) => Promise<void>;
   private readonly now: () => Date;
   private readonly thresholdMs?: number;
-  private readonly telegramConfigured?: () => boolean;
+  private readonly telegramConfigured?: () => boolean | Promise<boolean>;
   private readonly telemetry: Telemetry;
 
   private readonly calls = new Map<string, TrackedCall>();
@@ -520,7 +520,7 @@ export class PhoneCallCoordinator {
       payload: { ...payload, taskId },
       nextAttemptAt: this.now(),
     });
-    if (telegramCopy && this.telegramConfigured?.() !== false) {
+    if (telegramCopy && (await this.telegramConfigured?.()) !== false) {
       await this.store.outbox.enqueue({
         taskId,
         conversationId,
@@ -650,7 +650,7 @@ export class PhoneCallCoordinator {
       }
     }
 
-    // Nobody is on the line: call the owner, or the check expires unseen.
+    // Nobody is on the line: call the task's user back, or the check expires unseen.
     // The runner has already sent the portal link to Telegram.
     await this.enqueuePhoneCallback(
       event.taskId,

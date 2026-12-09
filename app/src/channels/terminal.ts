@@ -1,6 +1,7 @@
 import { createInterface } from "node:readline";
 import type {
   ApprovalLevel,
+  UserId,
   TaskEvent,
 } from "../model/types";
 import type {
@@ -167,6 +168,8 @@ export function createTerminalSender(opts?: {
 /** Dependencies for starting the interactive terminal channel loop. */
 export interface StartTerminalDeps {
   runner: Runner;
+  /** Whose terminal this is (the owner's). */
+  userId: UserId;
   input?: NodeJS.ReadableStream;
   output?: NodeJS.WritableStream;
   log?: (line: string) => void;
@@ -271,6 +274,7 @@ export function startTerminal(deps: StartTerminalDeps): { stop(): void } {
       approvalLevels.set(event.approvalId, event.level);
       if (deps.showEvents) {
         void sender.sendApprovalRequest?.({
+          userId: deps.userId,
           approvalId: event.approvalId,
           taskId: event.taskId,
           level: event.level,
@@ -286,6 +290,7 @@ export function startTerminal(deps: StartTerminalDeps): { stop(): void } {
     }
     if (deps.showEvents && event.type === "handoff-requested") {
       void sender.sendHandoffRequest?.({
+        userId: deps.userId,
         handoffId: event.handoffId,
         taskId: event.taskId,
         reason: event.reason,

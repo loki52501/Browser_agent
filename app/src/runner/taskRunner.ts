@@ -135,7 +135,7 @@ const SECRET_REJECTION_REASON =
   "Passcodes and codes must only be entered on the approval page. Please change your passcode now.";
 
 const TELEGRAM_MISSING_REASON =
-  "Approval/verification links require Telegram, which is not configured";
+  "Approval and verification links go to Telegram, and Telegram does not reach this user (no bot, or no chat linked on their account page)";
 
 const OUTCOME_UNKNOWN_TEXT =
   "Process restarted mid-step; outcome unknown. Do not assume this step succeeded or re-run blindly—inspect the page first.";
@@ -305,7 +305,8 @@ export interface TaskRunnerDeps {
   skills?: SkillService;
   episodes?: EpisodeWriter;
   learner?: Learner;
-  telegramConfigured?: () => boolean;
+  /** True when Telegram reaches this runner's user (a bot is set up and they linked a chat). */
+  telegramConfigured?: () => boolean | Promise<boolean>;
   onAfterTaskFinished?: (taskId: string) => void | Promise<void>;
   now?: () => Date;
   /**
@@ -664,7 +665,7 @@ export class TaskRunner implements Runner {
   private readonly skills?: SkillService;
   private readonly episodes?: EpisodeWriter;
   private readonly learner?: Learner;
-  private readonly telegramConfigured?: () => boolean;
+  private readonly telegramConfigured?: () => boolean | Promise<boolean>;
   private readonly onAfterTaskFinished?: (taskId: string) => void | Promise<void>;
   private readonly now: () => Date;
   private readonly scopeModel?: string;
@@ -3478,7 +3479,7 @@ export class TaskRunner implements Runner {
       if (classification.needsApproval) {
         needsApproval = true;
         const task = run.task;
-        if (task.channel === "phone" && this.telegramConfigured?.() === false) {
+        if (task.channel === "phone" && (await this.telegramConfigured?.()) === false) {
           await this.store.toolCalls.append({
             id: run.toolCallId,
             taskId: task.id,
@@ -4283,8 +4284,8 @@ export class TaskRunner implements Runner {
     } else if (this.auth?.looksLikePasscode(text)) {
       resultText = "Not sent: the message looks like it contains a secret.";
       isError = true;
-    } else if (channel === "telegram" && this.telegramConfigured?.() === false) {
-      resultText = "Not sent: Telegram is not configured in this app.";
+    } else if (channel === "telegram" && (await this.telegramConfigured?.()) === false) {
+      resultText = "Not sent: Telegram does not reach this user (no bot, or no chat linked on their account page).";
       isError = true;
     } else if (this.channels && !this.channels.has(channel)) {
       resultText = `Not sent: ${channel} does not reach this user. Use ${[...this.channels].join(" or ")}.`;
@@ -4695,7 +4696,7 @@ export class TaskRunner implements Runner {
     takeLookAndRecordToolCall = true
   ): Promise<{ isError: boolean; cancelled: boolean; resultText: string }> {
     const startMs = Date.now();
-    if (task.channel === "phone" && this.telegramConfigured?.() === false) {
+    if (task.channel === "phone" && (await this.telegramConfigured?.()) === false) {
       await this.store.toolCalls.append({
         id: toolCallId,
         taskId: task.id,
@@ -4727,6 +4728,7 @@ export class TaskRunner implements Runner {
         : settings.handoffTimeoutSeconds;
     const expiresAt = new Date(this.now().getTime() + handoffSeconds * 1000);
 
+    const copyToTelegram = task.channel === "phone" && (await this.telegramConfigured?.()) === true;
     const handoff = await this.store.transaction(async (tx) => {
       const created = await tx.handoffs.create({
         taskId: task.id,
@@ -4753,7 +4755,7 @@ export class TaskRunner implements Runner {
         payload,
         nextAttemptAt: this.now(),
       });
-      if (task.channel === "phone" && this.telegramConfigured?.() === true) {
+      if (copyToTelegram) {
         await tx.outbox.enqueue({
           taskId: task.id,
           conversationId: task.conversationId,
@@ -5412,6 +5414,7 @@ export class TaskRunner implements Runner {
         ? `${baseUrl}/approve/${encodeURIComponent(approval.id)}?token=${encodeURIComponent(rawToken)}`
         : undefined;
 
+    const copyToTelegram = task.channel === "phone" && (await this.telegramConfigured?.()) === true;
     await this.store.transaction(async (tx) => {
       await tx.tasks.updateStatus(task.id, "waiting_approval");
       const payload = {
@@ -5429,7 +5432,7 @@ export class TaskRunner implements Runner {
         payload,
         nextAttemptAt: this.now(),
       });
-      if (task.channel === "phone" && this.telegramConfigured?.() === true) {
+      if (copyToTelegram) {
         await tx.outbox.enqueue({
           taskId: task.id,
           conversationId: task.conversationId,

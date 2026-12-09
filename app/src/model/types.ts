@@ -1,6 +1,9 @@
 /** A user's id, parsed once at a boundary (session, token, channel) and passed down as is. */
 export type UserId = string & { readonly __brand: "UserId" };
 
+/** What a `/link <code>` sent from a Telegram chat did. */
+export type TelegramLinkOutcome = "linked" | "already_linked" | "invalid" | "chat_taken" | "throttled";
+
 /**
  * What the agent expects after a step: a URL (substring, or regex in `/…/`), an element
  * or text that appears, or text on the page. Checked by code after the step settles.

@@ -11,7 +11,7 @@ import {
   type VapiControlPayload,
 } from "../src/runner/phoneCalls";
 import { TaskRunner } from "../src/runner/taskRunner";
-import { FakeAuth, FakeEngine, FakeLlm, FakeStore } from "./fakes";
+import { FAKE_USER_ID, FakeAuth, FakeEngine, FakeLlm, FakeStore } from "./fakes";
 
 function findLastToolCallId(req: LlmCallRequest, toolName: string): string {
   for (let i = req.messages.length - 1; i >= 0; i -= 1) {
@@ -171,7 +171,7 @@ describe("§11 phone call-back and live call coordination", () => {
         vapiApiKey: "vapi-key",
         vapiAssistantId: "asst-1",
         vapiPhoneNumberId: "num-1",
-        ownerPhoneNumber: "+15550001111",
+        phoneOf: async () => "+15550001111",
         fetchFn: (async (url, init) => {
           outboundCalls.push({
             url: String(url),
@@ -285,7 +285,7 @@ describe("§11 phone call-back and live call coordination", () => {
         vapiApiKey: "vapi-key",
         vapiAssistantId: "asst-1",
         vapiPhoneNumberId: "num-1",
-        ownerPhoneNumber: "+15550001111",
+        phoneOf: async () => "+15550001111",
         fetchFn: (async (url, init) => {
           outboundCalls.push({
             url: String(url),
@@ -424,7 +424,7 @@ describe("§11 phone call-back and live call coordination", () => {
         vapiApiKey: "vapi-key",
         vapiAssistantId: "asst-1",
         vapiPhoneNumberId: "num-1",
-        ownerPhoneNumber: "+15550001111",
+        phoneOf: async () => "+15550001111",
         fetchFn: (async (url, init) => {
           outboundCalls.push({
             url: String(url),
@@ -748,7 +748,7 @@ describe("§11 phone call-back and live call coordination", () => {
         vapiApiKey: "vapi-key",
         vapiAssistantId: "asst-1",
         vapiPhoneNumberId: "num-1",
-        ownerPhoneNumber: "+15550001111",
+        phoneOf: async () => "+15550001111",
         fetchFn: (async () => {
           outboundAttempts += 1;
           return new Response("no answer", { status: 503 });
@@ -756,7 +756,7 @@ describe("§11 phone call-back and live call coordination", () => {
       })
     );
     outbox.registerSender(
-      createTelegramSender({ api: tgApi, ownerChatId: "tg-owner" })
+      createTelegramSender({ api: tgApi, chatOf: async () => "tg-owner" })
     );
 
     await coordinator.handleCallEvent({
@@ -872,7 +872,7 @@ describe("§11 phone call-back and live call coordination", () => {
         vapiApiKey: "vapi-key",
         vapiAssistantId: "asst-1",
         vapiPhoneNumberId: "num-1",
-        ownerPhoneNumber: "+15550001111",
+        phoneOf: async () => "+15550001111",
         fetchFn: (async (_url, init) => {
           outboundCalls.push({
             body: JSON.parse(String(init?.body ?? "{}")),
@@ -1061,7 +1061,7 @@ describe("§11 phone call-back and live call coordination", () => {
       const tgApi = createFakeTelegramApi();
       const outbox = new OutboxWorker({ store });
       outbox.registerSender(
-        createTelegramSender({ api: tgApi, ownerChatId: "tg-owner" })
+        createTelegramSender({ api: tgApi, chatOf: async () => "tg-owner" })
       );
 
       await coordinator.handleCallEvent({
@@ -1155,7 +1155,7 @@ describe("§11 phone call-back and live call coordination", () => {
       const tgApi = createFakeTelegramApi();
       const outbox = new OutboxWorker({ store });
       outbox.registerSender(
-        createTelegramSender({ api: tgApi, ownerChatId: "tg-owner" })
+        createTelegramSender({ api: tgApi, chatOf: async () => "tg-owner" })
       );
 
       await coordinator.handleCallEvent({
@@ -1248,7 +1248,7 @@ describe("§11 phone call-back and live call coordination", () => {
           vapiApiKey: "vapi-key",
           vapiAssistantId: "asst-1",
           vapiPhoneNumberId: "num-1",
-          ownerPhoneNumber: "+15550001111",
+          phoneOf: async () => "+15550001111",
           fetchFn: (async (_url, init) => {
             outboundCalls.push({
               body: JSON.parse(String(init?.body ?? "{}")),

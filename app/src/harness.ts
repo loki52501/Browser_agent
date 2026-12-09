@@ -1,13 +1,15 @@
 /**
  * A harness is one user's agent: their store (every query filtered to them, and the connection
  * itself theirs under row-level security), memory, approval secrets, channels, browser and runner.
- * It is built from a UserId parsed at a boundary (session cookie, approval or portal token,
- * owner-only Telegram and Vapi) and knows nothing of the panel or the shared Chromium, so it can
- * move into the agentic browser as is. Tasks of all harnesses share one slot (TaskQueue).
+ * It is built from a UserId parsed at a boundary (session cookie, approval or portal token, linked
+ * Telegram chat, verified Vapi caller number) and knows nothing of the panel or the shared
+ * Chromium, so it can move into the agentic browser as is. Tasks of all harnesses share one slot
+ * (TaskQueue).
  */
 import type { RequestHandler, Response } from "express";
 import type { Engine } from "./adapters/engine/Engine";
 import type { AuthService } from "./auth/Auth";
+import type { VapiCaller } from "./channels/vapi";
 import { hashToken } from "./auth/crypto";
 import type { UserId } from "./model/accounts";
 import type { Store } from "./model/store/Store";
@@ -18,9 +20,15 @@ import type { TaskRunner } from "./runner/taskRunner";
 
 export type HarnessKind = "owner" | "member";
 
+/** A user's phone line: what their calls act on, and the control URL of their live call. */
+export interface PhoneLine {
+  readonly caller: Extract<VapiCaller, { kind: "user" }>;
+  liveControlUrl(): string | undefined;
+}
+
 export interface Harness {
   readonly userId: UserId;
-  /** The owner keeps the shared visible browser and the phone and Telegram channels; a member has neither until P4/P5. */
+  /** The owner keeps the shared visible browser and the terminal; a member's browser is their own. */
   readonly kind: HarnessKind;
   readonly store: Store;
   readonly runner: TaskRunner;
@@ -30,8 +38,10 @@ export interface Harness {
   readonly engine: Engine;
   /** Where this user's screenshots go; the monitor serves a member nothing outside it. */
   readonly screenshotDir: string;
-  /** The channels the outbox may deliver this user's messages on. */
+  /** The channels the outbox may deliver this user's messages on (each sender then finds this user's own chat or phone). */
   readonly channels: ReadonlySet<Channel> | "all";
+  /** Calls from this user's verified number, and call-backs to it. */
+  readonly phone: PhoneLine;
   close(): Promise<void>;
 }
 
