@@ -237,8 +237,14 @@ function createVapiRunnerProxy(
 }
 
 async function main(): Promise<void> {
-  loadDotEnvIfPresent(path.resolve(process.cwd(), ".env"));
-  loadDotEnvIfPresent(path.join(APP_ROOT, ".env"));
+  // ENV_FILE (e.g. .env.staging) replaces .env entirely, so a second instance never inherits live keys.
+  const envFile = process.env.ENV_FILE?.trim();
+  if (envFile) {
+    loadDotEnvIfPresent(path.resolve(APP_ROOT, envFile));
+  } else {
+    loadDotEnvIfPresent(path.resolve(process.cwd(), ".env"));
+    loadDotEnvIfPresent(path.join(APP_ROOT, ".env"));
+  }
 
   const config = loadConfig(process.env);
   const missing: string[] = [];
