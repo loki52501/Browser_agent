@@ -184,12 +184,18 @@ export async function readPages(
   extract: (input: ExtractInput) => Promise<ExtractResponse>,
   rawArgs: Record<string, unknown>,
   ownHosts: readonly string[],
+  /** A further reason to refuse a URL the checks allow (it carries the owner's details), or null. */
+  refuse: (url: string) => string | null = () => null,
 ): Promise<ReadOutcome> {
   const args = parseReadArgs(rawArgs);
   if (typeof args === "string") {
     return { text: `Invalid read_page arguments: ${args}.`, json: { error: "invalid_args" }, isError: true, savedArgs: {} };
   }
-  const verdicts = args.urls.map((u) => checkReadUrl(u, ownHosts));
+  const verdicts = args.urls.map((u): UrlVerdict => {
+    const v = checkReadUrl(u, ownHosts);
+    const reason = v.ok ? refuse(u) : null;
+    return reason ? { ok: false, url: v.url, reason } : v;
+  });
   const allowed = [...new Set(verdicts.filter((v) => v.ok).map((v) => v.url))];
   const refused = verdicts.flatMap((v) => (v.ok ? [] : [{ url: v.url, reason: v.reason }]));
   const savedArgs = { ...args, urls: verdicts.map((v) => v.url) };

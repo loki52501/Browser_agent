@@ -40,6 +40,7 @@ import type {
   HandoffOutcome,
   HandoffRecord,
   PageSignature,
+  PersonaFact,
   SkillRecord,
   Snapshot,
   Step,
@@ -100,6 +101,7 @@ import { formatDecision, formatSearchResults, type DecisionQuestion, type WebToo
 import type { HelperRunner } from "./helpers";
 import { orchestratorRoundNote, previousTaskContext, toolsForTurn } from "./orchestration";
 import { readPages } from "./readPage";
+import { leaksPrompt, leakyUrlCheck, PROMPT_LEAK_REASON, recordLeakBlock, redactPrompt, stepLeak } from "./leakGuard";
 import { RUNNER_TOOLS } from "./tools";
 import { seek } from "./seek";
 import { COMPOSE_MIN_FILL_CHARS, composedApprovalNote, composeOwnerText, uncomposedLongFill } from "./compose";
@@ -3041,6 +3043,13 @@ export class TaskRunner implements Runner {
         );
       }
     }
+    if (step.action === "navigate" || step.action === "fill") {
+      const leak = stepLeak(step, await this.ownerFacts());
+      if (leak) {
+        await recordLeakBlock(this.telemetry, step.action, safeHostname(step.action === "navigate" ? step.url : run.currentUrl) || null, leak);
+        return this.blockActStep(run, step, leak.reason);
+      }
+    }
 
     // After a page change in this act the runner has read the new page: a target the agent
     // wrote before seeing it must be there.
@@ -4032,7 +4041,7 @@ export class TaskRunner implements Runner {
       : async () => {
           throw new Error("web tools are not configured (no PARALLEL_API_KEY)");
         };
-    const out = await readPages(extract, args, this.readOwnHosts());
+    const out = await readPages(extract, args, this.readOwnHosts(), leakyUrlCheck(await this.ownerFacts(), this.telemetry, "read_page"));
     await this.store.toolCalls.append({
       id: toolCallId,
       taskId: task.id,
@@ -4278,9 +4287,15 @@ export class TaskRunner implements Runner {
     const text = typeof args.text === "string" ? args.text.trim() : "";
     let resultText: string;
     let isError = false;
+    let savedArgs = args;
     if (!channel || !text) {
       resultText = "Invalid send_message arguments: give channel (telegram, panel or phone) and text.";
       isError = true;
+    } else if (leaksPrompt(text)) {
+      resultText = `Not sent: the message ${PROMPT_LEAK_REASON}.`;
+      isError = true;
+      savedArgs = { ...args, text: redactPrompt(text) };
+      await recordLeakBlock(this.telemetry, "send_message", null, { rule: "prompt-leak", reason: resultText }, { channel });
     } else if (this.auth?.looksLikePasscode(text)) {
       resultText = "Not sent: the message looks like it contains a secret.";
       isError = true;
@@ -4307,7 +4322,7 @@ export class TaskRunner implements Runner {
       llmCallId,
       turn,
       toolName: "send_message",
-      args,
+      args: savedArgs,
       resultText,
       resultJson: isError ? { error: resultText } : { channel, queued: true },
       isError,
@@ -4470,6 +4485,7 @@ export class TaskRunner implements Runner {
         goal: task.goal,
         criteria,
         briefs,
+        facts: await this.ownerFacts(),
         isCancelled: () => control.cancelRequested,
         onProgress: (line) => this.log(`[helpers] ${line}`),
       });
@@ -5043,6 +5059,25 @@ export class TaskRunner implements Runner {
         ? { checkedRefs: args.checkedRefs as string[] }
         : {}),
     };
+
+    if (leaksPrompt(claim.summary)) {
+      const reason = `Finish refused: the summary ${PROMPT_LEAK_REASON}.`;
+      await recordLeakBlock(this.telemetry, "finish", null, { rule: "prompt-leak", reason });
+      await this.store.toolCalls.append({
+        id: toolCallId,
+        taskId: task.id,
+        llmCallId,
+        turn,
+        toolName: "finish",
+        // The refused text is not kept: the panel shows tool calls.
+        args: { ...args, summary: redactPrompt(claim.summary) },
+        resultText: reason,
+        resultJson: { accepted: false, rejectionReason: reason },
+        isError: true,
+        durationMs: Date.now() - startMs,
+      });
+      return { isError: true, terminated: false, cancelled: false };
+    }
 
     const rawToolCalls = await this.store.toolCalls.listByTask(task.id);
     const toolCallsForVerification = this.normalizeResolvedUnknowns(rawToolCalls);
@@ -5799,6 +5834,11 @@ export class TaskRunner implements Runner {
       });
     }
     return buildFallbackSignature(url, task.goal, snapshot);
+  }
+
+  /** The owner's saved details, which the leak rules keep out of URLs and page fields. */
+  private async ownerFacts(): Promise<PersonaFact[]> {
+    return (await this.persona?.getStatedFacts()) ?? [];
   }
 
   private async safeEngineUrl(): Promise<string> {
