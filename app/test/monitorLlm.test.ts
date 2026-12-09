@@ -16,7 +16,7 @@ import { seek } from "../src/runner/seek";
 import { TaskRunner } from "../src/runner/taskRunner";
 import { DeterministicGate } from "../src/runner/gate";
 import type { LlmPurposeTag } from "../src/model/telemetry";
-import { FakeEngine, FakeLlm, FakeStore } from "./fakes";
+import { FAKE_USER_ID, FakeEngine, FakeLlm, FakeStore } from "./fakes";
 
 function tracing() {
   const spans: SpanRecord[] = [];
@@ -105,6 +105,7 @@ describe("TracedLlm", () => {
 
 const VERDICT_TASK = {
   id: "task-1",
+  userId: FAKE_USER_ID,
   conversationId: "c1",
   channel: "telegram" as const,
   mode: "ai" as const,

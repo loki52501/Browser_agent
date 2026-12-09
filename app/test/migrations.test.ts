@@ -139,6 +139,7 @@ describe("SQL migrations", () => {
       "007_model_settings.sql",
       "008_owner_time_zone.sql",
       "009_accounts.sql",
+      "010_harness_rls.sql",
     ]);
     expect(DEFAULT_MIGRATIONS_DIR).toBe(MIGRATIONS_DIR);
   });
@@ -276,6 +277,7 @@ describe("migrator", () => {
       "007_model_settings.sql",
       "008_owner_time_zone.sql",
       "009_accounts.sql",
+      "010_harness_rls.sql",
     ]);
     expect(mock.released).toBe(true);
 
@@ -285,8 +287,8 @@ describe("migrator", () => {
 
     const beginCount = sqlTexts.filter((s) => s === "BEGIN").length;
     const commitCount = sqlTexts.filter((s) => s === "COMMIT").length;
-    expect(beginCount).toBe(8);
-    expect(commitCount).toBe(8);
+    expect(beginCount).toBe(9);
+    expect(commitCount).toBe(9);
 
     const insertParams = mock.queries
       .filter((q) => q.sql.startsWith("INSERT INTO schema_migrations"))
@@ -300,6 +302,7 @@ describe("migrator", () => {
       "007_model_settings.sql",
       "008_owner_time_zone.sql",
       "009_accounts.sql",
+      "010_harness_rls.sql",
     ]);
   });
 

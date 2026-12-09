@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Pool, PoolClient } from "pg";
+import { Pool, type PoolClient } from "pg";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -81,5 +81,15 @@ export async function runMigrations(
     return newlyApplied;
   } finally {
     client.release();
+  }
+}
+
+/** Migrates the database at `connectionString` on a pool of its own, closed afterwards. */
+export async function migrateDatabase(connectionString: string): Promise<string[]> {
+  const pool = new Pool({ connectionString });
+  try {
+    return await runMigrations(pool);
+  } finally {
+    await pool.end();
   }
 }

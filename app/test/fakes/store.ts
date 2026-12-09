@@ -1,3 +1,4 @@
+import type { UserId } from "../../src/model/accounts";
 import { randomUUID } from "node:crypto";
 import type {
   AppendLlmCallInput,
@@ -232,6 +233,9 @@ function applyKnowledgeSnapshot(
   entry.updatedAt = now;
 }
 
+/** The one user whose harness a FakeStore holds. */
+export const FAKE_USER_ID = "00000000-0000-4000-8000-000000000001" as UserId;
+
 /**
  * In-memory `Store` implementation with transactional snapshot rollback,
  * idempotent message insertion, single-use approvals, and restart cloning.
@@ -386,6 +390,7 @@ export class FakeStore implements Store {
       const now = new Date().toISOString();
       const task: TaskRecord = {
         id: input.id ?? randomUUID(),
+        userId: FAKE_USER_ID,
         conversationId: input.conversationId,
         channel: input.channel,
         mode: input.mode,
@@ -844,6 +849,7 @@ export class FakeStore implements Store {
       const now = new Date().toISOString();
       const record: OutboxRecord = {
         id: input.id ?? randomUUID(),
+        userId: FAKE_USER_ID,
         taskId: input.taskId ?? null,
         conversationId: input.conversationId ?? null,
         channel: input.channel,

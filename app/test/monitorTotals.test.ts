@@ -149,7 +149,7 @@ describe("trace totals", () => {
   });
 
   it("splits a span's own time between its layer and the store", () => {
-    const base = { traceId: "t", parentSpanId: null, agent: "lead", phase: "answer", status: "ok", error: null, startedAt: 0, model: null, providerId: null, tokens: null, costUsd: null, site: null, ref: null, hasPayload: false } as const;
+    const base = { traceId: "t", userId: null, parentSpanId: null, agent: "lead", phase: "answer", status: "ok", error: null, startedAt: 0, model: null, providerId: null, tokens: null, costUsd: null, site: null, ref: null, hasPayload: false } as const;
     const spans: SpanRecord[] = [
       { ...base, spanId: "root", kind: "task", layer: "runner", name: "g", durationMs: 1000, selfMs: 100, attrs: { storeMs: 30, storeCalls: 3 } },
       { ...base, spanId: "a", parentSpanId: "root", kind: "llm", layer: "ai", name: "loop", durationMs: 600, selfMs: 600, attrs: {} },

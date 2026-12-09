@@ -4,6 +4,7 @@
  * blob stays alive while calls use it), and metric points of the same name and minute add up.
  */
 import type { QueryResult, QueryResultRow } from "pg";
+import type { UserId } from "../accounts";
 import type { ApprovalRecord, HandoffRecord } from "../types";
 import type { MetricPoint, SpanLayer, SpanPayload, SpanRecord, SpanStatus, TraceSummary } from "../telemetry";
 import type { Store, WriteTelemetryInput } from "./Store";
@@ -11,8 +12,15 @@ import type { Store, WriteTelemetryInput } from "./Store";
 type Row = Record<string, unknown>;
 type Query = <R extends QueryResultRow = Row>(text: string, values?: unknown[]) => Promise<QueryResult<R>>;
 
-/** Rows per INSERT: 25 span columns x 400 rows stays far under Postgres's 65,535 parameters. */
+/** Rows per INSERT: 26 span columns x 400 rows stays far under Postgres's 65,535 parameters. */
 const CHUNK = 400;
+
+/** Tables that hold one user's harness (migration 010): their row counts are the user's own. */
+const HARNESS_TABLES = new Set([
+  "conversations", "tasks", "messages", "llm_calls", "tool_calls", "approvals", "handoffs", "calls", "outbox",
+  "episodes", "knowledge_entries", "knowledge_history", "skills", "persona_facts", "persona_preferences",
+  "retrieval_logs", "trace_spans", "trace_summaries",
+]);
 
 function ms(value: unknown): number {
   return value instanceof Date ? value.getTime() : Date.parse(String(value));
@@ -40,7 +48,7 @@ function chunks<T>(items: T[]): T[][] {
 
 const SPAN_COLUMNS = `span_id, trace_id, parent_span_id, kind, layer, name, agent, phase, status, error,
   started_at, duration_ms, self_ms, model, provider_id, input_tokens, output_tokens,
-  cache_read_tokens, cache_write_tokens, cost_usd, site, ref_table, ref_id, attrs, has_payload`;
+  cache_read_tokens, cache_write_tokens, cost_usd, site, ref_table, ref_id, attrs, has_payload, user_id`;
 
 function spanValues(s: SpanRecord): unknown[] {
   return [
@@ -69,13 +77,24 @@ function spanValues(s: SpanRecord): unknown[] {
     s.ref?.id ?? null,
     JSON.stringify(s.attrs ?? {}),
     s.hasPayload,
+    s.userId,
   ];
+}
+
+function userIdOf(row: Row): UserId | null {
+  return row.user_id === null || row.user_id === undefined ? null : (String(row.user_id) as UserId);
+}
+
+/** The summary JSON as written, with its owner from the column. */
+function mapSummary(row: Row): TraceSummary {
+  return { ...(row.summary as TraceSummary), userId: userIdOf(row) };
 }
 
 export function mapSpan(row: Row): SpanRecord {
   return {
     spanId: String(row.span_id),
     traceId: String(row.trace_id),
+    userId: userIdOf(row),
     parentSpanId: row.parent_span_id === null ? null : String(row.parent_span_id),
     kind: row.kind as SpanRecord["kind"],
     layer: row.layer as SpanLayer,
@@ -159,7 +178,7 @@ export function createPgTelemetry(
     write: async (input) => {
       for (const batch of chunks(input.spans)) {
         await query(
-          `INSERT INTO trace_spans (${SPAN_COLUMNS}) VALUES ${placeholders(batch.length, 25, { 23: "::jsonb" })}
+          `INSERT INTO trace_spans (${SPAN_COLUMNS}) VALUES ${placeholders(batch.length, 26, { 23: "::jsonb", 25: "::uuid" })}
            ON CONFLICT (span_id) DO NOTHING`,
           batch.flatMap(spanValues),
         );
@@ -191,7 +210,7 @@ export function createPgTelemetry(
     },
 
     listSpans: async (traceId) => {
-      const res = await query(`SELECT * FROM trace_spans WHERE trace_id = $1 ORDER BY started_at, span_id`, [traceId]);
+      const res = await query(`SELECT * FROM trace_spans WHERE trace_id = $1 AND user_id = :user ORDER BY started_at, span_id`, [traceId]);
       return res.rows.map(mapSpan);
     },
 
@@ -204,7 +223,7 @@ export function createPgTelemetry(
       }
       values.push(q.limit);
       const res = await query(
-        `SELECT * FROM trace_spans WHERE started_at >= $1 AND started_at < $2${kinds}
+        `SELECT * FROM trace_spans WHERE started_at >= $1 AND started_at < $2${kinds} AND user_id = :user
          ORDER BY started_at, span_id LIMIT $${values.length}`,
         values,
       );
@@ -219,17 +238,17 @@ export function createPgTelemetry(
       );
       const names = tables.rows.map((r) => String(r.name)).filter((n) => /^[a-z_][a-z0-9_]*$/.test(n));
       const counts = names.length
-        ? await query(names.map((n) => `SELECT '${n}' AS name, count(*)::bigint AS rows FROM ${n}`).join(" UNION ALL "))
+        ? await query(names.map((n) => `SELECT '${n}' AS name, count(*)::bigint AS rows FROM ${n}${HARNESS_TABLES.has(n) ? " WHERE user_id = :user" : ""}`).join(" UNION ALL "))
         : { rows: [] as Row[] };
       const rowsOf = new Map(counts.rows.map((r) => [String(r.name), Number(r.rows)]));
       const bytesOf = new Map(tables.rows.map((r) => [String(r.name), Number(r.bytes)]));
-      const pending = await query(`SELECT count(*)::bigint AS n FROM outbox WHERE status = 'pending'`);
+      const pending = await query(`SELECT count(*)::bigint AS n FROM outbox WHERE status = 'pending' AND user_id = :user`);
       const retrievals = await query(
         `SELECT tokens_used, jsonb_array_length(packed_ids) AS packed FROM retrieval_logs
-         WHERE created_at >= $1 AND created_at < $2 ORDER BY created_at DESC LIMIT 5000`,
+         WHERE created_at >= $1 AND created_at < $2 AND user_id = :user ORDER BY created_at DESC LIMIT 5000`,
         [new Date(from), new Date(to)],
       );
-      const oldest = await query(`SELECT min(started_at) AS t FROM trace_spans`);
+      const oldest = await query(`SELECT min(started_at) AS t FROM trace_spans WHERE user_id = :user`);
       return {
         tables: names.map((n) => ({ table: n, rows: rowsOf.get(n) ?? 0, bytes: bytesOf.get(n) ?? 0 })),
         outboxPending: Number(pending.rows[0]?.n ?? 0),
@@ -244,25 +263,35 @@ export function createPgTelemetry(
     },
 
     getSpan: async (spanId) => {
-      const res = await query(`SELECT * FROM trace_spans WHERE span_id = $1`, [spanId]);
+      const res = await query(`SELECT * FROM trace_spans WHERE span_id = $1 AND user_id = :user`, [spanId]);
       return res.rows[0] ? mapSpan(res.rows[0]) : null;
     },
 
     getPayload: async (id) => {
-      const res = await query(`SELECT * FROM trace_payloads WHERE span_id = $1`, [id]);
+      // A shared blob (system prompt, tool list) is found by its content hash, which only a payload
+      // that uses it gives out; a span's payload is shown to the user whose trace it is.
+      const res = id.startsWith("sha256:")
+        ? await query(`SELECT * FROM trace_payloads WHERE span_id = $1 AND trace_id = ''`, [id])
+        : await query(
+            `SELECT p.* FROM trace_payloads p
+             WHERE p.span_id = $1
+               AND EXISTS (SELECT 1 FROM trace_spans s WHERE s.trace_id = p.trace_id AND s.user_id = :user)`,
+            [id],
+          );
       return res.rows[0] ? mapPayload(res.rows[0]) : null;
     },
 
     upsertSummary: async (s) => {
       await query(
         `INSERT INTO trace_summaries
-           (trace_id, task_id, channel, status, started_at, ended_at, code_version, settings_hash, wall_ms, cost_usd, summary, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, now())
+           (trace_id, task_id, channel, status, started_at, ended_at, code_version, settings_hash, wall_ms, cost_usd, summary, user_id, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12::uuid, now())
          ON CONFLICT (trace_id) DO UPDATE SET
            task_id = EXCLUDED.task_id, channel = EXCLUDED.channel, status = EXCLUDED.status,
            started_at = EXCLUDED.started_at, ended_at = EXCLUDED.ended_at, code_version = EXCLUDED.code_version,
            settings_hash = EXCLUDED.settings_hash, wall_ms = EXCLUDED.wall_ms, cost_usd = EXCLUDED.cost_usd,
-           summary = EXCLUDED.summary, updated_at = now()`,
+           summary = EXCLUDED.summary, updated_at = now()
+         WHERE trace_summaries.user_id = :user`,
         [
           s.traceId,
           s.taskId,
@@ -275,17 +304,18 @@ export function createPgTelemetry(
           Math.round(s.wallMs),
           s.costUsd,
           JSON.stringify(s),
+          s.userId,
         ],
       );
     },
 
     getSummary: async (traceId) => {
-      const res = await query(`SELECT summary FROM trace_summaries WHERE trace_id = $1`, [traceId]);
-      return res.rows[0] ? (res.rows[0].summary as TraceSummary) : null;
+      const res = await query(`SELECT summary, user_id FROM trace_summaries WHERE trace_id = $1 AND user_id = :user`, [traceId]);
+      return res.rows[0] ? mapSummary(res.rows[0]) : null;
     },
 
     listSummaries: async (q) => {
-      const where = ["started_at >= $1", "started_at < $2"];
+      const where = ["started_at >= $1", "started_at < $2", "user_id = :user"];
       const values: unknown[] = [new Date(q.from), new Date(q.to)];
       const add = (sql: string, value: unknown) => {
         values.push(value);
@@ -303,11 +333,11 @@ export function createPgTelemetry(
       }
       values.push(q.limit + 1);
       const res = await query(
-        `SELECT summary FROM trace_summaries WHERE ${where.join(" AND ")}
+        `SELECT summary, user_id FROM trace_summaries WHERE ${where.join(" AND ")}
          ORDER BY started_at DESC, trace_id DESC LIMIT $${values.length}`,
         values,
       );
-      const rows = res.rows.map((r) => r.summary as TraceSummary);
+      const rows = res.rows.map(mapSummary);
       return pageOf(rows, q.limit);
     },
 
@@ -320,13 +350,13 @@ export function createPgTelemetry(
     },
 
     taskWaits: async (taskId) => {
-      const approvals = await query(`SELECT * FROM approvals WHERE task_id = $1 ORDER BY created_at`, [taskId]);
-      const handoffs = await query(`SELECT * FROM handoffs WHERE task_id = $1 ORDER BY created_at`, [taskId]);
+      const approvals = await query(`SELECT * FROM approvals WHERE task_id = $1 AND user_id = :user ORDER BY created_at`, [taskId]);
+      const handoffs = await query(`SELECT * FROM handoffs WHERE task_id = $1 AND user_id = :user ORDER BY created_at`, [taskId]);
       return { approvals: approvals.rows.map(map.approval), handoffs: handoffs.rows.map(map.handoff) };
     },
 
     deleteBefore: async (cut) => {
-      const spans = await query(`DELETE FROM trace_spans WHERE started_at < $1`, [cut.spans]);
+      const spans = await query(`DELETE FROM trace_spans WHERE started_at < $1 AND user_id = :user`, [cut.spans]);
       const payloads = await query(`DELETE FROM trace_payloads WHERE created_at < $1`, [cut.payloads]);
       const metrics = await query(`DELETE FROM monitor_metrics WHERE minute < $1`, [cut.metrics]);
       return { spans: spans.rowCount ?? 0, payloads: payloads.rowCount ?? 0, metrics: metrics.rowCount ?? 0 };

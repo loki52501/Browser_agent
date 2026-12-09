@@ -97,6 +97,8 @@ export function summarize(input: SummaryInput): TraceSummary {
   const channelIn = spans.find((s) => s.kind === "channel.in");
   return {
     traceId: input.traceId,
+    // The task's user when there is a task; otherwise whoever the trace's spans were recorded for.
+    userId: task?.userId ?? spans.find((s) => s.userId !== null)?.userId ?? null,
     taskId: task?.id ?? null,
     channel: task?.channel ?? ((channelIn?.attrs.channel as TraceSummary["channel"]) ?? null),
     goal: task?.goal ?? roots[0]?.name ?? "",

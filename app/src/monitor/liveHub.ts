@@ -3,6 +3,7 @@
  * knows which task traces are open (their root started and has not ended) and what each helper
  * is doing, for the console's helper cards. Nothing here is stored.
  */
+import type { UserId } from "../model/accounts";
 import type { LiveEvent } from "./api";
 import type { SpanRecord, TraceSummary } from "../model/telemetry";
 
@@ -19,17 +20,33 @@ export type HubEvent = Exclude<LiveEvent, HelperEvent> | (Omit<HelperEvent, "scr
 export interface LiveHubEntry {
   seq: number;
   event: HubEvent;
+  /** Whose work the event is (null: the app's own); a member's feed carries only theirs. */
+  userId: UserId | null;
 }
+
+/** What the read API reads from the hub: every user's feed, or one user's. */
+export type LiveFeed = Pick<LiveHub, "isOpen" | "activeTraceId" | "backlog" | "subscribe">;
 
 export class LiveHub {
   private readonly events: LiveHubEntry[] = [];
   private readonly listeners = new Set<(entry: LiveHubEntry) => void>();
-  private readonly openTraces = new Set<string>();
+  private readonly openTraces = new Map<string, UserId | null>();
   private seq = 0;
 
+  /** The same feed with only this user's events and open traces. */
+  forUser(userId: UserId): LiveFeed {
+    const mine = (entry: LiveHubEntry) => entry.userId === userId;
+    return {
+      isOpen: (traceId) => this.openTraces.get(traceId) === userId,
+      activeTraceId: () => [...this.openTraces].filter(([, owner]) => owner === userId).pop()?.[0] ?? null,
+      backlog: (since) => this.backlog(since).filter(mine),
+      subscribe: (listener) => this.subscribe((entry) => mine(entry) && listener(entry)),
+    };
+  }
+
   spanStarted(span: SpanRecord): void {
-    if (span.kind === "task") this.openTraces.add(span.traceId);
-    this.publish({
+    if (span.kind === "task") this.openTraces.set(span.traceId, span.userId);
+    this.publish(span.userId, {
       type: "span-start",
       spanId: span.spanId,
       traceId: span.traceId,
@@ -45,7 +62,7 @@ export class LiveHub {
 
   spanEnded(span: SpanRecord): void {
     if (span.kind === "task") this.openTraces.delete(span.traceId);
-    this.publish({ type: "span", span });
+    this.publish(span.userId, { type: "span", span });
     if (span.kind === "helper") this.helper(span, String(span.attrs.status ?? span.status), null);
     else if (span.agent.startsWith("helper-") && span.kind === "tool" && typeof span.attrs.screenshot === "string") {
       this.helper(span, "running", span.name, span.attrs.screenshot);
@@ -53,7 +70,7 @@ export class LiveHub {
   }
 
   traceSummarized(summary: TraceSummary): void {
-    this.publish({ type: "trace", summary });
+    this.publish(summary.userId, { type: "trace", summary });
   }
 
   isOpen(traceId: string): boolean {
@@ -62,7 +79,7 @@ export class LiveHub {
 
   /** The newest open task trace, for the Overview's "live" corner. */
   activeTraceId(): string | null {
-    return [...this.openTraces].pop() ?? null;
+    return [...this.openTraces.keys()].pop() ?? null;
   }
 
   /** Events after `since` (a sequence number), oldest first. */
@@ -76,7 +93,7 @@ export class LiveHub {
   }
 
   private helper(span: SpanRecord, status: string, step: string | null, screenshot: string | null = null): void {
-    this.publish({
+    this.publish(span.userId, {
       type: "helper",
       traceId: span.traceId,
       agent: span.agent,
@@ -87,8 +104,8 @@ export class LiveHub {
     });
   }
 
-  private publish(event: HubEvent): void {
-    const entry = { seq: ++this.seq, event };
+  private publish(userId: UserId | null, event: HubEvent): void {
+    const entry = { seq: ++this.seq, event, userId };
     this.events.push(entry);
     if (this.events.length > KEEP) this.events.splice(0, this.events.length - KEEP);
     for (const listener of this.listeners) {

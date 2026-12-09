@@ -25,7 +25,7 @@ import { PersonaManager } from "../src/model/memory/persona";
 import { TwoStageRetriever } from "../src/model/memory/retrieval";
 import { DefaultSignatureBuilder } from "../src/model/memory/signature";
 import { RuleJudge } from "../src/adapters/judge/ruleJudge";
-import { createPgStore } from "../src/model/store/pgStore";
+import { createPgStores } from "../src/model/store/pgStore";
 import { formatOwnerNow } from "../src/runner/completion";
 import { buildLlmContext } from "../src/runner/contextBuilder";
 import { toolsForTurn } from "../src/runner/orchestration";
@@ -37,7 +37,11 @@ if (!taskId || !turnArg) throw new Error("usage: lead-probe <taskId> <turn> [sam
 const turn = Number(turnArg);
 
 const config = loadConfig();
-const store = createPgStore(config.databaseUrl);
+const stores = createPgStores({ connectionString: config.databaseUrl, appRole: false });
+// The task's own user's harness: its memory is what the lead saw.
+const taskUser = (await stores.all.tasks.get(taskId))?.userId;
+if (!taskUser) throw new Error(`no task ${taskId}`);
+const store = stores.forUser(taskUser);
 // Read-only: memory retrieval would log itself and count retrievals in the live store.
 store.retrievalLogs.append = async () => ({}) as never;
 store.knowledge.recordStats = async () => null;
@@ -123,5 +127,5 @@ const tally = new Map<string, number>();
 for (const p of picks) tally.set(p, (tally.get(p) ?? 0) + 1);
 console.log(`${variant} turn ${turn} (${turns.length} prior turns, memory ${memoryText ? memoryText.length + " chars" : "none"}):`,
   [...tally].map(([k, v]) => `${k}×${v}`).join("  "));
-await (store as unknown as { close?: () => Promise<void> }).close?.();
+await stores.close();
 process.exit(0);

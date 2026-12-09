@@ -15,10 +15,10 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
-import { Client, Pool } from "pg";
+import { Client } from "pg";
 import { PersonaManager } from "../src/model/memory/persona";
 import { runMigrations } from "../src/model/store/migrator";
-import { createPgStore } from "../src/model/store/pgStore";
+import { createPgStores, ownerUserId } from "../src/model/store/pgStore";
 import {
   APP_ROOT,
   ENV_PATH,
@@ -109,21 +109,16 @@ async function prepareDb(cfg: StagingConfig): Promise<void> {
       console.log(`Created database ${STAGING_DB}`);
     }
   });
-  const pool = new Pool({ connectionString: cfg.databaseUrl });
+  const stores = createPgStores({ connectionString: cfg.databaseUrl, appRole: false });
   try {
-    const applied = await runMigrations(pool);
+    const applied = await runMigrations(stores.allPool);
     console.log(applied.length > 0 ? `Applied migrations: ${applied.join(", ")}` : "Migrations up to date");
-  } finally {
-    await pool.end();
-  }
-  // Seeded before the app starts, so main.ts never imports the owner's real profile.json here.
-  const store = createPgStore(cfg.databaseUrl);
-  try {
-    const persona = new PersonaManager(store);
+    // Seeded before the app starts, so main.ts never imports the owner's real profile.json here.
+    const persona = new PersonaManager(stores.forUser(await ownerUserId(stores.allPool)));
     for (const [key, value] of Object.entries(SEED_FACTS)) await persona.setStatedFact(key, value, "owner");
     console.log(`Seeded ${Object.keys(SEED_FACTS).length} fake owner facts`);
   } finally {
-    await store.close?.();
+    await stores.close();
   }
 }
 

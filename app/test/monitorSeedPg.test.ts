@@ -6,7 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { buildReport } from "../scripts/monitor-report";
 import { seedMonitor } from "../scripts/seed-monitor";
 import { runMigrations } from "../src/model/store/migrator";
-import { PgStore } from "../src/model/store/pgStore";
+import { ownerUserId, PgStore } from "../src/model/store/pgStore";
 import type { OverviewResponse, ScriptsResponse, TracesResponse } from "../src/monitor/api";
 import { createMonitorRouter } from "../src/monitor/http/router";
 import { LiveHub } from "../src/monitor/liveHub";
@@ -42,8 +42,9 @@ describe.skipIf(!pgAvailable)("a seeded Postgres schema answers every CATScan en
     await admin.query(`CREATE SCHEMA ${schema}`);
     pool = new Pool({ connectionString: liveDbUrl, options: `-c search_path=${schema}` });
     await runMigrations(pool);
-    store = new PgStore(pool);
-    traceIds = (await seedMonitor(store, { traces: 60, days: 7, seed: 11, now: NOW })).traceIds;
+    const owner = await ownerUserId(pool);
+    store = new PgStore(pool, owner);
+    traceIds = (await seedMonitor(store, { traces: 60, days: 7, seed: 11, now: NOW, userId: owner })).traceIds;
     const app = express();
     app.use(
       "/monitor/api",

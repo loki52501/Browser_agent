@@ -132,11 +132,11 @@ describe.skipIf(!pgAvailable)("model settings in Postgres", () => {
     expect((await freshPool()).applied).toEqual(expect.arrayContaining(["007_model_settings.sql", "008_owner_time_zone.sql"]));
   });
 
-  contract(async () => new PgStore((await freshPool()).pool));
+  contract(async () => new PgStore((await freshPool()).pool, "all"));
 
   it("keeps the key column as the encrypted text it was given", async () => {
     const { pool } = await freshPool();
-    await new PgStore(pool).modelSettings.saveProvider(provider);
+    await new PgStore(pool, "all").modelSettings.saveProvider(provider);
     const { rows } = await pool.query("SELECT api_key_enc, key_hint FROM model_providers");
     expect(rows).toEqual([{ api_key_enc: "v1:iv:tag:ciphertext", key_hint: "abcd" }]);
   });

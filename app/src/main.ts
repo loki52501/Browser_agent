@@ -36,9 +36,9 @@ import { PersonaManager } from "./model/memory/persona";
 import { TwoStageRetriever } from "./model/memory/retrieval";
 import { DefaultSignatureBuilder } from "./model/memory/signature";
 import { SkillManager } from "./model/memory/skills";
-import { runMigrations } from "./model/store/migrator";
+import { migrateDatabase } from "./model/store/migrator";
 import { AccountsStore } from "./model/store/pgAccounts";
-import { createPgStore } from "./model/store/pgStore";
+import { createPgStores, ownerUserId } from "./model/store/pgStore";
 import { createMonitor, readCodeVersion } from "./monitor";
 import type { TaskEvent } from "./model/types";
 import { DeterministicGate } from "./runner/gate";
@@ -259,17 +259,15 @@ async function main(): Promise<void> {
     );
   }
 
-  const store = createPgStore(config.databaseUrl);
-  const storePool = (
-    store as unknown as { pool?: Parameters<typeof runMigrations>[0] }
-  ).pool;
-  if (!storePool) {
-    throw new Error("PgStore did not expose a database pool for migrations.");
-  }
-  const applied = await runMigrations(storePool);
+  // Migrations run as the superuser; everything after runs as the RLS role (migration 010).
+  const applied = await migrateDatabase(config.databaseUrl);
   if (applied.length > 0) {
     console.log(`Applied ${applied.length} migration(s): ${applied.join(", ")}`);
   }
+  const stores = createPgStores({ connectionString: config.databaseUrl });
+  const ownerId = await ownerUserId(stores.allPool);
+  // The owner's harness: every query filtered to the owner, the connection the owner's under RLS.
+  const store = stores.forUser(ownerId);
 
   const persona = new PersonaManager(store);
   await seedProfileIfEmpty(persona);
@@ -309,7 +307,8 @@ async function main(): Promise<void> {
   // The store is instrumented in place; the other adapters are wrapped where they are handed out.
   const monitor = createMonitor({
     env: process.env,
-    store,
+    // Telemetry for every user is written and read through the all-users store.
+    store: stores.all,
     codeVersion: readCodeVersion(APP_ROOT),
     settings: () => ({
       plannerModel: config.plannerModel,
@@ -319,6 +318,8 @@ async function main(): Promise<void> {
     }),
     gauges: [{ name: "memory.floor_mb", read: () => config.memoryFloorMb }],
   });
+  monitor.store(store);
+  const telemetry = monitor.telemetry.forUser(ownerId);
   const tracedLlm = monitor.llm(llm);
   const tracedEngine = monitor.engine(engine);
   console.log(`CATScan monitoring: ${monitor.mode} (payloads ${monitor.config.payloads})`);
@@ -335,7 +336,7 @@ async function main(): Promise<void> {
         })
       : new NoopMailAdapter();
 
-  const accountsStore = new AccountsStore(storePool);
+  const accountsStore = new AccountsStore(stores.allPool);
   const accounts = new Accounts({ store: accountsStore, encryptionKey: config.authEncryptionKey! });
   const owner = await accountsStore.owner();
   if (owner?.user.status !== "active") {
@@ -410,7 +411,7 @@ async function main(): Promise<void> {
     model: helperModel,
     seekModel,
     screenshotDir: path.resolve(APP_ROOT, config.screenshotDir),
-    telemetry: monitor.telemetry,
+    telemetry,
     limits: () => modelSettings.limits(),
   });
   console.log(`Web tools (Parallel): ${webTools ? "enabled" : "disabled (no PARALLEL_API_KEY)"}; helpers: up to ${modelSettings.limits().maxHelpers} in parallel, each when a tab fits above ${config.memoryFloorMb} MB free (now ${memory.freeMb()} MB)`);
@@ -444,7 +445,7 @@ async function main(): Promise<void> {
     telegramConfigured,
     scopeModel: config.plannerModel,
     log: (line) => console.warn(line),
-    telemetry: monitor.telemetry,
+    telemetry,
     limits: () => modelSettings.limits(),
     timeZone: () => modelSettings.timeZone(),
   });
@@ -456,7 +457,7 @@ async function main(): Promise<void> {
     }
   });
 
-  const phoneCoordinator = new PhoneCallCoordinator({ store, runner, telegramConfigured, telemetry: monitor.telemetry });
+  const phoneCoordinator = new PhoneCallCoordinator({ store, runner, telegramConfigured, telemetry });
 
   const approvalRouter = createApprovalRouter({ auth, store });
   const portalRouter = createPortalRouter({ handoffs, engine });
@@ -530,13 +531,13 @@ async function main(): Promise<void> {
     await vapiServer?.close().catch(() => {});
     await panelServer?.close().catch(() => {});
     await engine.stop().catch(() => {});
-    await store.close?.().catch(() => {});
+    await stores.close().catch(() => {});
     throw err;
   }
 
   const outbox = new OutboxWorker({
     store,
-    telemetry: monitor.telemetry,
+    telemetry,
     onError: (err, row) => {
       const msg = err instanceof Error ? err.message : String(err);
       console.error(
@@ -608,7 +609,7 @@ async function main(): Promise<void> {
     await panelServer.close().catch(() => {});
     await engine.stop().catch(() => {});
     await monitor.stop().catch(() => {});
-    await store.close?.().catch(() => {});
+    await stores.close().catch(() => {});
     process.exit(0);
   };
 

@@ -1,4 +1,5 @@
 import { Pool, type PoolClient, type QueryResult, type QueryResultRow } from "pg";
+import { isUuid, type UserId } from "../accounts";
 import { pgModelSettings } from "./pgModelSettings";
 import type {
   AppSettings,
@@ -232,6 +233,7 @@ function mapTask(row: DbRow): TaskRecord {
 
   return {
     id: String(row.id),
+    userId: String(row.user_id) as UserId,
     conversationId: String(row.conversation_id),
     channel: row.channel as Channel,
     mode: row.mode as TaskMode,
@@ -399,6 +401,7 @@ function mapCall(row: DbRow, statusOverride?: string): CallRecord {
 function mapOutbox(row: DbRow): OutboxRecord {
   return {
     id: String(row.id),
+    userId: String(row.user_id) as UserId,
     taskId: row.task_id ? String(row.task_id) : null,
     conversationId: row.conversation_id ? String(row.conversation_id) : null,
     channel: row.channel as Channel,
@@ -654,6 +657,12 @@ function mapAuthSecrets(row: DbRow): AuthSecretRecord {
   };
 }
 
+/** The approval secrets live on one user's row: the all-users store has none to change. */
+function userRow(res: QueryResult<DbRow>): DbRow {
+  if (!res.rows[0]) throw new Error("Approval secrets belong to one user: use that user's store.");
+  return res.rows[0];
+}
+
 function mapSettings(row: DbRow): AppSettings {
   const rawWeights = parseJsonValue<Record<string, unknown>>(
     row.retrieval_weights_json,
@@ -681,28 +690,103 @@ function mapSettings(row: DbRow): AppSettings {
   };
 }
 
+/** The role every app connection runs as: no superuser, no BYPASSRLS (migration 010). */
+export const APP_DB_ROLE = "agent_rls";
+
 /**
- * Creates a `PgStore` backed by a new `pg.Pool` for the given Postgres connection string.
+ * Which rows a store reads and writes: one user's harness, or every user's for the work that
+ * crosses users on purpose (the one task queue, token pages, the outbox worker, the admin monitor).
  */
-export function createPgStore(databaseUrl: string): PgStore {
-  const pool = new Pool({ connectionString: databaseUrl });
-  return new PgStore(pool);
+export type StoreScope = UserId | "all";
+
+/**
+ * SQL marks its user with `:user`. In a user's store, `user_id = :user` filters and a bare `:user`
+ * writes that user. In the all-users store the filter is dropped and a bare `:user` is NULL, so an
+ * insert that names no user fails on the NOT NULL column instead of landing on someone.
+ */
+const USER_FILTER = /(?:\b[a-z_]+\.)?user_id = :user\b/g;
+const USER_MARK = /(?<!:):user\b/g;
+
+export function scopeSql(text: string, values: readonly unknown[] | undefined, scope: StoreScope): { text: string; values: unknown[] | undefined } {
+  if (!text.includes(":user")) return { text, values: values as unknown[] | undefined };
+  if (scope === "all") return { text: text.replace(USER_FILTER, "TRUE").replace(USER_MARK, "NULL"), values: values as unknown[] | undefined };
+  const all = [...(values ?? []), scope];
+  return { text: text.replace(USER_MARK, `$${all.length}::uuid`), values: all };
+}
+
+export interface PgStores {
+  /** One user's harness: every query filters on that user, and the connection itself is that user's under RLS. */
+  forUser(userId: UserId): PgStore;
+  /** Every user's rows (connection setting app.all_users = on). */
+  readonly all: PgStore;
+  /** The all-users connection pool, for stores outside the harness (accounts). */
+  readonly allPool: Pool;
+  close(): Promise<void>;
+}
+
+export interface PgStoresConfig {
+  connectionString: string;
+  /** Extra startup options (tests add a search_path). */
+  options?: string;
+  /** Connect as the RLS role (default). Admin scripts pass false and keep the superuser. */
+  appRole?: boolean;
+  /** Connections per user (default 3); a user's pool closes its idle ones after 10 s. */
+  maxPerUser?: number;
 }
 
 /**
- * Postgres-backed `Store` implementation using plain parameterized SQL via `pg`.
+ * One pool per user, each connection started as that user (`-c app.user_id=...`), so a query costs
+ * one round trip, as before, and a connection can never carry one user's setting into another's
+ * query. The all-users pool is separate.
+ */
+export function createPgStores(config: PgStoresConfig): PgStores {
+  const base = [config.options ?? "", config.appRole === false ? "" : `-c role=${APP_DB_ROLE}`].filter(Boolean).join(" ");
+  const poolOf = (setting: string, max?: number) =>
+    new Pool({ connectionString: config.connectionString, options: `${base} ${setting}`.trim(), ...(max ? { max, idleTimeoutMillis: 10_000 } : {}) });
+  const allPool = poolOf("-c app.all_users=on");
+  const users = new Map<UserId, PgStore>();
+  return {
+    all: new PgStore(allPool, "all"),
+    allPool,
+    forUser(userId) {
+      let store = users.get(userId);
+      if (!store) {
+        if (!isUuid(userId)) throw new Error("A user id is a UUID.");
+        store = new PgStore(poolOf(`-c app.user_id=${userId}`, config.maxPerUser ?? 3), userId);
+        users.set(userId, store);
+      }
+      return store;
+    },
+    async close() {
+      await Promise.all([allPool.end(), ...[...users.values()].map((s) => s.close())]);
+    },
+  };
+}
+
+/** The owner's id. The owner row exists from migration 009 on. */
+export async function ownerUserId(pool: Pool): Promise<UserId> {
+  const { rows } = await pool.query<{ id: string }>(`SELECT id FROM users WHERE role = 'owner'`);
+  if (!rows[0]) throw new Error("No owner user: run the migrations first.");
+  return rows[0].id as UserId;
+}
+
+/**
+ * Postgres-backed `Store` implementation using plain parameterized SQL via `pg`, for one scope.
  */
 export class PgStore implements Store {
   private readonly pool: Pool;
+  readonly scope: StoreScope;
   private readonly txClient: PoolClient | null;
   private readonly savepointDepth: number;
 
   constructor(
     pool: Pool,
+    scope: StoreScope,
     txClient: PoolClient | null = null,
     savepointDepth = 0,
   ) {
     this.pool = pool;
+    this.scope = scope;
     this.txClient = txClient;
     this.savepointDepth = savepointDepth;
   }
@@ -711,10 +795,11 @@ export class PgStore implements Store {
     text: string,
     values?: unknown[],
   ): Promise<QueryResult<R>> {
+    const scoped = scopeSql(text, values, this.scope);
     if (this.txClient) {
-      return this.txClient.query<R>(text, values);
+      return this.txClient.query<R>(scoped.text, scoped.values);
     }
-    return this.pool.query<R>(text, values);
+    return this.pool.query<R>(scoped.text, scoped.values);
   }
 
   async transaction<T>(fn: (tx: Store) => Promise<T>): Promise<T> {
@@ -722,7 +807,7 @@ export class PgStore implements Store {
       const nextDepth = this.savepointDepth + 1;
       const savepoint = `sp_${nextDepth}`;
       await this.txClient.query(`SAVEPOINT ${savepoint}`);
-      const nested = new PgStore(this.pool, this.txClient, nextDepth);
+      const nested = new PgStore(this.pool, this.scope, this.txClient, nextDepth);
       try {
         const result = await fn(nested);
         await this.txClient.query(`RELEASE SAVEPOINT ${savepoint}`);
@@ -740,7 +825,7 @@ export class PgStore implements Store {
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN");
-      const txStore = new PgStore(this.pool, client, 0);
+      const txStore = new PgStore(this.pool, this.scope, client, 0);
       const result = await fn(txStore);
       await client.query("COMMIT");
       return result;
@@ -774,7 +859,7 @@ export class PgStore implements Store {
 
       const openRes = await this.query<DbRow>(
         `SELECT * FROM conversations
-         WHERE channel = $1 AND ended_at IS NULL
+         WHERE channel = $1 AND ended_at IS NULL AND user_id = :user
          ORDER BY last_message_at DESC
          LIMIT 1`,
         [channel],
@@ -789,14 +874,14 @@ export class PgStore implements Store {
         await this.query(
           `UPDATE conversations
            SET ended_at = $2, status = 'closed'
-           WHERE id = $1 AND ended_at IS NULL`,
+           WHERE id = $1 AND ended_at IS NULL AND user_id = :user`,
           [openRow.id, currentIso],
         );
       }
 
       const createdRes = await this.query<DbRow>(
-        `INSERT INTO conversations (channel, started_at, last_message_at, status)
-         VALUES ($1, $2, $2, 'open')
+        `INSERT INTO conversations (user_id, channel, started_at, last_message_at, status)
+         VALUES (:user, $1, $2, $2, 'open')
          RETURNING *`,
         [channel, currentIso],
       );
@@ -811,7 +896,7 @@ export class PgStore implements Store {
       const res = await this.query<DbRow>(
         `UPDATE conversations
          SET ended_at = $2, status = 'closed'
-         WHERE id = $1
+         WHERE id = $1 AND user_id = :user
          RETURNING *`,
         [id, ts],
       );
@@ -820,7 +905,7 @@ export class PgStore implements Store {
 
     get: async (id: string): Promise<ConversationRecord | null> => {
       const res = await this.query<DbRow>(
-        `SELECT * FROM conversations WHERE id = $1`,
+        `SELECT * FROM conversations WHERE id = $1 AND user_id = :user`,
         [id],
       );
       return res.rows[0] ? mapConversation(res.rows[0]) : null;
@@ -831,9 +916,10 @@ export class PgStore implements Store {
         `SELECT c.*
          FROM conversations c
          WHERE c.ended_at IS NOT NULL
+           AND c.user_id = :user
            AND NOT EXISTS (
              SELECT 1 FROM episodes e
-             WHERE e.conversation_id = c.id AND e.kind = 'conversation'
+             WHERE e.conversation_id = c.id AND e.kind = 'conversation' AND e.user_id = :user
            )
          ORDER BY c.ended_at ASC`,
       );
@@ -852,10 +938,10 @@ export class PgStore implements Store {
       if (externalId !== null) {
         const insertRes = await this.query<DbRow>(
           `INSERT INTO messages (
-             conversation_id, task_id, channel, channel_message_id, direction, content, created_at
+             user_id, conversation_id, task_id, channel, channel_message_id, direction, content, created_at
            )
-           VALUES ($1, $2, $3, $4, $5, $6, $7)
-           ON CONFLICT (channel, channel_message_id) WHERE channel_message_id IS NOT NULL
+           VALUES (:user, $1, $2, $3, $4, $5, $6, $7)
+           ON CONFLICT (user_id, channel, channel_message_id) WHERE channel_message_id IS NOT NULL
            DO NOTHING
            RETURNING *`,
           [
@@ -873,7 +959,7 @@ export class PgStore implements Store {
           await this.query(
             `UPDATE conversations
              SET last_message_at = GREATEST(last_message_at, $2::timestamptz)
-             WHERE id = $1`,
+             WHERE id = $1 AND user_id = :user`,
             [input.conversationId, createdAt],
           );
           return {
@@ -884,7 +970,7 @@ export class PgStore implements Store {
 
         const existingRes = await this.query<DbRow>(
           `SELECT * FROM messages
-           WHERE channel = $1 AND channel_message_id = $2
+           WHERE channel = $1 AND channel_message_id = $2 AND user_id = :user
            LIMIT 1`,
           [input.channel, externalId],
         );
@@ -896,9 +982,9 @@ export class PgStore implements Store {
 
       const insertRes = await this.query<DbRow>(
         `INSERT INTO messages (
-           conversation_id, task_id, channel, channel_message_id, direction, content, created_at
+           user_id, conversation_id, task_id, channel, channel_message_id, direction, content, created_at
          )
-         VALUES ($1, $2, $3, NULL, $4, $5, $6)
+         VALUES (:user, $1, $2, $3, NULL, $4, $5, $6)
          RETURNING *`,
         [
           input.conversationId,
@@ -912,7 +998,7 @@ export class PgStore implements Store {
       await this.query(
         `UPDATE conversations
          SET last_message_at = GREATEST(last_message_at, $2::timestamptz)
-         WHERE id = $1`,
+         WHERE id = $1 AND user_id = :user`,
         [input.conversationId, createdAt],
       );
       return {
@@ -926,7 +1012,7 @@ export class PgStore implements Store {
     ): Promise<MessageRecord[]> => {
       const res = await this.query<DbRow>(
         `SELECT * FROM messages
-         WHERE conversation_id = $1
+         WHERE conversation_id = $1 AND user_id = :user
          ORDER BY created_at ASC`,
         [conversationId],
       );
@@ -936,7 +1022,7 @@ export class PgStore implements Store {
     listByTask: async (taskId: string): Promise<MessageRecord[]> => {
       const res = await this.query<DbRow>(
         `SELECT * FROM messages
-         WHERE task_id = $1
+         WHERE task_id = $1 AND user_id = :user
          ORDER BY created_at ASC`,
         [taskId],
       );
@@ -954,10 +1040,10 @@ export class PgStore implements Store {
 
       const res = await this.query<DbRow>(
         `INSERT INTO tasks (
-           id, conversation_id, goal, mode, channel, status, checkpoint_json, scope, created_at, updated_at
+           user_id, id, conversation_id, goal, mode, channel, status, checkpoint_json, scope, created_at, updated_at
          )
          VALUES (
-           COALESCE($1::uuid, gen_random_uuid()),
+           :user, COALESCE($1::uuid, gen_random_uuid()),
            $2, $3, $4, $5, $6, $7::jsonb, $9, $8::timestamptz, $8::timestamptz
          )
          RETURNING *`,
@@ -978,7 +1064,7 @@ export class PgStore implements Store {
 
     get: async (id: string): Promise<TaskRecord | null> => {
       const res = await this.query<DbRow>(
-        `SELECT * FROM tasks WHERE id = $1`,
+        `SELECT * FROM tasks WHERE id = $1 AND user_id = :user`,
         [id],
       );
       return res.rows[0] ? mapTask(res.rows[0]) : null;
@@ -987,7 +1073,7 @@ export class PgStore implements Store {
     getActive: async (): Promise<TaskRecord | null> => {
       const res = await this.query<DbRow>(
         `SELECT * FROM tasks
-         WHERE status IN ${ACTIVE_TASK_STATUSES_SQL}
+         WHERE status IN ${ACTIVE_TASK_STATUSES_SQL} AND user_id = :user
          ORDER BY updated_at DESC
          LIMIT 1`,
       );
@@ -997,7 +1083,7 @@ export class PgStore implements Store {
     getNextQueued: async (): Promise<TaskRecord | null> => {
       const res = await this.query<DbRow>(
         `SELECT * FROM tasks
-         WHERE status = 'queued'
+         WHERE status = 'queued' AND user_id = :user
          ORDER BY created_at ASC
          LIMIT 1`,
       );
@@ -1007,7 +1093,7 @@ export class PgStore implements Store {
     listRecoverable: async (): Promise<TaskRecord[]> => {
       const res = await this.query<DbRow>(
         `SELECT * FROM tasks
-         WHERE status IN ${RECOVERABLE_TASK_STATUSES_SQL}
+         WHERE status IN ${RECOVERABLE_TASK_STATUSES_SQL} AND user_id = :user
          ORDER BY created_at ASC`,
       );
       return res.rows.map(mapTask);
@@ -1016,7 +1102,7 @@ export class PgStore implements Store {
     listByConversation: async (conversationId: string): Promise<TaskRecord[]> => {
       const res = await this.query<DbRow>(
         `SELECT * FROM tasks
-         WHERE conversation_id = $1
+         WHERE conversation_id = $1 AND user_id = :user
          ORDER BY created_at ASC`,
         [conversationId],
       );
@@ -1064,7 +1150,7 @@ export class PgStore implements Store {
              ELSE checkpoint_json
            END,
            updated_at = now()
-         WHERE id = $1
+         WHERE id = $1 AND user_id = :user
          RETURNING *`,
         [
           id,
@@ -1087,7 +1173,7 @@ export class PgStore implements Store {
       scope: TaskScope,
     ): Promise<TaskRecord | null> => {
       const res = await this.query<DbRow>(
-        `UPDATE tasks SET scope = $2, updated_at = now() WHERE id = $1 RETURNING *`,
+        `UPDATE tasks SET scope = $2, updated_at = now() WHERE id = $1 AND user_id = :user RETURNING *`,
         [taskId, scope],
       );
       return res.rows[0] ? mapTask(res.rows[0]) : null;
@@ -1106,7 +1192,7 @@ export class PgStore implements Store {
              ELSE '{}'::jsonb
            END,
            updated_at = now()
-         WHERE id = $1
+         WHERE id = $1 AND user_id = :user
          RETURNING *`,
         [id, JSON.stringify(checkpoint)],
       );
@@ -1120,7 +1206,7 @@ export class PgStore implements Store {
       const res = await this.query<DbRow>(
         `UPDATE tasks
          SET pending_question = $2, updated_at = now()
-         WHERE id = $1
+         WHERE id = $1 AND user_id = :user
          RETURNING *`,
         [id, question],
       );
@@ -1137,7 +1223,7 @@ export class PgStore implements Store {
            turn_count = turn_count + 1,
            consecutive_failed_turns = GREATEST(0, consecutive_failed_turns + $2),
            updated_at = now()
-         WHERE id = $1
+         WHERE id = $1 AND user_id = :user
          RETURNING *`,
         [id, failedDelta],
       );
@@ -1154,7 +1240,7 @@ export class PgStore implements Store {
       const res = await this.query<DbRow>(
         `UPDATE tasks
          SET status = $2, summary = $3, finished_at = $4, updated_at = $4
-         WHERE id = $1
+         WHERE id = $1 AND user_id = :user
          RETURNING *`,
         [id, status, summary, ts],
       );
@@ -1176,11 +1262,11 @@ export class PgStore implements Store {
 
       const res = await this.query<DbRow>(
         `INSERT INTO llm_calls (
-           id, task_id, turn, purpose, model, request_json, response_json,
+           user_id, id, task_id, turn, purpose, model, request_json, response_json,
            input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, duration_ms
          )
          VALUES (
-           COALESCE($1::uuid, gen_random_uuid()),
+           :user, COALESCE($1::uuid, gen_random_uuid()),
            $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9, $10, $11, $12
          )
          RETURNING *`,
@@ -1205,7 +1291,7 @@ export class PgStore implements Store {
     listByTask: async (taskId: string): Promise<LlmCallRecord[]> => {
       const res = await this.query<DbRow>(
         `SELECT * FROM llm_calls
-         WHERE task_id = $1
+         WHERE task_id = $1 AND user_id = :user
          ORDER BY turn ASC, created_at ASC`,
         [taskId],
       );
@@ -1223,11 +1309,11 @@ export class PgStore implements Store {
 
       const res = await this.query<DbRow>(
         `INSERT INTO tool_calls (
-           id, task_id, turn, tool_name, args_json, result_json, status, screenshot_path, duration_ms,
+           user_id, id, task_id, turn, tool_name, args_json, result_json, status, screenshot_path, duration_ms,
            parent_tool_call_id
          )
          VALUES (
-           COALESCE($1::uuid, gen_random_uuid()),
+           :user, COALESCE($1::uuid, gen_random_uuid()),
            $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8, $9, $10
          )
          RETURNING *`,
@@ -1249,7 +1335,7 @@ export class PgStore implements Store {
 
     get: async (id: string): Promise<ToolCallRecord | null> => {
       const res = await this.query<DbRow>(
-        `SELECT * FROM tool_calls WHERE id = $1`,
+        `SELECT * FROM tool_calls WHERE id = $1 AND user_id = :user`,
         [id],
       );
       return res.rows[0] ? mapToolCall(res.rows[0]) : null;
@@ -1258,7 +1344,7 @@ export class PgStore implements Store {
     listByTask: async (taskId: string): Promise<ToolCallRecord[]> => {
       const res = await this.query<DbRow>(
         `SELECT * FROM tool_calls
-         WHERE task_id = $1
+         WHERE task_id = $1 AND user_id = :user
          ORDER BY turn ASC, created_at ASC`,
         [taskId],
       );
@@ -1271,7 +1357,7 @@ export class PgStore implements Store {
     ): Promise<ToolCallRecord[]> => {
       const res = await this.query<DbRow>(
         `SELECT * FROM tool_calls
-         WHERE task_id = $1 AND turn = $2
+         WHERE task_id = $1 AND turn = $2 AND user_id = :user
          ORDER BY created_at ASC`,
         [taskId, turn],
       );
@@ -1288,10 +1374,10 @@ export class PgStore implements Store {
 
       const res = await this.query<DbRow>(
         `INSERT INTO approvals (
-           id, task_id, level, status, site, action_label, summary, step_json, token_hash, expires_at, facts_json
+           user_id, id, task_id, level, status, site, action_label, summary, step_json, token_hash, expires_at, facts_json
          )
          VALUES (
-           COALESCE($1::uuid, gen_random_uuid()),
+           :user, COALESCE($1::uuid, gen_random_uuid()),
            $2, $3, 'pending', $4, $5, $6, $7::jsonb, $8, $9::timestamptz, $10::jsonb
          )
          RETURNING *`,
@@ -1313,7 +1399,7 @@ export class PgStore implements Store {
 
     get: async (id: string): Promise<ApprovalRecord | null> => {
       const res = await this.query<DbRow>(
-        `SELECT * FROM approvals WHERE id = $1`,
+        `SELECT * FROM approvals WHERE id = $1 AND user_id = :user`,
         [id],
       );
       return res.rows[0] ? mapApproval(res.rows[0]) : null;
@@ -1323,7 +1409,7 @@ export class PgStore implements Store {
       tokenHash: string,
     ): Promise<ApprovalRecord | null> => {
       const res = await this.query<DbRow>(
-        `SELECT * FROM approvals WHERE token_hash = $1`,
+        `SELECT * FROM approvals WHERE token_hash = $1 AND user_id = :user`,
         [tokenHash],
       );
       return res.rows[0] ? mapApproval(res.rows[0]) : null;
@@ -1334,7 +1420,7 @@ export class PgStore implements Store {
     ): Promise<ApprovalRecord | null> => {
       const res = await this.query<DbRow>(
         `SELECT * FROM approvals
-         WHERE task_id = $1 AND status = 'pending'
+         WHERE task_id = $1 AND status = 'pending' AND user_id = :user
          ORDER BY created_at DESC
          LIMIT 1`,
         [taskId],
@@ -1345,7 +1431,7 @@ export class PgStore implements Store {
     listPending: async (): Promise<ApprovalRecord[]> => {
       const res = await this.query<DbRow>(
         `SELECT * FROM approvals
-         WHERE status = 'pending'
+         WHERE status = 'pending' AND user_id = :user
          ORDER BY created_at ASC`,
       );
       return res.rows.map(mapApproval);
@@ -1367,7 +1453,7 @@ export class PgStore implements Store {
              WHEN status = 'pending' AND failed_attempts + 1 >= $2 THEN now()
              ELSE resolved_at
            END
-         WHERE id = $1
+         WHERE id = $1 AND user_id = :user
          RETURNING *`,
         [id, maxAttempts],
       );
@@ -1378,7 +1464,7 @@ export class PgStore implements Store {
       const res = await this.query<DbRow>(
         `UPDATE approvals
          SET status = 'approved', resolved_at = now()
-         WHERE id = $1 AND status = 'pending'
+         WHERE id = $1 AND status = 'pending' AND user_id = :user
          RETURNING *`,
         [id],
       );
@@ -1392,7 +1478,7 @@ export class PgStore implements Store {
       const res = await this.query<DbRow>(
         `UPDATE approvals
          SET status = $2, resolved_at = now()
-         WHERE id = $1 AND status = 'pending'
+         WHERE id = $1 AND status = 'pending' AND user_id = :user
          RETURNING *`,
         [id, status],
       );
@@ -1403,7 +1489,7 @@ export class PgStore implements Store {
       const res = await this.query<DbRow>(
         `UPDATE approvals
          SET status = 'used', used_at = now()
-         WHERE id = $1 AND status = 'approved' AND expires_at > now()
+         WHERE id = $1 AND status = 'approved' AND expires_at > now() AND user_id = :user
          RETURNING *`,
         [id],
       );
@@ -1415,10 +1501,10 @@ export class PgStore implements Store {
     create: async (input: CreateHandoffInput): Promise<HandoffRecord> => {
       const res = await this.query<DbRow>(
         `INSERT INTO handoffs (
-           id, task_id, reason, url, token_hash, status, expires_at
+           user_id, id, task_id, reason, url, token_hash, status, expires_at
          )
          VALUES (
-           COALESCE($1::uuid, gen_random_uuid()),
+           :user, COALESCE($1::uuid, gen_random_uuid()),
            $2, $3, $4, $5, 'pending', $6::timestamptz
          )
          RETURNING *`,
@@ -1436,7 +1522,7 @@ export class PgStore implements Store {
 
     get: async (id: string): Promise<HandoffRecord | null> => {
       const res = await this.query<DbRow>(
-        `SELECT * FROM handoffs WHERE id = $1`,
+        `SELECT * FROM handoffs WHERE id = $1 AND user_id = :user`,
         [id],
       );
       return res.rows[0] ? mapHandoff(res.rows[0]) : null;
@@ -1446,7 +1532,7 @@ export class PgStore implements Store {
       tokenHash: string,
     ): Promise<HandoffRecord | null> => {
       const res = await this.query<DbRow>(
-        `SELECT * FROM handoffs WHERE token_hash = $1`,
+        `SELECT * FROM handoffs WHERE token_hash = $1 AND user_id = :user`,
         [tokenHash],
       );
       return res.rows[0] ? mapHandoff(res.rows[0]) : null;
@@ -1457,7 +1543,7 @@ export class PgStore implements Store {
     ): Promise<HandoffRecord | null> => {
       const res = await this.query<DbRow>(
         `SELECT * FROM handoffs
-         WHERE task_id = $1 AND status = 'pending'
+         WHERE task_id = $1 AND status = 'pending' AND user_id = :user
          ORDER BY created_at DESC
          LIMIT 1`,
         [taskId],
@@ -1468,7 +1554,7 @@ export class PgStore implements Store {
     listPending: async (): Promise<HandoffRecord[]> => {
       const res = await this.query<DbRow>(
         `SELECT * FROM handoffs
-         WHERE status = 'pending'
+         WHERE status = 'pending' AND user_id = :user
          ORDER BY created_at ASC`,
       );
       return res.rows.map(mapHandoff);
@@ -1481,7 +1567,7 @@ export class PgStore implements Store {
       const res = await this.query<DbRow>(
         `UPDATE handoffs
          SET status = $2, resolved_at = now()
-         WHERE id = $1 AND status = 'pending'
+         WHERE id = $1 AND status = 'pending' AND user_id = :user
          RETURNING *`,
         [id, status],
       );
@@ -1498,14 +1584,15 @@ export class PgStore implements Store {
 
       const res = await this.query<DbRow>(
         `INSERT INTO calls (
-           vapi_call_id, conversation_id, task_id, direction, control_url, started_at
+           user_id, vapi_call_id, conversation_id, task_id, direction, control_url, started_at
          )
-         VALUES ($1, $2, $3, $4, $5, $6::timestamptz)
+         VALUES (:user, $1, $2, $3, $4, $5, $6::timestamptz)
          ON CONFLICT (vapi_call_id) DO UPDATE SET
            conversation_id = CASE WHEN $7::boolean THEN $2 ELSE calls.conversation_id END,
            task_id = CASE WHEN $8::boolean THEN $3 ELSE calls.task_id END,
            direction = EXCLUDED.direction,
            control_url = CASE WHEN $9::boolean THEN $5 ELSE calls.control_url END
+         WHERE calls.user_id = :user
          RETURNING *`,
         [
           input.vapiCallId,
@@ -1519,12 +1606,13 @@ export class PgStore implements Store {
           hasControl,
         ],
       );
+      if (!res.rows[0]) throw new Error(`Call ${input.vapiCallId} belongs to another user.`);
       return mapCall(res.rows[0], input.status);
     },
 
     getByVapiCallId: async (vapiCallId: string): Promise<CallRecord | null> => {
       const res = await this.query<DbRow>(
-        `SELECT * FROM calls WHERE vapi_call_id = $1`,
+        `SELECT * FROM calls WHERE vapi_call_id = $1 AND user_id = :user`,
         [vapiCallId],
       );
       return res.rows[0] ? mapCall(res.rows[0]) : null;
@@ -1533,7 +1621,7 @@ export class PgStore implements Store {
     listByConversation: async (conversationId: string): Promise<CallRecord[]> => {
       const res = await this.query<DbRow>(
         `SELECT * FROM calls
-         WHERE conversation_id = $1
+         WHERE conversation_id = $1 AND user_id = :user
          ORDER BY started_at ASC`,
         [conversationId],
       );
@@ -1549,7 +1637,7 @@ export class PgStore implements Store {
       const res = await this.query<DbRow>(
         `UPDATE calls
          SET ended_at = $2::timestamptz, ended_reason = $3, transcript = $4
-         WHERE vapi_call_id = $1
+         WHERE vapi_call_id = $1 AND user_id = :user
          RETURNING *`,
         [vapiCallId, toIso(endedAt), endedReason, transcript],
       );
@@ -1562,10 +1650,10 @@ export class PgStore implements Store {
       const nextAttemptAt = toIsoParam(input.nextAttemptAt, new Date())!;
       const res = await this.query<DbRow>(
         `INSERT INTO outbox (
-           id, task_id, conversation_id, channel, kind, payload_json, status, max_attempts, next_attempt_at
+           user_id, id, task_id, conversation_id, channel, kind, payload_json, status, max_attempts, next_attempt_at
          )
          VALUES (
-           COALESCE($1::uuid, gen_random_uuid()),
+           :user, COALESCE($1::uuid, gen_random_uuid()),
            $2, $3, $4, $5, $6::jsonb, 'pending', $7, $8::timestamptz
          )
          RETURNING *`,
@@ -1588,7 +1676,7 @@ export class PgStore implements Store {
       const res = await this.query<DbRow>(
         `SELECT *
          FROM outbox
-         WHERE status = 'pending' AND next_attempt_at <= $1::timestamptz
+         WHERE status = 'pending' AND next_attempt_at <= $1::timestamptz AND user_id = :user
          ORDER BY created_at ASC
          LIMIT $2
          FOR UPDATE SKIP LOCKED`,
@@ -1605,7 +1693,7 @@ export class PgStore implements Store {
       const res = await this.query<DbRow>(
         `UPDATE outbox
          SET status = 'sent', sent_at = $2::timestamptz
-         WHERE id = $1
+         WHERE id = $1 AND user_id = :user
          RETURNING *`,
         [id, ts],
       );
@@ -1628,7 +1716,7 @@ export class PgStore implements Store {
              WHEN $4::boolean OR attempts + 1 >= max_attempts THEN 'failed'
              ELSE status
            END
-         WHERE id = $1
+         WHERE id = $1 AND user_id = :user
          RETURNING *`,
         [id, toIso(nextAttemptAt), lastError, failed],
       );
@@ -1638,7 +1726,7 @@ export class PgStore implements Store {
     listByTask: async (taskId: string): Promise<OutboxRecord[]> => {
       const res = await this.query<DbRow>(
         `SELECT * FROM outbox
-         WHERE task_id = $1
+         WHERE task_id = $1 AND user_id = :user
          ORDER BY created_at ASC`,
         [taskId],
       );
@@ -1666,12 +1754,12 @@ export class PgStore implements Store {
 
       const res = await this.query<DbRow>(
         `INSERT INTO episodes (
-           id, kind, conversation_id, task_id, channel, goal, sites_json,
+           user_id, id, kind, conversation_id, task_id, channel, goal, sites_json,
            status, turns, duration_ms, what_worked, what_failed, summary,
            message_ids_json, owner_grade
          )
          VALUES (
-           COALESCE($1::uuid, gen_random_uuid()),
+           :user, COALESCE($1::uuid, gen_random_uuid()),
            $2, $3, $4, $5, $6, $7::jsonb,
            $8, $9, $10, $11, $12, $13,
            $14::jsonb, $15
@@ -1700,7 +1788,7 @@ export class PgStore implements Store {
 
     get: async (id: string): Promise<EpisodeRecord | null> => {
       const res = await this.query<DbRow>(
-        `SELECT * FROM episodes WHERE id = $1`,
+        `SELECT * FROM episodes WHERE id = $1 AND user_id = :user`,
         [id],
       );
       return res.rows[0] ? mapEpisode(res.rows[0]) : null;
@@ -1715,7 +1803,7 @@ export class PgStore implements Store {
       if (trimmed.length === 0) {
         const res = await this.query<DbRow>(
           `SELECT * FROM episodes
-           WHERE ($1::text IS NULL OR kind = $1)
+           WHERE ($1::text IS NULL OR kind = $1) AND user_id = :user
            ORDER BY created_at DESC
            LIMIT $2`,
           [kind ?? null, limit],
@@ -1727,7 +1815,7 @@ export class PgStore implements Store {
         `SELECT *,
            ts_rank(search_tsv, plainto_tsquery('english', $1)) AS rank
          FROM episodes
-         WHERE ($2::text IS NULL OR kind = $2)
+         WHERE ($2::text IS NULL OR kind = $2) AND user_id = :user
            AND (
              search_tsv @@ plainto_tsquery('english', $1)
              OR goal ILIKE '%' || $1 || '%'
@@ -1746,6 +1834,7 @@ export class PgStore implements Store {
     listRecent: async (limit: number): Promise<EpisodeRecord[]> => {
       const res = await this.query<DbRow>(
         `SELECT * FROM episodes
+         WHERE user_id = :user
          ORDER BY created_at DESC
          LIMIT $1`,
         [limit],
@@ -1760,7 +1849,7 @@ export class PgStore implements Store {
       const res = await this.query<DbRow>(
         `UPDATE episodes
          SET owner_grade = $2
-         WHERE id = $1
+         WHERE id = $1 AND user_id = :user
          RETURNING *`,
         [id, feedback],
       );
@@ -1774,10 +1863,10 @@ export class PgStore implements Store {
         const pgTx = tx as PgStore;
         const entryRes = await pgTx.query<DbRow>(
           `INSERT INTO knowledge_entries (
-             entry_type, site, page_types_json, phases_json,
+             user_id, entry_type, site, page_types_json, phases_json,
              required_tags_json, boost_tags_json, text, confidence
            )
-           VALUES ($1, $2, $3::jsonb, $4::jsonb, $5::jsonb, $6::jsonb, $7, $8)
+           VALUES (:user, $1, $2, $3::jsonb, $4::jsonb, $5::jsonb, $6::jsonb, $7, $8)
            RETURNING *`,
           [
             input.type,
@@ -1794,10 +1883,10 @@ export class PgStore implements Store {
 
         await pgTx.query(
           `INSERT INTO knowledge_history (
-             entry_id, task_id, action, previous_text, new_text,
+             user_id, entry_id, task_id, action, previous_text, new_text,
              previous_confidence, new_confidence, reason, proposed_by
            )
-           VALUES ($1, $2, 'create', NULL, $3, NULL, $4, $5, $6)`,
+           VALUES (:user, $1, $2, 'create', NULL, $3, NULL, $4, $5, $6)`,
           [
             entry.id,
             input.taskId ?? null,
@@ -1822,7 +1911,7 @@ export class PgStore implements Store {
       return this.transaction(async (tx) => {
         const pgTx = tx as PgStore;
         const existingRes = await pgTx.query<DbRow>(
-          `SELECT * FROM knowledge_entries WHERE id = $1 FOR UPDATE`,
+          `SELECT * FROM knowledge_entries WHERE id = $1 AND user_id = :user FOR UPDATE`,
           [id],
         );
         if (existingRes.rows.length === 0) {
@@ -1851,7 +1940,7 @@ export class PgStore implements Store {
              confidence = $8,
              active = $9,
              updated_at = now()
-           WHERE id = $1
+           WHERE id = $1 AND user_id = :user
            RETURNING *`,
           [
             id,
@@ -1871,10 +1960,10 @@ export class PgStore implements Store {
 
         await pgTx.query(
           `INSERT INTO knowledge_history (
-             entry_id, task_id, action, previous_text, new_text,
+             user_id, entry_id, task_id, action, previous_text, new_text,
              previous_confidence, new_confidence, reason, proposed_by
            )
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+           VALUES (:user, $1, $2, $3, $4, $5, $6, $7, $8, $9)`,
           [
             id,
             taskId ?? null,
@@ -1894,7 +1983,7 @@ export class PgStore implements Store {
 
     get: async (id: string): Promise<KnowledgeEntry | null> => {
       const res = await this.query<DbRow>(
-        `SELECT * FROM knowledge_entries WHERE id = $1`,
+        `SELECT * FROM knowledge_entries WHERE id = $1 AND user_id = :user`,
         [id],
       );
       return res.rows[0] ? mapKnowledgeEntry(res.rows[0]) : null;
@@ -1902,7 +1991,7 @@ export class PgStore implements Store {
 
     listActive: async (): Promise<KnowledgeEntry[]> => {
       const res = await this.query<DbRow>(
-        `SELECT * FROM knowledge_entries WHERE active = true ORDER BY created_at ASC`,
+        `SELECT * FROM knowledge_entries WHERE active = true AND user_id = :user ORDER BY created_at ASC`,
       );
       return res.rows.map(mapKnowledgeEntry);
     },
@@ -1926,7 +2015,7 @@ export class PgStore implements Store {
            confidence = LEAST(1.0, GREATEST(0.0, confidence + $6)),
            last_used_at = CASE WHEN $7::boolean THEN $8::timestamptz ELSE last_used_at END,
            updated_at = now()
-         WHERE id = $1
+         WHERE id = $1 AND user_id = :user
          RETURNING *`,
         [
           id,
@@ -1945,7 +2034,7 @@ export class PgStore implements Store {
     getHistory: async (entryId: string): Promise<KnowledgeHistoryRecord[]> => {
       const res = await this.query<DbRow>(
         `SELECT * FROM knowledge_history
-         WHERE entry_id = $1
+         WHERE entry_id = $1 AND user_id = :user
          ORDER BY created_at ASC`,
         [entryId],
       );
@@ -1959,7 +2048,7 @@ export class PgStore implements Store {
       return this.transaction(async (tx) => {
         const pgTx = tx as PgStore;
         const histRes = await pgTx.query<DbRow>(
-          `SELECT * FROM knowledge_history WHERE id = $1`,
+          `SELECT * FROM knowledge_history WHERE id = $1 AND user_id = :user`,
           [historyId],
         );
         if (histRes.rows.length === 0) {
@@ -1968,7 +2057,7 @@ export class PgStore implements Store {
         const history = mapKnowledgeHistory(histRes.rows[0]);
 
         const entryRes = await pgTx.query<DbRow>(
-          `SELECT * FROM knowledge_entries WHERE id = $1 FOR UPDATE`,
+          `SELECT * FROM knowledge_entries WHERE id = $1 AND user_id = :user FOR UPDATE`,
           [history.entryId],
         );
         if (entryRes.rows.length === 0) {
@@ -2021,7 +2110,7 @@ export class PgStore implements Store {
                confidence = $9,
                active = $10,
                updated_at = now()
-             WHERE id = $1
+             WHERE id = $1 AND user_id = :user
              RETURNING *`,
             [
               prevEntry.id,
@@ -2040,7 +2129,7 @@ export class PgStore implements Store {
           updatedRes = await pgTx.query<DbRow>(
             `UPDATE knowledge_entries
              SET active = false, updated_at = now()
-             WHERE id = $1
+             WHERE id = $1 AND user_id = :user
              RETURNING *`,
             [prevEntry.id],
           );
@@ -2049,10 +2138,10 @@ export class PgStore implements Store {
         const rolledBackEntry = mapKnowledgeEntry(updatedRes.rows[0]);
         await pgTx.query(
           `INSERT INTO knowledge_history (
-             entry_id, task_id, action, previous_text, new_text,
+             user_id, entry_id, task_id, action, previous_text, new_text,
              previous_confidence, new_confidence, reason, proposed_by
            )
-           VALUES ($1, $2, 'rollback', $3, $4, $5, $6, $7, 'system')`,
+           VALUES (:user, $1, $2, 'rollback', $3, $4, $5, $6, $7, 'system')`,
           [
             prevEntry.id,
             history.taskId,
@@ -2078,9 +2167,9 @@ export class PgStore implements Store {
 
       const res = await this.query<DbRow>(
         `INSERT INTO skills (
-           name, site, goal_pattern, page_types_json, parameters_json, steps_json, confidence
+           user_id, name, site, goal_pattern, page_types_json, parameters_json, steps_json, confidence
          )
-         VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6::jsonb, $7)
+         VALUES (:user, $1, $2, $3, $4::jsonb, $5::jsonb, $6::jsonb, $7)
          RETURNING *`,
         [
           input.name,
@@ -2097,7 +2186,7 @@ export class PgStore implements Store {
 
     get: async (id: string): Promise<SkillRecord | null> => {
       const res = await this.query<DbRow>(
-        `SELECT * FROM skills WHERE id = $1`,
+        `SELECT * FROM skills WHERE id = $1 AND user_id = :user`,
         [id],
       );
       return res.rows[0] ? mapSkill(res.rows[0]) : null;
@@ -2105,7 +2194,7 @@ export class PgStore implements Store {
 
     listActive: async (): Promise<SkillRecord[]> => {
       const res = await this.query<DbRow>(
-        `SELECT * FROM skills WHERE active = true ORDER BY created_at ASC`,
+        `SELECT * FROM skills WHERE active = true AND user_id = :user ORDER BY created_at ASC`,
       );
       return res.rows.map(mapSkill);
     },
@@ -2115,7 +2204,7 @@ export class PgStore implements Store {
       if (trimmed.length === 0) {
         const res = await this.query<DbRow>(
           `SELECT * FROM skills
-           WHERE active = true
+           WHERE active = true AND user_id = :user
              AND ($1::text IS NULL OR LOWER(site) = LOWER($1))
            ORDER BY confidence DESC, updated_at DESC`,
           [site ?? null],
@@ -2127,7 +2216,7 @@ export class PgStore implements Store {
         `SELECT *,
            ts_rank(search_tsv, plainto_tsquery('english', $1)) AS rank
          FROM skills
-         WHERE active = true
+         WHERE active = true AND user_id = :user
            AND ($2::text IS NULL OR LOWER(site) = LOWER($2))
            AND (
              search_tsv @@ plainto_tsquery('english', $1)
@@ -2163,7 +2252,7 @@ export class PgStore implements Store {
            confidence = LEAST(1.0, GREATEST(0.0, confidence + $5)),
            last_used_at = CASE WHEN $6::boolean THEN $7::timestamptz ELSE last_used_at END,
            updated_at = now()
-         WHERE id = $1
+         WHERE id = $1 AND user_id = :user
          RETURNING *`,
         [
           id,
@@ -2186,9 +2275,9 @@ export class PgStore implements Store {
       source: string,
     ): Promise<PersonaFact> => {
       const res = await this.query<DbRow>(
-        `INSERT INTO persona_facts (fact_key, fact_value, source)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (fact_key) DO UPDATE SET
+        `INSERT INTO persona_facts (user_id, fact_key, fact_value, source)
+         VALUES (:user, $1, $2, $3)
+         ON CONFLICT (user_id, fact_key) DO UPDATE SET
            fact_value = EXCLUDED.fact_value,
            source = EXCLUDED.source,
            updated_at = now()
@@ -2200,14 +2289,14 @@ export class PgStore implements Store {
 
     listFacts: async (): Promise<PersonaFact[]> => {
       const res = await this.query<DbRow>(
-        `SELECT * FROM persona_facts ORDER BY fact_key ASC`,
+        `SELECT * FROM persona_facts WHERE user_id = :user ORDER BY fact_key ASC`,
       );
       return res.rows.map(mapPersonaFact);
     },
 
     deleteFact: async (key: string): Promise<boolean> => {
       const res = await this.query(
-        `DELETE FROM persona_facts WHERE fact_key = $1`,
+        `DELETE FROM persona_facts WHERE fact_key = $1 AND user_id = :user`,
         [key],
       );
       return (res.rowCount ?? 0) > 0;
@@ -2220,10 +2309,11 @@ export class PgStore implements Store {
       const res = await this.query<DbRow>(
         `WITH new_id AS (SELECT gen_random_uuid() AS id)
          INSERT INTO persona_preferences (
-           id, key, description, site, evidence_task_ids_json,
+           user_id, id, key, description, site, evidence_task_ids_json,
            confirmations, confidence, contradiction_history_json, last_seen_at
          )
          SELECT
+           :user,
            new_id.id,
            $1 || ':' || new_id.id::text,
            $2,
@@ -2270,7 +2360,7 @@ export class PgStore implements Store {
            last_seen_at = CASE WHEN $10::boolean THEN $11::timestamptz ELSE last_seen_at END,
            active = CASE WHEN $12::boolean THEN $13 ELSE active END,
            updated_at = now()
-         WHERE id = $1
+         WHERE id = $1 AND user_id = :user
          RETURNING *`,
         [
           id,
@@ -2293,14 +2383,14 @@ export class PgStore implements Store {
 
     listPreferences: async (): Promise<PersonaPreference[]> => {
       const res = await this.query<DbRow>(
-        `SELECT * FROM persona_preferences ORDER BY created_at ASC`,
+        `SELECT * FROM persona_preferences WHERE user_id = :user ORDER BY created_at ASC`,
       );
       return res.rows.map(mapPersonaPreference);
     },
 
     deletePreference: async (id: string): Promise<boolean> => {
       const res = await this.query(
-        `DELETE FROM persona_preferences WHERE id = $1`,
+        `DELETE FROM persona_preferences WHERE id = $1 AND user_id = :user`,
         [id],
       );
       return (res.rowCount ?? 0) > 0;
@@ -2318,9 +2408,9 @@ export class PgStore implements Store {
 
       const res = await this.query<DbRow>(
         `INSERT INTO retrieval_logs (
-           task_id, turn, query_text, signature_json, top_candidates_json, packed_ids, tokens_used
+           user_id, task_id, turn, query_text, signature_json, top_candidates_json, packed_ids, tokens_used
          )
-         VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6::jsonb, $7)
+         VALUES (:user, $1, $2, $3, $4::jsonb, $5::jsonb, $6::jsonb, $7)
          RETURNING *`,
         [
           input.taskId,
@@ -2338,7 +2428,7 @@ export class PgStore implements Store {
     listByTask: async (taskId: string): Promise<RetrievalLogRecord[]> => {
       const res = await this.query<DbRow>(
         `SELECT * FROM retrieval_logs
-         WHERE task_id = $1
+         WHERE task_id = $1 AND user_id = :user
          ORDER BY turn ASC, created_at ASC`,
         [taskId],
       );
@@ -2348,28 +2438,28 @@ export class PgStore implements Store {
 
   authSecrets: Store["authSecrets"] = {
     get: async (): Promise<AuthSecretRecord | null> => {
-      const res = await this.query<DbRow>(`SELECT * FROM users WHERE role = 'owner'`);
+      const res = await this.query<DbRow>(`SELECT * FROM users WHERE id = :user`);
       return res.rows[0] ? mapAuthSecrets(res.rows[0]) : null;
     },
 
     upsertPasscode: async (hash: string): Promise<AuthSecretRecord> => {
       const res = await this.query<DbRow>(
         `UPDATE users SET approval_passcode_hash = $1, updated_at = now()
-         WHERE role = 'owner'
+         WHERE id = :user
          RETURNING *`,
         [hash],
       );
-      return mapAuthSecrets(res.rows[0]);
+      return mapAuthSecrets(userRow(res));
     },
 
     upsertTotp: async (encryptedSecret: string): Promise<AuthSecretRecord> => {
       const res = await this.query<DbRow>(
         `UPDATE users SET totp_secret_enc = $1, updated_at = now()
-         WHERE role = 'owner'
+         WHERE id = :user
          RETURNING *`,
         [encryptedSecret],
       );
-      return mapAuthSecrets(res.rows[0]);
+      return mapAuthSecrets(userRow(res));
     },
 
     setFallbackCode: async (
@@ -2379,18 +2469,18 @@ export class PgStore implements Store {
       const res = await this.query<DbRow>(
         `UPDATE users
          SET email_fallback_hash = $1, email_fallback_expires_at = $2::timestamptz, updated_at = now()
-         WHERE role = 'owner'
+         WHERE id = :user
          RETURNING *`,
         [hash, toIso(expiresAt)],
       );
-      return mapAuthSecrets(res.rows[0]);
+      return mapAuthSecrets(userRow(res));
     },
 
     clearFallbackCode: async (): Promise<void> => {
       await this.query(
         `UPDATE users
          SET email_fallback_hash = NULL, email_fallback_expires_at = NULL, updated_at = now()
-         WHERE role = 'owner'`,
+         WHERE id = :user`,
       );
     },
   };

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { WriteTelemetryInput } from "../src/model/store/Store";
+import type { UserId } from "../src/model/accounts";
 import type { SpanRecord } from "../src/model/telemetry";
 import { NOOP_TELEMETRY } from "../src/monitor/Telemetry";
 import { MetricBuffer } from "../src/monitor/metrics";
@@ -51,6 +52,19 @@ function harness(opts: { sinkThrows?: boolean } = {}) {
 }
 
 describe("tracer", () => {
+  it("records a user's trace as theirs, with the channel span that routed to it, and other work as nobody's", async () => {
+    const h = harness();
+    const mia = "00000000-0000-4000-8000-00000000a11a" as UserId;
+    await h.tracer.span({ kind: "channel.in", name: "tap" }, async () => {
+      await h.tracer.forUser(mia).span({ kind: "channel.in", name: "routed" }, async () => {
+        await h.tracer.span({ kind: "tool", name: "inner" }, async () => undefined);
+      });
+    });
+    await h.tracer.forUser(mia).trace({ traceId: "task-9", name: "Task" }, async () => undefined);
+    await h.tracer.span({ kind: "channel.out", name: "poll" }, async () => undefined);
+    expect(Object.fromEntries(h.spans.map((s) => [s.name, s.userId]))).toEqual({ inner: mia, routed: mia, tap: mia, Task: mia, poll: null });
+  });
+
   it("nests spans under the trace root and stamps the root with the code version", async () => {
     const h = harness();
     h.at(0);
@@ -287,6 +301,7 @@ function pending(i: number, payload: PendingSpan["payload"] = null): PendingSpan
     span: {
       spanId: `s${i}`,
       traceId: "t",
+      userId: null,
       parentSpanId: null,
       kind: "engine",
       layer: "tools",

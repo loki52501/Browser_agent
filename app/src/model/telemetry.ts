@@ -3,7 +3,7 @@
  * (its id is the task id; a message that starts no task gets its own id). A span is one timed
  * piece of work with a parent. Field names follow OpenTelemetry where one exists.
  */
-import type { Channel } from "./types";
+import type { Channel, UserId } from "./types";
 
 /** The CATS layer a span's own time is charged to. `owner` = waiting for the owner; `runner` = glue. */
 export type SpanLayer = "channel" | "ai" | "tools" | "store" | "owner" | "runner";
@@ -69,6 +69,8 @@ export type SpanRef =
 export interface SpanRecord {
   spanId: string;
   traceId: string;
+  /** Whose work the span is part of; null for the app's own (an outbox poll, a startup check). */
+  userId: UserId | null;
   parentSpanId: string | null;
   kind: SpanKind;
   layer: SpanLayer;
@@ -111,6 +113,7 @@ export type LayerTimes = Record<SpanLayer, number>;
 /** One row per trace, written when the task ends (and rewritten if it resumes). */
 export interface TraceSummary {
   traceId: string;
+  userId: UserId | null;
   taskId: string | null;
   channel: Channel | null;
   goal: string;

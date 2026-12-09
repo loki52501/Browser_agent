@@ -28,7 +28,7 @@ import type {
 import { createMonitor, rolesFromSettings } from "../src/monitor";
 import { createMonitorRouter } from "../src/monitor/http/router";
 import { LiveHub } from "../src/monitor/liveHub";
-import { FakeStore } from "./fakes";
+import { FAKE_USER_ID, FakeStore } from "./fakes";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const NOW = Date.UTC(2026, 11, 8, 12, 0);
@@ -55,7 +55,7 @@ async function status(route: string): Promise<number> {
 }
 
 beforeAll(async () => {
-  traceIds = (await seedMonitor(store, { traces: 40, days: 7, seed: 3, now: NOW })).traceIds;
+  traceIds = (await seedMonitor(store, { traces: 40, days: 7, seed: 3, now: NOW, userId: FAKE_USER_ID })).traceIds;
   fs.writeFileSync(path.join(shots, "t1-look.png"), Buffer.from("iVBORw0KGgo=", "base64"));
   fs.writeFileSync(path.join(outside, "secret.png"), Buffer.from("x"));
   fs.symlinkSync(path.join(outside, "secret.png"), path.join(shots, "link.png"));

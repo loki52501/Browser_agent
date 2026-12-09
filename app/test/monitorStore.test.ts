@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { runMigrations } from "../src/model/store/migrator";
-import { PgStore } from "../src/model/store/pgStore";
+import { ownerUserId, PgStore } from "../src/model/store/pgStore";
 import type { Store } from "../src/model/store/Store";
 import { MetricBuffer } from "../src/monitor/metrics";
 import { startSampler } from "../src/monitor/sampler";
@@ -148,7 +148,7 @@ describe.skipIf(!pgAvailable)("the store tap on Postgres", () => {
     await admin.query(`CREATE SCHEMA ${schema}`);
     pool = new Pool({ connectionString: liveDbUrl, options: `-c search_path=${schema},public` });
     await runMigrations(pool);
-    store = new PgStore(pool);
+    store = new PgStore(pool, await ownerUserId(pool));
   });
 
   afterAll(async () => {

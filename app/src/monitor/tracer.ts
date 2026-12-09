@@ -6,6 +6,7 @@
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
+import type { UserId } from "../model/accounts";
 import { SPAN_KINDS, type AgentName, type SpanPhase, type SpanRecord, type SpanTokens } from "../model/telemetry";
 import type { MetricBuffer } from "./metrics";
 import { scrub } from "./scrub";
@@ -15,6 +16,8 @@ import type { ActiveSpan, Attrs, CompletedSpan, SpanPayloadInput, SpanStart, Tel
 interface TraceRef {
   id: string;
   provisional: boolean;
+  /** Whose work the trace is: fixed when the trace starts, kept when routing renames it. */
+  userId: UserId | null;
 }
 
 interface OpenSpan {
@@ -91,13 +94,25 @@ function unionLength(intervals: Array<[number, number]>, lo: number, hi: number)
 }
 
 export class Tracer implements Telemetry {
-  private readonly als = new AsyncLocalStorage<Ctx>();
   private readonly now: () => number;
   private readonly payloadMode: PayloadMode;
 
-  constructor(private readonly opts: TracerOptions) {
+  constructor(
+    private readonly opts: TracerOptions,
+    private readonly als = new AsyncLocalStorage<Ctx>(),
+    /** Traces this tracer starts are this user's; inside a trace, spans keep the trace's user. */
+    private readonly user: UserId | null = null,
+  ) {
     this.now = opts.now ?? Date.now;
     this.payloadMode = opts.payloads ?? "full";
+  }
+
+  forUser(userId: UserId): Tracer {
+    return new Tracer(this.opts, this.als, userId);
+  }
+
+  private newTrace(id: string, provisional: boolean, ctx: Ctx | undefined): TraceRef {
+    return { id, provisional, userId: this.user ?? ctx?.trace.userId ?? null };
   }
 
   trace<T>(start: TraceStart, fn: () => Promise<T>): Promise<T> {
@@ -145,7 +160,7 @@ export class Tracer implements Telemetry {
   record(done: CompletedSpan): void {
     try {
       const ctx = this.als.getStore();
-      const trace = done.traceId ? { id: done.traceId, provisional: false } : (ctx?.trace ?? { id: randomUUID(), provisional: true });
+      const trace = done.traceId ? this.newTrace(done.traceId, false, ctx) : (ctx?.trace ?? this.newTrace(randomUUID(), true, ctx));
       const parent = done.traceId ? null : (ctx?.span ?? null);
       const durationMs = Math.max(0, done.endedAt - done.startedAt);
       const rec = this.newRecord(done, trace, parent, done.agent ?? ctx?.agent ?? "system", done.phase ?? ctx?.phase ?? "answer", done.startedAt);
@@ -170,13 +185,13 @@ export class Tracer implements Telemetry {
 
   phase<T>(phase: SpanPhase, fn: () => Promise<T>): Promise<T> {
     const ctx = this.als.getStore();
-    const next: Ctx = ctx ? { ...ctx, phase } : { trace: { id: randomUUID(), provisional: true }, span: null, agent: "system", phase };
+    const next: Ctx = ctx ? { ...ctx, phase } : { trace: this.newTrace(randomUUID(), true, ctx), span: null, agent: "system", phase };
     return this.als.run(next, fn);
   }
 
   inTrace<T>(traceId: string, fn: () => Promise<T>): Promise<T> {
     const ctx = this.als.getStore();
-    return this.als.run({ trace: { id: traceId, provisional: false }, span: null, agent: ctx?.agent ?? "system", phase: ctx?.phase ?? "answer" }, fn);
+    return this.als.run({ trace: this.newTrace(traceId, false, ctx), span: null, agent: ctx?.agent ?? "system", phase: ctx?.phase ?? "answer" }, fn);
   }
 
   event(name: string, attrs?: Attrs): void {
@@ -215,7 +230,9 @@ export class Tracer implements Telemetry {
       this.opts.metrics.add(`${start.kind}.untraced.${start.name}`, 0, 1);
       return null;
     }
-    const trace = start.traceId ? { id: start.traceId, provisional: false } : (ctx?.trace ?? { id: randomUUID(), provisional: true });
+    const trace = start.traceId ? this.newTrace(start.traceId, false, ctx) : (ctx?.trace ?? this.newTrace(randomUUID(), true, ctx));
+    // A channel's inbound span starts before routing knows the user; the user's runner claims the trace.
+    if (this.user && trace.userId === null) trace.userId = this.user;
     const parent = start.traceId ? null : (ctx?.span ?? null);
     const rec = this.newRecord(start, trace, parent, start.agent ?? ctx?.agent ?? "system", start.phase ?? ctx?.phase ?? "answer", this.now());
     const span: OpenSpan = {
@@ -245,6 +262,7 @@ export class Tracer implements Telemetry {
     return {
       spanId: randomUUID(),
       traceId: trace.id,
+      userId: trace.userId,
       parentSpanId: parent?.rec.spanId ?? null,
       kind: start.kind,
       layer: SPAN_KINDS[start.kind],
@@ -303,6 +321,7 @@ export class Tracer implements Telemetry {
         return;
       }
       rec.traceId = span.trace.id;
+      rec.userId = span.trace.userId;
       rec.selfMs = rec.durationMs - unionLength(span.children, rec.startedAt, endedAt);
       if (span.storeCalls > 0) Object.assign(rec.attrs, { storeMs: Math.round(span.storeMs * 10) / 10, storeCalls: span.storeCalls });
       if (span.events.length > 0) rec.attrs.events = span.events;

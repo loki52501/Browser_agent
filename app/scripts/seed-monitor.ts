@@ -10,7 +10,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Pool } from "pg";
 import { runMigrations } from "../src/model/store/migrator";
-import { PgStore } from "../src/model/store/pgStore";
+import type { UserId } from "../src/model/accounts";
+import { createPgStores, ownerUserId } from "../src/model/store/pgStore";
 import type { Store } from "../src/model/store/Store";
 import type { AgentName, MetricPoint, SpanKind, SpanPayload, SpanRecord, SpanStatus, SpanTokens } from "../src/model/telemetry";
 import { SPAN_KINDS } from "../src/model/telemetry";
@@ -83,6 +84,7 @@ class TraceBuilder {
   readonly payloads: SpanPayload[] = [];
   constructor(
     readonly traceId: string,
+    private readonly userId: UserId,
     private readonly r: Rng,
   ) {}
 
@@ -91,6 +93,7 @@ class TraceBuilder {
     const span: SpanRecord = {
       spanId: this.r.uuid(),
       traceId: this.traceId,
+      userId: this.userId,
       parentSpanId: o.parent?.spanId ?? null,
       kind,
       layer: SPAN_KINDS[kind],
@@ -171,9 +174,9 @@ interface SeededTrace {
 }
 
 /** One request, from the message in to the answer out. */
-function buildTrace(r: Rng, start: number, codeVersion: string, settingsHash: string): SeededTrace {
+function buildTrace(r: Rng, userId: UserId, start: number, codeVersion: string, settingsHash: string): SeededTrace {
   const traceId = r.uuid();
-  const b = new TraceBuilder(traceId, r);
+  const b = new TraceBuilder(traceId, userId, r);
   const channel = r.weighted<Channel>([["telegram", 45], ["phone", 25], ["panel", 25], ["terminal", 5]]);
   const goal = r.pick(GOALS);
   const site = r.pick(SITES);
@@ -357,6 +360,7 @@ function buildTrace(r: Rng, start: number, codeVersion: string, settingsHash: st
   const iso = (ms: number) => new Date(ms).toISOString();
   const task: TaskRecord = {
     id: traceId,
+    userId,
     conversationId: r.uuid(),
     channel,
     mode: "ai",
@@ -383,6 +387,8 @@ export interface SeedOptions {
   days: number;
   seed: number;
   now?: number;
+  /** Whose harness the traces belong to: the store's own user. */
+  userId: UserId;
 }
 
 /** Writes the traces into `store` and returns what it wrote. */
@@ -396,7 +402,7 @@ export async function seedMonitor(store: Store, opts: SeedOptions): Promise<{ tr
     // A fifth of the traffic in the last day, so the default range has data.
     const start = i % 5 === 0 ? now - r.between(60_000, 86_000_000) : r.between(from, now - 120_000);
     const late = start > from + (now - from) / 2;
-    const trace = buildTrace(r, start, late ? "fd994c9" : "72afffc", late ? "5e1c9a02b7d1" : "a43f0d8e6c12");
+    const trace = buildTrace(r, opts.userId, start, late ? "fd994c9" : "72afffc", late ? "5e1c9a02b7d1" : "a43f0d8e6c12");
     const { builder, task } = trace;
     traceIds.push(task.id);
 
@@ -419,7 +425,7 @@ export async function seedMonitor(store: Store, opts: SeedOptions): Promise<{ tr
       approvals: [],
       handoffs: [],
       outbox: [
-        { id: "o", taskId: task.id, conversationId: null, channel: task.channel, kind: "text", payload: { status: task.status }, status: "sent", attempts: 1, maxAttempts: 5, nextAttemptAt: task.finishedAt!, lastError: null, sentAt: new Date(trace.outboxSentAt).toISOString(), createdAt: task.finishedAt! },
+        { id: "o", userId: opts.userId, taskId: task.id, conversationId: null, channel: task.channel, kind: "text", payload: { status: task.status }, status: "sent", attempts: 1, maxAttempts: 5, nextAttemptAt: task.finishedAt!, lastError: null, sentAt: new Date(trace.outboxSentAt).toISOString(), createdAt: task.finishedAt! },
       ],
       now,
     });
@@ -477,14 +483,15 @@ async function main(): Promise<void> {
   const admin = new Pool({ connectionString: url });
   await admin.query(`CREATE SCHEMA IF NOT EXISTS ${schema}`);
   await admin.end();
-  const pool = new Pool({ connectionString: url, options: `-c search_path=${schema}` });
-  const store = new PgStore(pool);
+  // An admin tool: the superuser connection, writing the owner's harness.
+  const stores = createPgStores({ connectionString: url, options: `-c search_path=${schema}`, appRole: false });
   try {
-    await runMigrations(pool);
-    const out = await seedMonitor(store, { traces: Number(arg("traces", "300")), days: Number(arg("days", "7")), seed: Number(arg("seed", "7")) });
+    await runMigrations(stores.allPool);
+    const userId = await ownerUserId(stores.allPool);
+    const out = await seedMonitor(stores.forUser(userId), { traces: Number(arg("traces", "300")), days: Number(arg("days", "7")), seed: Number(arg("seed", "7")), userId });
     console.log(`Seeded ${out.traces} traces (${out.spans} spans) into schema ${schema}.`);
   } finally {
-    await store.close();
+    await stores.close();
   }
 }
 

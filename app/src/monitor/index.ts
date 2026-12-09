@@ -11,6 +11,7 @@ import type { LlmAdapter } from "../adapters/llm/Llm";
 import type { WebTools } from "../adapters/web/parallel";
 import express from "express";
 import { BUILTIN_PROVIDER_ID, type RoleAssignment } from "../model/providers";
+import type { UserId } from "../model/accounts";
 import type { Store } from "../model/store/Store";
 import { NO_CHANNEL_TAP, type ChannelTap } from "../model/types";
 import { createMonitorRouter } from "./http/router";
@@ -102,6 +103,8 @@ export interface MonitorOptions {
 export interface MonitorRouterOptions {
   status: () => Promise<{ activeTaskId: string | null; queuedCount: number }>;
   screenshotDir: string | null;
+  /** One member's monitor: their own store, screenshots and live feed. Absent: every user's (admins). */
+  user?: { id: UserId; store: Store };
 }
 
 export interface Monitor {
@@ -111,6 +114,8 @@ export interface Monitor {
   readonly channelTap: ChannelTap;
   llm(inner: LlmAdapter): LlmAdapter;
   engine<E extends Engine>(inner: E): E;
+  /** Times a user's store the way the main store is timed (in place). */
+  store<S extends Store>(inner: S): S;
   web(inner: WebTools | null): WebTools | null;
   /** The read API and live feed, for /monitor/api on the private panel app only. */
   router(opts: MonitorRouterOptions): express.Router;
@@ -130,6 +135,7 @@ export function createMonitor(opts: MonitorOptions): Monitor {
       channelTap: NO_CHANNEL_TAP,
       llm: (inner) => inner,
       engine: (inner) => inner,
+      store: (inner) => inner,
       web: (inner) => inner,
       router: () => {
         const off = express.Router();
@@ -195,11 +201,12 @@ export function createMonitor(opts: MonitorOptions): Monitor {
     channelTap: channelTap(tracer),
     llm: (inner) => new TracedLlm(inner, tracer),
     engine: (inner) => traceEngine(inner, tracer),
+    store: (inner) => instrumentStore(inner, tracer),
     web: (inner) => (inner ? traceWebTools(inner, tracer) : null),
     router: (routerOpts) =>
       createMonitorRouter({
-        store,
-        hub,
+        store: routerOpts.user ? instrumentStore(routerOpts.user.store, tracer) : store,
+        hub: routerOpts.user ? hub.forUser(routerOpts.user.id) : hub,
         codeVersion: opts.codeVersion,
         startedAt,
         monitor: { mode: "on", payloads: config.payloads, payloadDays: config.days.payloads, spanDays: config.days.spans },

@@ -10,12 +10,13 @@ import type {
 import { verifyTaskCompletion } from "../src/runner/completion";
 import { OutboxWorker, type OutboxSender } from "../src/runner/outbox";
 import { FakeLlm } from "./fakes/llm";
-import { FakeStore } from "./fakes/store";
+import { FAKE_USER_ID, FakeStore } from "./fakes/store";
 
 function makeTask(overrides: Partial<TaskRecord> = {}): TaskRecord {
   const now = "2026-12-01T10:00:00.000Z";
   return {
     id: "task-1",
+    userId: FAKE_USER_ID,
     conversationId: "conv-1",
     channel: "telegram",
     mode: "ai",

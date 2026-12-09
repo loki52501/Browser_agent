@@ -1,3 +1,6 @@
+/** A user's id, parsed once at a boundary (session, token, channel) and passed down as is. */
+export type UserId = string & { readonly __brand: "UserId" };
+
 /**
  * What the agent expects after a step: a URL (substring, or regex in `/…/`), an element
  * or text that appears, or text on the page. Checked by code after the step settles.
@@ -332,6 +335,8 @@ export interface MessageRecord {
 /** Persisted task record. */
 export interface TaskRecord {
   id: string;
+  /** Whose harness the task runs in. */
+  userId: UserId;
   conversationId: string;
   channel: Channel;
   mode: TaskMode;
@@ -472,6 +477,8 @@ export type OutboxStatus = "pending" | "sent" | "failed";
 /** Persisted transactional outbox message for reliable delivery across restarts. */
 export interface OutboxRecord {
   id: string;
+  /** Whose channels the message may reach. */
+  userId: UserId;
   taskId: string | null;
   conversationId: string | null;
   channel: Channel;

@@ -2,11 +2,12 @@ import { randomUUID } from "node:crypto";
 import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { runMigrations } from "../src/model/store/migrator";
-import { PgStore } from "../src/model/store/pgStore";
+import type { UserId } from "../src/model/accounts";
+import { ownerUserId, PgStore } from "../src/model/store/pgStore";
 import type { Store } from "../src/model/store/Store";
 import type { Checkpoint } from "../src/model/types";
 import type { SpanRecord, TraceSummary } from "../src/model/telemetry";
-import { FakeStore } from "./fakes";
+import { FAKE_USER_ID, FakeStore } from "./fakes";
 
 const DAY = 24 * 3600 * 1000;
 
@@ -14,6 +15,7 @@ function span(over: Partial<SpanRecord> = {}): SpanRecord {
   return {
     spanId: randomUUID(),
     traceId: "trace-1",
+    userId: null,
     parentSpanId: null,
     kind: "llm",
     layer: "ai",
@@ -40,6 +42,7 @@ function span(over: Partial<SpanRecord> = {}): SpanRecord {
 function summary(over: Partial<TraceSummary> = {}): TraceSummary {
   return {
     traceId: "trace-1",
+    userId: null,
     taskId: "trace-1",
     channel: "telegram",
     goal: "Which theater has seats",
@@ -77,14 +80,17 @@ function checkpoint(goal: string): Checkpoint {
 }
 
 /** The behaviour every Store must show for telemetry: run against the fake and, when reachable, Postgres. */
-function telemetryContract(name: string, getStore: () => Store) {
+function telemetryContract(name: string, getStore: () => Store, getUser: () => UserId) {
   describe(`${name}: store.telemetry`, () => {
+    // The store's own user writes every span and summary here, so its reads see them.
+    const ownSpan = (over: Partial<SpanRecord> = {}) => span({ userId: getUser(), ...over });
+    const ownSummary = (over: Partial<TraceSummary> = {}) => summary({ userId: getUser(), ...over });
     it("round-trips spans, sorted by start, and leaves a span written twice as one row", async () => {
       const store = getStore();
       const traceId = randomUUID();
-      const later = span({ traceId, startedAt: Date.UTC(2026, 11, 8, 10, 0, 5), kind: "tool", layer: "tools", name: "act", model: null, tokens: null, costUsd: null, site: "fandango.com", ref: { table: "tool_calls", id: randomUUID() }, hasPayload: false, status: "blocked", error: "refused" });
-      const first = span({ traceId });
-      const child = span({ traceId, parentSpanId: first.spanId, kind: "engine", layer: "tools", name: "snapshot", startedAt: first.startedAt + 10, durationMs: 40, selfMs: 40, model: null, tokens: null, costUsd: null, ref: null, attrs: {}, hasPayload: false });
+      const later = ownSpan({ traceId, startedAt: Date.UTC(2026, 11, 8, 10, 0, 5), kind: "tool", layer: "tools", name: "act", model: null, tokens: null, costUsd: null, site: "fandango.com", ref: { table: "tool_calls", id: randomUUID() }, hasPayload: false, status: "blocked", error: "refused" });
+      const first = ownSpan({ traceId });
+      const child = ownSpan({ traceId, parentSpanId: first.spanId, kind: "engine", layer: "tools", name: "snapshot", startedAt: first.startedAt + 10, durationMs: 40, selfMs: 40, model: null, tokens: null, costUsd: null, ref: null, attrs: {}, hasPayload: false });
       await store.telemetry.write({ spans: [later, first, child], payloads: [], metrics: [] });
       await store.telemetry.write({ spans: [first], payloads: [], metrics: [] });
 
@@ -96,7 +102,7 @@ function telemetryContract(name: string, getStore: () => Store) {
 
     it("round-trips payloads, including a shared blob refreshed by a later write", async () => {
       const store = getStore();
-      const s = span({ traceId: randomUUID() });
+      const s = ownSpan({ traceId: randomUUID() });
       const payload = {
         spanId: s.spanId,
         traceId: s.traceId,
@@ -136,8 +142,8 @@ function telemetryContract(name: string, getStore: () => Store) {
     it("upserts summaries: a later write for the same trace replaces the first", async () => {
       const store = getStore();
       const traceId = randomUUID();
-      await store.telemetry.upsertSummary(summary({ traceId, taskId: traceId, status: "running" }));
-      const final = summary({ traceId, taskId: traceId, status: "done", costUsd: 0.25 });
+      await store.telemetry.upsertSummary(ownSummary({ traceId, taskId: traceId, status: "running" }));
+      const final = ownSummary({ traceId, taskId: traceId, status: "done", costUsd: 0.25 });
       await store.telemetry.upsertSummary(final);
       expect(await store.telemetry.getSummary(traceId)).toEqual(final);
       expect(await store.telemetry.getSummary("missing")).toBeNull();
@@ -148,7 +154,7 @@ function telemetryContract(name: string, getStore: () => Store) {
       const base = Date.UTC(2032, 5, 1, 9, 0);
       const tag = randomUUID().slice(0, 8);
       const rows = [0, 1, 2, 3, 4].map((i) =>
-        summary({
+        ownSummary({
           traceId: `${tag}-${i}`,
           taskId: null,
           startedAt: base + i * 60_000,
@@ -180,8 +186,8 @@ function telemetryContract(name: string, getStore: () => Store) {
       const store = getStore();
       const traceId = randomUUID();
       const now = Date.now();
-      const old = span({ traceId, startedAt: now - 200 * DAY });
-      const recent = span({ traceId, startedAt: now - DAY });
+      const old = ownSpan({ traceId, startedAt: now - 200 * DAY });
+      const recent = ownSpan({ traceId, startedAt: now - DAY });
       const name = `gauge.${randomUUID()}`;
       const oldMinute = Math.floor((now - 40 * DAY) / 60_000) * 60_000;
       const newMinute = Math.floor((now - DAY) / 60_000) * 60_000;
@@ -196,7 +202,7 @@ function telemetryContract(name: string, getStore: () => Store) {
           { name, minute: newMinute, value: 2, count: 1 },
         ],
       });
-      await store.telemetry.upsertSummary(summary({ traceId, taskId: traceId, startedAt: now - 200 * DAY }));
+      await store.telemetry.upsertSummary(ownSummary({ traceId, taskId: traceId, startedAt: now - 200 * DAY }));
 
       const deleted = await store.telemetry.deleteBefore({
         spans: new Date(now - 180 * DAY),
@@ -219,7 +225,7 @@ function telemetryContract(name: string, getStore: () => Store) {
       const store = getStore();
       const base = Date.UTC(2033, 0, 1, 8, 0);
       const traceId = randomUUID();
-      const spans = [0, 1, 2, 3].map((i) => span({ traceId, startedAt: base + i * 1000, kind: i % 2 === 0 ? "llm" : "tool", layer: i % 2 === 0 ? "ai" : "tools", name: `s${i}` }));
+      const spans = [0, 1, 2, 3].map((i) => ownSpan({ traceId, startedAt: base + i * 1000, kind: i % 2 === 0 ? "llm" : "tool", layer: i % 2 === 0 ? "ai" : "tools", name: `s${i}` }));
       await store.telemetry.write({ spans: [...spans].reverse(), payloads: [], metrics: [] });
       const range = { from: base, to: base + 4000 };
       expect((await store.telemetry.querySpans({ ...range, limit: 10 })).map((s) => s.name)).toEqual(["s0", "s1", "s2", "s3"]);
@@ -234,7 +240,7 @@ function telemetryContract(name: string, getStore: () => Store) {
       const task = await store.tasks.create({ conversationId: conv.id, channel: "telegram", mode: "ai", goal: "g", status: "running", checkpoint: checkpoint("g") });
       await store.outbox.enqueue({ taskId: task.id, channel: "telegram", kind: "text", payload: { text: "hi" } });
       await store.retrievalLogs.append({ taskId: task.id, turn: 1, mode: "turn", signature: { site: "a.example", url: "https://a.example", pageType: "other", phase: "find", tags: [], goalWords: [], signatureHash: "h" }, topCandidates: [], packedItemIds: ["k1", "k2"], totalTokens: 240 });
-      await store.telemetry.write({ spans: [span({ traceId: task.id })], payloads: [], metrics: [] });
+      await store.telemetry.write({ spans: [ownSpan({ traceId: task.id })], payloads: [], metrics: [] });
 
       const stats = await store.telemetry.stats({ from: Date.now() - 60_000, to: Date.now() + 60_000 });
       const rows = (table: string) => stats.tables.find((t) => t.table === table)?.rows ?? -1;
@@ -272,7 +278,7 @@ function telemetryContract(name: string, getStore: () => Store) {
   });
 }
 
-telemetryContract("FakeStore", () => new FakeStore());
+telemetryContract("FakeStore", () => new FakeStore(), () => FAKE_USER_ID);
 
 describe("FakeStore telemetry and transactions", () => {
   it("keeps telemetry written during a transaction that rolls back", async () => {
@@ -313,7 +319,7 @@ describe.skipIf(!pgAvailable)("PgStore telemetry (live Postgres)", () => {
     await admin.query(`CREATE SCHEMA ${schema}`);
     pool = new Pool({ connectionString: liveDbUrl, options: `-c search_path=${schema},public` });
     await runMigrations(pool);
-    store = new PgStore(pool);
+    store = new PgStore(pool, await ownerUserId(pool));
   });
 
   afterAll(async () => {
@@ -322,5 +328,5 @@ describe.skipIf(!pgAvailable)("PgStore telemetry (live Postgres)", () => {
     await admin?.end().catch(() => {});
   });
 
-  telemetryContract("PgStore", () => store);
+  telemetryContract("PgStore", () => store, () => store.scope as UserId);
 });

@@ -4,6 +4,7 @@
  * call sites pass no ids. Nothing here can throw into the task, and nothing here is read back
  * by the runner to make a decision. With MONITOR=off the runner gets NOOP_TELEMETRY.
  */
+import type { UserId } from "../model/accounts";
 import type { AgentName, SpanKind, SpanPhase, SpanRef, SpanStatus, SpanTokens } from "../model/telemetry";
 
 export type Attrs = Record<string, unknown>;
@@ -87,6 +88,8 @@ export interface Telemetry {
   event(name: string, attrs?: Attrs): void;
   /** Adds to a per-minute counter. */
   count(key: string, by?: number): void;
+  /** The same telemetry, with every trace it starts recorded as this user's work. */
+  forUser(userId: UserId): Telemetry;
 }
 
 const NOOP_SPAN: ActiveSpan = {
@@ -106,4 +109,5 @@ export const NOOP_TELEMETRY: Telemetry = {
   inTrace: (_traceId, fn) => fn(),
   event: () => undefined,
   count: () => undefined,
+  forUser: () => NOOP_TELEMETRY,
 };

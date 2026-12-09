@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { DEFAULT_MIGRATIONS_DIR, listMigrationFiles, runMigrations } from "../src/model/store/migrator";
-import { PgStore } from "../src/model/store/pgStore";
+import { ownerUserId, PgStore } from "../src/model/store/pgStore";
 import { freshSchema, pgAvailable } from "./pgTestDb";
 
 const HARNESS_TABLES = [
@@ -24,21 +24,22 @@ describe.skipIf(!pgAvailable)("migration 009 on a database that already has data
     }
     await runMigrations(db.pool, before008);
 
-    const store = new PgStore(db.pool);
-    const conv = await store.conversations.getOrCreateActive("terminal", 6);
-    const task = await store.tasks.create({
-      conversationId: conv.id,
-      channel: "terminal",
-      mode: "ai",
-      goal: "pre-009 task",
-      status: "done",
-      checkpoint: { goal: "pre-009 task", criteria: [], checked: [], next: "", inflightStep: null, finishRejections: 0 },
-    });
-    await store.llmCalls.append({
-      taskId: task.id, turn: 1, purpose: "loop", model: "m", inputTokens: 1, outputTokens: 1,
-      cacheReadTokens: 0, cacheWriteTokens: 0, durationMs: 1, stopReason: "end_turn", responseText: "ok",
-    });
-    await store.persona.upsertFact("city", "Bengaluru", "owner");
+    // The store writes today's schema (user_id on every row), so the pre-009 rows go in as raw SQL.
+    const { rows: conv } = await db.pool.query(
+      `INSERT INTO conversations (channel, started_at, last_message_at, status) VALUES ('terminal', now(), now(), 'open') RETURNING id`,
+    );
+    const { rows: task } = await db.pool.query(
+      `INSERT INTO tasks (conversation_id, goal, mode, channel, status, checkpoint_json)
+       VALUES ($1, 'pre-009 task', 'ai', 'terminal', 'done', '{}'::jsonb) RETURNING id`,
+      [conv[0].id],
+    );
+    await db.pool.query(
+      `INSERT INTO llm_calls (task_id, turn, purpose, model, request_json, response_json,
+         input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, duration_ms)
+       VALUES ($1, 1, 'loop', 'm', '{}'::jsonb, '{}'::jsonb, 1, 1, 0, 0, 1)`,
+      [task[0].id],
+    );
+    await db.pool.query(`INSERT INTO persona_facts (fact_key, fact_value, source) VALUES ('city', 'Bengaluru', 'owner')`);
     await db.pool.query(
       `INSERT INTO auth_secrets (id, passcode_hash, totp_secret_enc) VALUES (1, 'passcode-hash', 'totp-enc')`,
     );
@@ -60,7 +61,7 @@ describe.skipIf(!pgAvailable)("migration 009 on a database that already has data
     expect(gone[0].t).toBeNull();
   });
 
-  it("gives every existing row of every harness table to the owner, NOT NULL", async () => {
+  it("gives every existing row of every harness table to the owner, NOT NULL except the app's own spans", async () => {
     const { rows: owner } = await db.pool.query(`SELECT id FROM users WHERE role = 'owner'`);
     for (const table of HARNESS_TABLES) {
       const { rows } = await db.pool.query(
@@ -74,25 +75,31 @@ describe.skipIf(!pgAvailable)("migration 009 on a database that already has data
        WHERE table_schema = $1 AND column_name = 'user_id' AND is_nullable = 'YES' AND table_name = ANY($2)`,
       [db.schema, HARNESS_TABLES],
     );
-    expect(nullable).toEqual([]);
+    // Migration 010: a span outside any user's work (an outbox poll, a startup check) has no user.
+    expect(nullable.map((r) => r.table_name).sort()).toEqual(["trace_spans", "trace_summaries"]);
     const { rows: llm } = await db.pool.query(`SELECT count(*)::int AS n FROM llm_calls`);
     expect(llm[0].n).toBe(1);
   });
 
-  it("keeps the approval flow reading the owner's secrets through the store", async () => {
-    const store = new PgStore(db.pool);
+  it("keeps the approval flow reading the owner's secrets through the owner's store", async () => {
+    const store = new PgStore(db.pool, await ownerUserId(db.pool));
     expect((await store.authSecrets.get())?.passcodeHash).toBe("passcode-hash");
     await store.authSecrets.upsertPasscode("new-hash");
     expect((await store.authSecrets.get())?.passcodeHash).toBe("new-hash");
   });
 
-  it("gives rows written after the migration to the owner too", async () => {
-    const store = new PgStore(db.pool);
+  it("gives rows the owner's store writes after the migration to the owner", async () => {
+    const store = new PgStore(db.pool, await ownerUserId(db.pool));
     const conv = await store.conversations.getOrCreateActive("panel", 6);
     const { rows } = await db.pool.query(
       `SELECT c.user_id = u.id AS owned FROM conversations c, users u WHERE c.id = $1 AND u.role = 'owner'`,
       [conv.id],
     );
     expect(rows[0].owned).toBe(true);
+  });
+
+  it("shows the owner's pre-009 memory through the owner's store", async () => {
+    const store = new PgStore(db.pool, await ownerUserId(db.pool));
+    expect((await store.persona.listFacts()).map((f) => [f.key, f.value])).toEqual([["city", "Bengaluru"]]);
   });
 });

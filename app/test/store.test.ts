@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import { Pool, type PoolClient, type QueryResult } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { runMigrations } from "../src/model/store/migrator";
-import { PgStore } from "../src/model/store/pgStore";
+import type { UserId } from "../src/model/accounts";
+import { ownerUserId, PgStore } from "../src/model/store/pgStore";
 import type {
   Checkpoint,
   GateDecisionRecord,
@@ -88,6 +89,8 @@ function makeSignature(site = "demo.shop"): PageSignature {
   };
 }
 
+const MOCK_USER = "00000000-0000-4000-8000-000000000001" as UserId;
+
 describe("PgStore unit tests (mocked pg Pool)", () => {
   it("manages top-level BEGIN/COMMIT/ROLLBACK and nested SAVEPOINTs", async () => {
     const mock = createMockPool((sql) => {
@@ -107,7 +110,7 @@ describe("PgStore unit tests (mocked pg Pool)", () => {
       return { rows: [] };
     });
 
-    const store = new PgStore(mock.pool);
+    const store = new PgStore(mock.pool, MOCK_USER);
 
     const conv = await store.transaction(async (tx) => {
       await expect(
@@ -180,7 +183,7 @@ describe("PgStore unit tests (mocked pg Pool)", () => {
       return { rows: [] };
     });
 
-    const store = new PgStore(mock.pool);
+    const store = new PgStore(mock.pool, MOCK_USER);
     const created = await store.conversations.getOrCreateActive(
       "telegram",
       6,
@@ -221,7 +224,7 @@ describe("PgStore unit tests (mocked pg Pool)", () => {
       return { rows: [] };
     });
 
-    const store = new PgStore(mock.pool);
+    const store = new PgStore(mock.pool, MOCK_USER);
     const first = await store.messages.insertIdempotent({
       conversationId: "conv-1",
       channel: "telegram",
@@ -242,7 +245,7 @@ describe("PgStore unit tests (mocked pg Pool)", () => {
     expect(second.message.id).toBe("msg-1");
     expect(second.message.role).toBe("owner");
     expect(mock.queries[0].sql).toContain(
-      "ON CONFLICT (channel, channel_message_id) WHERE channel_message_id IS NOT NULL",
+      "ON CONFLICT (user_id, channel, channel_message_id) WHERE channel_message_id IS NOT NULL",
     );
   });
 
@@ -319,7 +322,7 @@ describe("PgStore unit tests (mocked pg Pool)", () => {
       return { rows: [] };
     });
 
-    const store = new PgStore(mock.pool);
+    const store = new PgStore(mock.pool, MOCK_USER);
 
     const task = await store.tasks.create({
       conversationId: "conv-1",
@@ -358,7 +361,7 @@ describe("PgStore unit tests (mocked pg Pool)", () => {
 
   it("maps settings ms/seconds and throws clearly when settings row is missing", async () => {
     const emptyMock = createMockPool(() => ({ rows: [] }));
-    const emptyStore = new PgStore(emptyMock.pool);
+    const emptyStore = new PgStore(emptyMock.pool, MOCK_USER);
     await expect(emptyStore.settings.get()).rejects.toThrow(
       /Settings row \(id=1\) not found/,
     );
@@ -395,7 +398,7 @@ describe("PgStore unit tests (mocked pg Pool)", () => {
         },
       ],
     }));
-    const store = new PgStore(mock.pool);
+    const store = new PgStore(mock.pool, MOCK_USER);
     const settings = await store.settings.get();
     expect(settings.approvalTimeoutSeconds).toBe(300);
     expect(settings.handoffTimeoutSeconds).toBe(180);
@@ -455,7 +458,7 @@ describe("PgStore unit tests (mocked pg Pool)", () => {
       return { rows: [] };
     });
 
-    const store = new PgStore(mock.pool);
+    const store = new PgStore(mock.pool, MOCK_USER);
     const episodes = await store.episodes.search("headphones", "task", 5);
     expect(episodes).toHaveLength(1);
     expect(episodes[0].whatWorked).toEqual(["Sorted by rating"]);
@@ -607,7 +610,7 @@ describe("PgStore unit tests (mocked pg Pool)", () => {
           ],
         };
       }
-      if (sql.includes("FROM knowledge_entries WHERE id = $1 FOR UPDATE")) {
+      if (sql.includes("FROM knowledge_entries WHERE id = $1") && sql.includes("FOR UPDATE")) {
         return { rows: [kEntryRow] };
       }
       if (sql.startsWith("UPDATE knowledge_entries")) {
@@ -666,7 +669,7 @@ describe("PgStore unit tests (mocked pg Pool)", () => {
       return { rows: [] };
     });
 
-    const store = new PgStore(mock.pool);
+    const store = new PgStore(mock.pool, MOCK_USER);
 
     const hoff = await store.handoffs.create({
       taskId: "task-1",
@@ -781,7 +784,6 @@ describe.skipIf(!pgAvailable)("PgStore live Postgres integration", () => {
       connectionString: liveDbUrl,
       options: `-c search_path=${testSchema},public`,
     });
-    store = new PgStore(pool);
   });
 
   afterAll(async () => {
@@ -806,10 +808,12 @@ describe.skipIf(!pgAvailable)("PgStore live Postgres integration", () => {
       "007_model_settings.sql",
       "008_owner_time_zone.sql",
       "009_accounts.sql",
+      "010_harness_rls.sql",
     ]);
 
     const second = await runMigrations(pool);
     expect(second).toEqual([]);
+    store = new PgStore(pool, await ownerUserId(pool));
 
     const { rows } = await pool.query<{ table_name: string }>(
       `SELECT table_name
@@ -1112,7 +1116,7 @@ describe.skipIf(!pgAvailable)("PgStore live Postgres integration", () => {
     const c1 = await pool.connect();
     try {
       await c1.query("BEGIN");
-      const tx1 = new PgStore(pool, c1, 0);
+      const tx1 = new PgStore(pool, store.scope, c1, 0);
       const claimed1 = await tx1.outbox.claimPending(1);
       expect(claimed1.map((r) => r.id)).toEqual([due1.id]);
 

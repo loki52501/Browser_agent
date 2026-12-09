@@ -27,13 +27,14 @@ import type {
   TraceSortKey,
   TracesResponse,
 } from "../api";
-import type { HubEvent, LiveHub, LiveHubEntry } from "../liveHub";
+import type { HubEvent, LiveFeed, LiveHubEntry } from "../liveHub";
 import { scrub } from "../scrub";
 import { reattachOrphans, summarize } from "../summary";
 
 export interface MonitorApiDeps {
+  /** Every user's store for admins; a member's own store for a member. */
   store: Store;
-  hub: LiveHub;
+  hub: LiveFeed;
   codeVersion: string;
   /** When this process started (epoch ms). */
   startedAt: number;

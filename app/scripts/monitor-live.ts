@@ -19,7 +19,7 @@ import { Pool } from "pg";
 import type { LlmAdapter } from "../src/adapters/llm/Llm";
 import type { ProviderInput } from "../src/model/providers";
 import { runMigrations } from "../src/model/store/migrator";
-import { PgStore } from "../src/model/store/pgStore";
+import { ownerUserId, PgStore } from "../src/model/store/pgStore";
 import { createMonitor, type Monitor } from "../src/monitor";
 import { createSettingsRouter } from "../src/runner/settings/router";
 import { ModelSettingsService } from "../src/runner/settings/service";
@@ -69,12 +69,14 @@ async function main(): Promise<number> {
   const admin = new Pool({ connectionString: url });
   await admin.query(`CREATE SCHEMA ${schema}`);
   const pool = new Pool({ connectionString: url, options: `-c search_path=${schema}` });
-  const store = new PgStore(pool);
   let server: ReturnType<express.Express["listen"]> | null = null;
   let monitor: Monitor | null = null;
   try {
     await runMigrations(pool);
-    const seeded = await seedMonitor(store, { traces: 120, days: 7, seed: 7 });
+    // The seeded traces are the owner's, and the harness shows the owner's monitor.
+    const userId = await ownerUserId(pool);
+    const store = new PgStore(pool, userId);
+    const seeded = await seedMonitor(store, { traces: 120, days: 7, seed: 7, userId });
     const settings = new ModelSettingsService({
       store,
       encryptionKey: randomUUID(),
@@ -110,7 +112,7 @@ async function main(): Promise<number> {
   } finally {
     await new Promise((r) => (server ? server.close(r) : r(undefined)));
     await monitor?.stop().catch(() => {});
-    await store.close().catch(() => {});
+    await pool.end().catch(() => {});
     await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
     await admin.end();
     console.log(`Dropped ${schema}.`);

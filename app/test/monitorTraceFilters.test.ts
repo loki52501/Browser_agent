@@ -6,13 +6,14 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { seedMonitor } from "../scripts/seed-monitor";
 import { ROLE_OF_PURPOSE } from "../src/model/providers";
 import { runMigrations } from "../src/model/store/migrator";
-import { PgStore } from "../src/model/store/pgStore";
+import type { UserId } from "../src/model/accounts";
+import { ownerUserId, PgStore } from "../src/model/store/pgStore";
 import type { Store } from "../src/model/store/Store";
 import type { SpanRecord, TraceSummary } from "../src/model/telemetry";
 import type { TracesResponse } from "../src/monitor/api";
 import { createMonitorRouter } from "../src/monitor/http/router";
 import { LiveHub } from "../src/monitor/liveHub";
-import { FakeStore } from "./fakes";
+import { FAKE_USER_ID, FakeStore } from "./fakes";
 
 const NOW = Date.UTC(2026, 11, 8, 12, 0);
 const FROM = NOW - 7 * 86_400_000;
@@ -33,6 +34,8 @@ if (liveDbUrl) {
 
 interface Harness {
   store: Store;
+  /** The store's own user, who owns the seeded traces. */
+  userId: UserId;
   close: () => Promise<void>;
 }
 
@@ -46,7 +49,7 @@ function filterSuite(open: () => Promise<Harness>) {
 
   beforeAll(async () => {
     harness = await open();
-    await seedMonitor(harness.store, { traces: 60, days: 7, seed: 5, now: NOW });
+    await seedMonitor(harness.store, { traces: 60, days: 7, seed: 5, now: NOW, userId: harness.userId });
     all = (await harness.store.telemetry.listSummaries({ from: FROM, to: NOW, limit: 10_000 })).items;
     for (const t of all) spansOf.set(t.traceId, await harness.store.telemetry.listSpans(t.traceId));
     const app = express();
@@ -217,7 +220,7 @@ function filterSuite(open: () => Promise<Harness>) {
 }
 
 describe("trace filters on the fake store", () => {
-  filterSuite(async () => ({ store: new FakeStore(), close: async () => {} }));
+  filterSuite(async () => ({ store: new FakeStore(), userId: FAKE_USER_ID, close: async () => {} }));
 });
 
 describe.skipIf(!pgAvailable)("trace filters on Postgres", () => {
@@ -227,9 +230,11 @@ describe.skipIf(!pgAvailable)("trace filters on Postgres", () => {
     await admin.query(`CREATE SCHEMA ${schema}`);
     const pool = new Pool({ connectionString: liveDbUrl, options: `-c search_path=${schema}` });
     await runMigrations(pool);
-    const store = new PgStore(pool);
+    const userId = await ownerUserId(pool);
+    const store = new PgStore(pool, userId);
     return {
       store,
+      userId,
       close: async () => {
         await store.close().catch(() => {});
         await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => {});

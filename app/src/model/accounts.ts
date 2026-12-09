@@ -1,6 +1,7 @@
 import { COMMON_PASSWORDS } from "./commonPasswords";
 
-export type UserId = string & { readonly __brand: "UserId" };
+export type { UserId } from "./types";
+import type { UserId } from "./types";
 
 /** Lowest rank first: a role can do everything the roles before it can. */
 export const ROLES = ["member", "admin", "owner"] as const;

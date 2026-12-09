@@ -8,7 +8,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createPgStore } from "../src/model/store/pgStore";
+import { createPgStores } from "../src/model/store/pgStore";
 import type { Store } from "../src/model/store/Store";
 import type { SpanRecord, TraceSummary } from "../src/model/telemetry";
 import type { LlmCallRecord, TaskRecord, ToolCallRecord } from "../src/model/types";
@@ -218,11 +218,12 @@ async function main(): Promise<void> {
     process.exitCode = 1;
     return;
   }
-  const store = createPgStore(databaseUrl);
+  // A report on any user's trace ("last" is the newest of anyone's): the all-users view.
+  const stores = createPgStores({ connectionString: databaseUrl, appRole: false });
   try {
-    console.log(await buildReport(store, target));
+    console.log(await buildReport(stores.all, target));
   } finally {
-    await store.close?.();
+    await stores.close();
   }
 }
 
