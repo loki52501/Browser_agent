@@ -22,10 +22,14 @@ function isWrite(req: Request): boolean {
   return !SAFE_METHODS.has(req.method);
 }
 
-/** A state-changing request must carry an Origin whose host is the host it was sent to. */
+/**
+ * A state-changing request must carry an Origin whose host is the host it was sent to. Under a
+ * no-referrer policy a browser sends `Origin: null` on its own form posts; then the browser's
+ * Sec-Fetch-Site, which page scripts cannot set, has to say same-origin.
+ */
 function sameOrigin(req: Request): boolean {
   const origin = req.get("origin");
-  if (!origin) return false;
+  if (!origin || origin === "null") return req.get("sec-fetch-site") === "same-origin";
   let host: string;
   try {
     host = new URL(origin).host;

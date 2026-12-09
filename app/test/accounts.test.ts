@@ -295,6 +295,18 @@ describe.skipIf(!pgAvailable)("accounts over HTTP (P2 rules)", () => {
       await vi.waitFor(async () => expect((await auditRows("csrf")).length).toBeGreaterThanOrEqual(2));
     });
 
+    it("accepts a browser's own form post that carries Origin: null only when Sec-Fetch-Site says same-origin", async () => {
+      const post = (site: string) =>
+        fetch(`${base}/login`, {
+          method: "POST",
+          redirect: "manual",
+          headers: { "content-type": "application/x-www-form-urlencoded", origin: "null", "sec-fetch-site": site, "x-forwarded-for": freshIp() },
+          body: new URLSearchParams({ username: "olivia", password: PASSWORD, totp: ownerCode() }).toString(),
+        });
+      expect((await post("cross-site")).status).toBe(403);
+      expect((await post("same-origin")).status).toBe(303);
+    });
+
     it("refuses a cross-origin login (login CSRF) but lets cross-origin reads through to the session check", async () => {
       const res = await send("POST", "/login", { form: { username: "olivia", password: PASSWORD, totp: ownerCode() }, origin: "https://evil.example" });
       expect(res.status).toBe(403);
