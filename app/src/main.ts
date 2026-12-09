@@ -50,6 +50,7 @@ import { RoutingLlm } from "./runner/settings/routingLlm";
 import { ModelSettingsService } from "./runner/settings/service";
 import { TaskRunner } from "./runner/taskRunner";
 import { mountWebPages } from "./webPages";
+import { PUBLIC_RATE_RULES, rateLimit, securityHeaders } from "./http/guards";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = path.resolve(__dirname, "..");
@@ -456,6 +457,8 @@ async function main(): Promise<void> {
     panelServer = await startHttpServer(panelApp, config.panelPort);
 
     const vapiApp = express();
+    vapiApp.set("trust proxy", "loopback");
+    vapiApp.use(securityHeaders(), rateLimit(PUBLIC_RATE_RULES));
     vapiApp.use("/approve", approvalRouter);
     vapiApp.use("/portal", portalRouter);
     if (config.vapiWebhookSecret) {
