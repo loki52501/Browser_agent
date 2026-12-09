@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import type { AddressInfo } from "node:net";
 import express from "express";
-import type { Request, Response } from "express";
+import type { Request, Response, Router } from "express";
 import { PRODUCTS, type Product } from "./catalog";
 
 interface CartItem {
@@ -475,14 +475,17 @@ function findProduct(id: string): Product | undefined {
   return PRODUCTS.find((p) => p.id === id);
 }
 
+/** `extra` routes are served on the shop's own origin before its pages (staging's test pages). */
 export function startShop(
   port: number,
   currency: string,
+  extra?: Router,
 ): Promise<{ url: string; close(): Promise<void> }> {
   const app = express();
   const sessions = new Map<string, Session>();
 
   app.use(express.urlencoded({ extended: false }));
+  if (extra) app.use(extra);
 
   function getSession(req: Request, res: Response): Session {
     const cookies = parseCookies(req.headers.cookie);
