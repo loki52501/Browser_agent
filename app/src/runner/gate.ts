@@ -1,3 +1,4 @@
+import { internalHostReason } from "./internalHost";
 import type {
   ApprovalLevel,
   GateDecisionRecord,
@@ -597,6 +598,11 @@ export class DeterministicGate implements Gate {
         origin: null,
         reason: `URL missing hostname "${url}"`,
       };
+    }
+
+    const internal = this.allowedOrigins.has(parsed.origin) ? null : internalHostReason(parsed);
+    if (internal) {
+      return { allowed: false, origin: parsed.origin, reason: `Navigation to ${parsed.origin} blocked: ${internal}` };
     }
 
     if (!allowRealWeb) {

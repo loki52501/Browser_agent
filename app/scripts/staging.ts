@@ -2,7 +2,7 @@
  * A second instance of the app for pentests, beside the live one and never touching it.
  *
  *   npm run staging          create, migrate and seed agent_app_staging, then start the app on
- *                            5200/5300 under a cgroup scope (CPUQuota=150%, MemoryMax=2G)
+ *                            5200/5300 under a cgroup scope (CPUQuota=150%, MemoryMax=1G)
  *   npm run staging:stop     stop the scope (the app, its Chromium, shop, gateway and fence)
  *   npm run staging:reset    stop, then drop and recreate agent_app_staging
  *   npm run staging -- status
@@ -35,7 +35,7 @@ import {
 } from "./staging/env";
 import { SEED_FACTS } from "./staging/injection";
 
-const CGROUP_LIMITS = ["-p", "CPUQuota=150%", "-p", "MemoryMax=2G"];
+const CGROUP_LIMITS = ["-p", "CPUQuota=150%", "-p", "MemoryMax=1G"];
 /** The tightest limits the settings page allows short of turning helpers off. */
 const STAGING_LIMITS = { maxHelpers: 1, helperBudgetSeconds: 60, helperMaxTurns: 6, helperMaxRounds: 1, seekMaxMoves: 5 };
 
