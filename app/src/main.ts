@@ -9,6 +9,8 @@ import { RuleJudge } from "./adapters/judge/ruleJudge";
 import { AnthropicLlm } from "./adapters/llm/anthropic";
 import type { MailAdapter } from "./adapters/mail/Mail";
 import { NoopMailAdapter, SmtpMailAdapter } from "./adapters/mail/smtp";
+import { createAccountsHttp } from "./accounts/http";
+import { Accounts } from "./accounts/service";
 import { createApprovalRouter } from "./auth/approvalPage";
 import { AuthServiceImpl } from "./auth/service";
 import { createPanelRouter } from "./channels/panel/server";
@@ -35,6 +37,7 @@ import { TwoStageRetriever } from "./model/memory/retrieval";
 import { DefaultSignatureBuilder } from "./model/memory/signature";
 import { SkillManager } from "./model/memory/skills";
 import { runMigrations } from "./model/store/migrator";
+import { AccountsStore } from "./model/store/pgAccounts";
 import { createPgStore } from "./model/store/pgStore";
 import { createMonitor, readCodeVersion } from "./monitor";
 import type { TaskEvent } from "./model/types";
@@ -324,6 +327,13 @@ async function main(): Promise<void> {
         })
       : new NoopMailAdapter();
 
+  const accountsStore = new AccountsStore(storePool);
+  const accounts = new Accounts({ store: accountsStore, encryptionKey: config.authEncryptionKey! });
+  const owner = await accountsStore.owner();
+  if (owner?.user.status !== "active") {
+    console.warn("[accounts] No one can sign in to the panel yet. Run `npm run user:bootstrap` in app/ to set up the owner.");
+  }
+
   const auth = new AuthServiceImpl({
     store,
     encryptionKey: config.authEncryptionKey!,
@@ -445,8 +455,12 @@ async function main(): Promise<void> {
   let vapiServer: { url: string; close(): Promise<void> } | undefined;
   try {
     const panelApp = express();
+    // Behind `tailscale serve` or an SSH tunnel every request arrives from loopback; the client is in X-Forwarded-For.
+    panelApp.set("trust proxy", "loopback");
     panelApp.use("/approve", approvalRouter);
     panelApp.use("/portal", portalRouter);
+    const accountsHttp = createAccountsHttp(accounts, (line) => console.warn(line));
+    panelApp.use(accountsHttp.sameOrigin, accountsHttp.router, accountsHttp.guard);
     // CATScan's read API: the private panel port only, never the public phone app.
     panelApp.use("/monitor/api", monitor.router({ status: () => runner.status(), screenshotDir: path.resolve(APP_ROOT, config.screenshotDir) }));
     // Private port only: the settings API never goes on the public app below.

@@ -8,6 +8,13 @@ export type Role = (typeof ROLES)[number];
 export type InviteRole = Exclude<Role, "owner">;
 export type UserStatus = "invited" | "active" | "disabled";
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** An id from a URL; anything that is not a UUID cannot name a row. */
+export function isUuid(raw: string): boolean {
+  return UUID_RE.test(raw);
+}
+
 export function roleAtLeast(role: Role, min: Role): boolean {
   return ROLES.indexOf(role) >= ROLES.indexOf(min);
 }
