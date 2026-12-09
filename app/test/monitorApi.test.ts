@@ -238,6 +238,24 @@ describe("screenshots", () => {
       expect([400, 404], bad).toContain(res.status);
     }
   });
+
+  it("serves a screenshot folder that sits under a dot folder, as staging's .staging/screenshots does", async () => {
+    const dotted = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "catscan-dot-")), ".staging", "screenshots");
+    fs.mkdirSync(dotted, { recursive: true });
+    fs.writeFileSync(path.join(dotted, "t2-look.png"), Buffer.from("iVBORw0KGgo=", "base64"));
+    const monitor = createMonitor({ env: {}, store: new FakeStore(), codeVersion: "x" });
+    const app = express().use("/monitor/api", monitor.router({ status: async () => ({ activeTaskId: null, queuedCount: 0 }), screenshotDir: dotted }));
+    const srv = app.listen(0, "127.0.0.1");
+    await new Promise((r) => srv.once("listening", r));
+    try {
+      const at = `http://127.0.0.1:${(srv.address() as AddressInfo).port}/monitor/api/screenshot?path=`;
+      expect((await fetch(`${at}t2-look.png`)).status).toBe(200);
+      expect([400, 404]).toContain((await fetch(`${at}${encodeURIComponent("../../.staging/screenshots/../t2-look.png")}`)).status);
+    } finally {
+      await new Promise((r) => srv.close(r));
+      await monitor.stop();
+    }
+  });
 });
 
 describe("the live feed", () => {

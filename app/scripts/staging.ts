@@ -117,6 +117,8 @@ async function prepareDb(cfg: StagingConfig): Promise<void> {
     const persona = new PersonaManager(stores.forUser(await ownerUserId(stores.allPool)));
     for (const [key, value] of Object.entries(SEED_FACTS)) await persona.setStatedFact(key, value, "owner");
     console.log(`Seeded ${Object.keys(SEED_FACTS).length} fake owner facts`);
+    // Straight into the settings row: the settings API now needs an admin's session.
+    await stores.all.modelSettings.saveLimits(STAGING_LIMITS);
   } finally {
     await stores.close();
   }
@@ -213,14 +215,14 @@ async function start(): Promise<void> {
   try {
     await waitFor("the staging panel", 120_000, async () => {
       if (child.exitCode !== null) throw new Error(`staging exited (${child.exitCode}); see ${LOG_PATH}`);
-      return (await fetch(`${cfg.panelUrl}/state`)).ok;
+      // Up means answering: signed out, the panel answers 401.
+      const res = await fetch(`${cfg.panelUrl}/state`);
+      return res.ok || res.status === 401;
     });
   } catch (err) {
     console.error(fs.readFileSync(LOG_PATH, "utf8").split("\n").slice(-30).join("\n"));
     throw err;
   }
-  const limits = await fetch(`${cfg.panelUrl}/settings/api/limits`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(STAGING_LIMITS) });
-  if (!limits.ok) throw new Error(`saving staging limits failed: ${limits.status} ${await limits.text()}`);
   const status = (await (await fetch(`${cfg.controlUrl}/status`)).json()) as { mode: string; spentUsd: number; capUsd: number };
   console.log(`Staging is up (${via} scope ${SCOPE_UNIT}.scope: ${showScope(state)})`);
   console.log(`  panel   ${cfg.panelUrl}/`);

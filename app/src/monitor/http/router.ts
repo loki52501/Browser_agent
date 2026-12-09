@@ -308,7 +308,8 @@ export function createMonitorRouter(deps: MonitorApiDeps): express.Router {
 
   get("/screenshot", async (req, res) => {
     const file = screenshotFile(str(req.query.path));
-    res.sendFile(file, (err) => {
+    // `file` is a real path inside the screenshot folder; that folder may itself be a dot folder (.staging).
+    res.sendFile(file, { dotfiles: "allow" }, (err) => {
       if (err && !res.headersSent) res.status(404).json({ error: "no screenshot" });
     });
     return undefined;
