@@ -157,8 +157,8 @@ Every page and API on this port needs a signed-in session, except `/approve` and
 | `/login`, `/invite/<token>` | Anyone with the page. |
 | `/account` | Any signed-in user: password, authenticator, phone, sessions. Admins also invite here. |
 | `/settings`, `/settings/api` | Admins and the owner. A change needs the password or authenticator code from the last 10 minutes. |
-| `/monitor`, `/monitor/api` | Admins and the owner. |
-| `/`, `/api/*`, `/events`, `/legacy` | The owner only, until each user has a harness of their own. |
+| `/monitor`, `/monitor/api` | Every signed-in user. A member sees only their own runs, spans, screenshots and live feed. Admins and the owner see everyone's. `/monitor/api/system` and `/monitor/api/store` describe the whole process, so they are admin-only. |
+| `/`, `/api/*`, `/events`, `/legacy` | Every signed-in user, each in their own harness: their tasks, questions, approvals and event stream. |
 | `/admin/api` | Admins and the owner: `GET users`, `POST invites`, `POST users/<id>/disable`, `PUT users/<id>/role`. |
 
 Set up the owner once, after the app has started on this version (it applies migration 009):
@@ -184,6 +184,25 @@ ssh -L 4200:127.0.0.1:4200 user@server
 ```
 
 > Never publish port 4200 with Tailscale Funnel, Caddy or any other public proxy. Publish only port 4300.
+
+### One harness per user
+
+Each user's tasks, memory (persona, episodes, knowledge, skills), approvals, hand-offs and monitor rows carry their `user_id`, and nothing else reads them:
+
+- The app's store for a user filters every query on that user, and its Postgres connection runs as the role `agent_rls` with `app.user_id` set to that user. Row-level security on the 18 harness tables (migration 010) then hides every other user's rows even from a query that forgets its filter. Migrations and the admin scripts (`user:bootstrap`, `user:invite`, `memory`, `migrate`) connect as the superuser and are not limited this way.
+- Tasks run one at a time across all users, in the order they were asked. Each task, its events and its spans are tagged with its user.
+- The owner's tasks use the shared visible browser (`BROWSER_CDP`), Telegram and the phone. A member's tasks launch a fresh Chromium of their own (headless when `BROWSER_HEADLESS=true`) and reach the member only on the panel. Per-user browser profiles (P5) and linked channels (P4) come later.
+- Approvals check the approving user's own passcode and authenticator. A member who has not set an approval passcode cannot pass a full (money) approval yet.
+
+`agent_rls` is created by migration 010 without a password. The app reaches it with `SET ROLE` at connect time (`-c role=agent_rls`), so `DATABASE_URL` can stay the superuser it is today. Another database user can run the app only if it is a member of `agent_rls` (`GRANT agent_rls TO <user>`).
+
+Check isolation on a running staging copy (it seeds two members and an admin into that copy's database, and refuses the live one):
+
+```bash
+npm run staging
+npm run idor:sweep
+npm run staging:stop
+```
 
 ---
 
@@ -291,6 +310,7 @@ SELECT id, name, kind, base_url, key_hint, enabled FROM model_providers;
 | `npm run monitor:live -- --smoke` | Seeds a throwaway Postgres schema, serves CATScan on the app's real routers, runs `web/scripts/smoke.mjs --live` against it, and drops the schema. Needs the web build and `TEST_DATABASE_URL` (or `DATABASE_URL`) set in the shell. This script does not read `app/.env`. Without `--smoke` it serves the site on port 5191 (`PORT`) until Ctrl-C. |
 | `npm run console:live -- --smoke` | Runs a real task runner on the fakes (scripted model, fake browser, in-memory store, no database), serves the console, and runs `web/scripts/console-smoke.mjs`. The test answers the task's question, taps its approval and opens the run in CATScan. Needs the web build. Without `--smoke` it serves on port 5192 (`PORT`) until Ctrl-C. |
 | `npm run monitor:overhead` | Measures what monitoring costs a task. See the next section. |
+| `npm run harness:overhead -- --before-dir <dir>` | Measures what per-user scoping (the RLS role, a user filter on every query) costs the owner's task in Postgres. `<dir>` is a copy of `app/` from before P3 with this script copied in. Needs `TEST_DATABASE_URL`. |
 
 Both smoke tests start a headless Chromium of their own (`CHROME_PATH`, else `/usr/bin/chromium`). They do not use the shared browser on `BROWSER_CDP`.
 
