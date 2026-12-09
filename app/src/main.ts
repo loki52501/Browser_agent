@@ -53,6 +53,7 @@ import { RoutingLlm } from "./runner/settings/routingLlm";
 import { ModelSettingsService } from "./runner/settings/service";
 import { TaskRunner } from "./runner/taskRunner";
 import { mountWebPages } from "./webPages";
+import { PUBLIC_RATE_RULES, rateLimit, securityHeaders } from "./http/guards";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = path.resolve(__dirname, "..");
@@ -239,8 +240,14 @@ function createVapiRunnerProxy(
 }
 
 async function main(): Promise<void> {
-  loadDotEnvIfPresent(path.resolve(process.cwd(), ".env"));
-  loadDotEnvIfPresent(path.join(APP_ROOT, ".env"));
+  // ENV_FILE (e.g. .env.staging) replaces .env entirely, so a second instance never inherits live keys.
+  const envFile = process.env.ENV_FILE?.trim();
+  if (envFile) {
+    loadDotEnvIfPresent(path.resolve(APP_ROOT, envFile));
+  } else {
+    loadDotEnvIfPresent(path.resolve(process.cwd(), ".env"));
+    loadDotEnvIfPresent(path.join(APP_ROOT, ".env"));
+  }
 
   const config = loadConfig(process.env);
   const missing: string[] = [];
@@ -275,6 +282,7 @@ async function main(): Promise<void> {
     profileDir: path.resolve(APP_ROOT, config.profileDir),
     session: "agent-app",
     cdp: config.browserCdp,
+    headless: config.browserHeadless,
     tabGroup: "lead",
   });
   await engine.start();
@@ -398,7 +406,7 @@ async function main(): Promise<void> {
     makeEngine: (session, profileDir, tabGroup) =>
       // With BROWSER_CDP: a tab of its own in the one shared browser (shared cookies, so a bot
       // check solved once helps every helper). Without: agent-browser's own Chromium per helper.
-      monitor.engine(new AgentBrowserEngine({ allowedOrigin: "*", chromePath: "", profileDir, session, cdp: config.browserCdp, tabGroup })),
+      monitor.engine(new AgentBrowserEngine({ allowedOrigin: "*", chromePath: "", profileDir, session, cdp: config.browserCdp, headless: config.browserHeadless, tabGroup })),
     model: helperModel,
     seekModel,
     screenshotDir: path.resolve(APP_ROOT, config.screenshotDir),
@@ -472,6 +480,8 @@ async function main(): Promise<void> {
     panelServer = await startHttpServer(panelApp, config.panelPort);
 
     const vapiApp = express();
+    vapiApp.set("trust proxy", "loopback");
+    vapiApp.use(securityHeaders(), rateLimit(PUBLIC_RATE_RULES));
     vapiApp.use("/approve", approvalRouter);
     vapiApp.use("/portal", portalRouter);
     if (config.vapiWebhookSecret) {

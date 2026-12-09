@@ -305,7 +305,7 @@ export class ParallelHelperRunner implements HelperRunner {
       ...(reason ? { reason } : {}),
     });
     const memory = this.deps.memory;
-    const firstUrl = brief.startUrl && /^https?:\/\//i.test(brief.startUrl) ? brief.startUrl : "https://duckduckgo.com/";
+    const firstUrl = brief.startUrl && /^https?:\/\//i.test(brief.startUrl) && this.deps.gate.checkOrigin(brief.startUrl, true).allowed ? brief.startUrl : "https://duckduckgo.com/";
     const tab: { engine: Engine | null; profileDir: string | null } = { engine: null, profileDir: null };
     /** The helper's tab, opened on first use once memory admits it; null when it does not. */
     const openTab = async (): Promise<Engine | null> => {
@@ -564,7 +564,11 @@ export class ParallelHelperRunner implements HelperRunner {
 
   /** The gate for one helper step: null when allowed, else why it is refused. */
   private async check(engine: Engine, step: Step): Promise<string | null> {
-    if (step.action === "navigate" || step.action === "back" || step.action === "scroll") return null;
+    if (step.action === "navigate") {
+      const origin = this.deps.gate.checkOrigin(step.url, true);
+      return origin.allowed ? null : (origin.reason ?? `navigation to ${step.url} refused`);
+    }
+    if (step.action === "back" || step.action === "scroll") return null;
     if (step.action === "press") {
       // Enter in a form is not gated for the lead (owner's choice); a helper may only press
       // keys that do not submit what it has typed into anything but a search box.

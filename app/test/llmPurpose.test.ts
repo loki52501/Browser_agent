@@ -1,3 +1,4 @@
+import { DeterministicGate } from "../src/runner/gate";
 import { describe, expect, it } from "vitest";
 import type { Engine } from "../src/adapters/engine/Engine";
 import type { LlmJsonRequest, LlmJsonResponse } from "../src/adapters/llm/Llm";
@@ -60,7 +61,7 @@ describe("model call purposes", () => {
     const llm = new FakeLlm().queueToolCall("report", { status: "done", report: "found" });
     const helpers = new ParallelHelperRunner({
       llm,
-      gate: {} as Gate,
+      gate: new DeterministicGate({}),
       webTools: new FakeWebTools(),
       screenshotDir: "/tmp",
       makeEngine: () => ({}) as Engine,

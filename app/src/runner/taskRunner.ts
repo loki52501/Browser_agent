@@ -1,3 +1,4 @@
+import { internalHostReason } from "./internalHost";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import type { Engine, ProbeOptions, ProbeResult } from "../adapters/engine/Engine";
@@ -599,6 +600,11 @@ export function createDefaultGate(shopUrl: string): Gate {
           origin: parsed.origin,
           reason: `Blocked unsupported URL protocol "${parsed.protocol}"`,
         };
+      }
+
+      const internal = parsed.origin === (allowedOrigin ?? defaultShopOrigin) ? null : internalHostReason(parsed);
+      if (internal) {
+        return { allowed: false, origin: parsed.origin, reason: `Navigation to ${parsed.origin} blocked: ${internal}` };
       }
 
       if (!allowRealWeb) {

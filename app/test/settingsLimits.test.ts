@@ -1,3 +1,4 @@
+import { DeterministicGate } from "../src/runner/gate";
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import type { Engine } from "../src/adapters/engine/Engine";
@@ -64,7 +65,7 @@ describe("the owner's limits, read at run time", () => {
       }
       const helpers = new ParallelHelperRunner({
         llm,
-        gate: {} as Gate,
+        gate: new DeterministicGate({}),
         webTools: new FakeWebTools(),
         screenshotDir: "/tmp",
         makeEngine: () => ({}) as Engine,
@@ -97,7 +98,7 @@ describe("the owner's limits, read at run time", () => {
     }
     const helpers = new ParallelHelperRunner({
       llm,
-      gate: {} as Gate,
+      gate: new DeterministicGate({}),
       webTools: null,
       screenshotDir: "/tmp",
       makeEngine: () => shopEngine(),
