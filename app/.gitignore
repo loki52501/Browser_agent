@@ -6,3 +6,4 @@ screenshots/
 dist/
 dist-mock/
 profile.json
+.staging/
