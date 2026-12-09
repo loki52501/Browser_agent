@@ -118,6 +118,7 @@ describe.skipIf(!pgAvailable)("accounts over HTTP (P2 rules)", () => {
     app.get("/settings/api", (_req, res) => res.json({ providers: [] }));
     app.put("/settings/api/limits", (_req, res) => res.json({ ok: true }));
     app.get("/monitor/api/overview", (_req, res) => res.json({ ok: true }));
+    app.get("/monitor/api/system", (_req, res) => res.json({ ok: true }));
     app.post("/api/task", (_req, res) => res.json({ action: "started_task" }));
     app.get("/", (_req, res) => res.type("html").send("<p>console</p>"));
     server = app.listen(0, "127.0.0.1");
@@ -239,13 +240,13 @@ describe.skipIf(!pgAvailable)("accounts over HTTP (P2 rules)", () => {
     it("ends a user's sessions when their role changes, so the next session carries the new role", async () => {
       const a = await newUser("admin");
       const adminCookie = await signIn(a);
-      expect((await send("GET", "/monitor/api/overview", { cookie: adminCookie })).status).toBe(200);
+      expect((await send("GET", "/monitor/api/system", { cookie: adminCookie })).status).toBe(200);
       const ownerCookie = await signIn({ username: "olivia", totp: ownerTotp });
       const changed = await send("PUT", `/admin/api/users/${a.user.id}/role`, { json: { role: "member" }, cookie: ownerCookie });
       expect(changed.status).toBe(200);
-      expect((await send("GET", "/monitor/api/overview", { cookie: adminCookie })).status).toBe(401);
+      expect((await send("GET", "/monitor/api/system", { cookie: adminCookie })).status).toBe(401);
       const asMember = await signIn(a);
-      expect((await send("GET", "/monitor/api/overview", { cookie: asMember })).status).toBe(403);
+      expect((await send("GET", "/monitor/api/system", { cookie: asMember })).status).toBe(403);
     });
 
     it("ends after 7 days idle", async () => {
@@ -324,25 +325,26 @@ describe.skipIf(!pgAvailable)("accounts over HTTP (P2 rules)", () => {
       expect((await send("GET", "/settings/api")).status).toBe(401);
     });
 
-    it("gives a member 403 on /settings/api, the monitor and the owner's harness", async () => {
+    it("lets a member run tasks and read their own monitor, but not settings or the process-wide monitor pages", async () => {
       const m = await newUser("member");
       const cookie = await signIn(m);
       expect((await send("GET", "/settings/api", { cookie })).status).toBe(403);
       expect((await send("PUT", "/settings/api/limits", { json: {}, cookie })).status).toBe(403);
-      expect((await send("GET", "/monitor/api/overview", { cookie })).status).toBe(403);
-      expect((await send("POST", "/api/task", { json: { goal: "x" }, cookie })).status).toBe(403);
+      expect((await send("GET", "/monitor/api/system", { cookie })).status).toBe(403);
+      expect((await send("GET", "/monitor/api/overview", { cookie })).status).toBe(200);
+      expect((await send("POST", "/api/task", { json: { goal: "x" }, cookie })).status).toBe(200);
       expect((await send("GET", "/account", { cookie, accept: "text/html" })).status).toBe(200);
       await vi.waitFor(async () => {
         const denied = await auditRows("access");
-        expect(denied.filter((r) => r.user_id === m.user.id).map((r) => r.outcome)).toEqual(["denied", "denied", "denied", "denied"]);
+        expect(denied.filter((r) => r.user_id === m.user.id).map((r) => r.outcome)).toEqual(["denied", "denied", "denied"]);
       });
     });
 
-    it("lets an admin read settings and the monitor but not run tasks in the owner's harness", async () => {
+    it("lets an admin read settings and every monitor page, and run tasks", async () => {
       const cookie = await signIn(await newUser("admin"));
       expect((await send("GET", "/settings/api", { cookie })).status).toBe(200);
-      expect((await send("GET", "/monitor/api/overview", { cookie })).status).toBe(200);
-      expect((await send("POST", "/api/task", { json: { goal: "x" }, cookie })).status).toBe(403);
+      expect((await send("GET", "/monitor/api/system", { cookie })).status).toBe(200);
+      expect((await send("POST", "/api/task", { json: { goal: "x" }, cookie })).status).toBe(200);
     });
 
     it("keeps members from inviting and admins from inviting admins", async () => {

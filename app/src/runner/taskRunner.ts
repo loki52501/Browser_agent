@@ -1,3 +1,4 @@
+import { TaskQueue } from "./taskQueue";
 import { internalHostReason } from "./internalHost";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
@@ -283,6 +284,10 @@ async function probeOrNull<T>(
 
 /** Dependencies injected into `TaskRunner`. */
 export interface TaskRunnerDeps {
+  /** The one task slot shared with every other user's runner (default: a queue of its own). */
+  queue?: TaskQueue;
+  /** The channels send_message may use: the ones that reach this runner's user (default: all). */
+  channels?: ReadonlySet<Channel>;
   store: Store;
   engine: Engine;
   llm: LlmAdapter;
@@ -689,15 +694,30 @@ export class TaskRunner implements Runner {
   private readonly pendingSteeringByTask = new Map<string, Array<{ id: string; content: string }>>();
   private readonly consumedSteeringIds = new Set<string>();
 
-  private activeControl: ActiveRunControl | null = null;
+  private activeRunControl: ActiveRunControl | null = null;
   private activeRunPromise: Promise<void> | null = null;
   private lastCompletedSkill: { skillId: string; params: Record<string, string> } | null = null;
-  private mutationQueue: Promise<unknown> = Promise.resolve();
   private liveFrameCache: LiveBrowserFrame | null = null;
   private liveFrameInFlight: Promise<LiveBrowserFrame | null> | null = null;
 
+  private readonly queue: TaskQueue;
+  private readonly channels: ReadonlySet<Channel> | null;
+
+  /** The task this runner is running now; while there is one, it holds the global slot. */
+  private get activeControl(): ActiveRunControl | null {
+    return this.activeRunControl;
+  }
+
+  private set activeControl(control: ActiveRunControl | null) {
+    this.activeRunControl = control;
+    if (control) this.queue.hold(this);
+    else this.queue.release(this);
+  }
+
   constructor(deps: TaskRunnerDeps) {
     this.store = deps.store;
+    this.queue = deps.queue ?? new TaskQueue({ tasks: deps.store.tasks, runnerFor: async () => this });
+    this.channels = deps.channels ?? null;
     this.engine = deps.engine;
     this.llm = deps.llm;
     this.shopUrl = deps.shopUrl;
@@ -745,12 +765,7 @@ export class TaskRunner implements Runner {
   }
 
   private withLock<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.mutationQueue.then(fn, fn);
-    this.mutationQueue = run.then(
-      () => undefined,
-      () => undefined
-    );
-    return run;
+    return this.queue.withLock(fn);
   }
 
   /**
@@ -985,10 +1000,7 @@ export class TaskRunner implements Runner {
       return { ok: false, reason: "Goal cannot be empty." };
     }
 
-    const active = await this.store.tasks.getActive();
-    const busy = active !== null || this.activeControl !== null;
-
-    if (busy) {
+    if (await this.queue.busy()) {
       const queued = await this.store.transaction(async (tx) => {
         const task = await tx.tasks.create({
           conversationId,
@@ -1063,8 +1075,7 @@ export class TaskRunner implements Runner {
     channel: Channel,
     conversationId: string
   ): Promise<ReplaySkillResult> {
-    const active = await this.store.tasks.getActive();
-    if (active !== null || this.activeControl !== null) {
+    if (await this.queue.busy()) {
       return { ok: false, reason: "busy", message: "Another task is currently active." };
     }
 
@@ -4275,6 +4286,9 @@ export class TaskRunner implements Runner {
     } else if (channel === "telegram" && this.telegramConfigured?.() === false) {
       resultText = "Not sent: Telegram is not configured in this app.";
       isError = true;
+    } else if (this.channels && !this.channels.has(channel)) {
+      resultText = `Not sent: ${channel} does not reach this user. Use ${[...this.channels].join(" or ")}.`;
+      isError = true;
     } else {
       await this.store.outbox.enqueue({
         taskId: task.id,
@@ -5332,22 +5346,16 @@ export class TaskRunner implements Runner {
     }
   }
 
-  private async startNextQueuedIfAny(): Promise<void> {
-    await this.withLock(async () => {
-      const active = await this.store.tasks.getActive();
-      if (active !== null || this.activeControl !== null) {
-        return;
-      }
-      const next = await this.store.tasks.getNextQueued();
-      if (!next) {
-        return;
-      }
-      const started = await this.store.tasks.updateStatus(next.id, "running", {
-        startedAt: this.now(),
-      });
-      if (!started) return;
-      this.launchAiTask(started);
+  private startNextQueuedIfAny(): Promise<void> {
+    return this.queue.startNext();
+  }
+
+  /** The queue picked this user's queued task to run next. */
+  async startQueued(next: TaskRecord): Promise<void> {
+    const started = await this.store.tasks.updateStatus(next.id, "running", {
+      startedAt: this.now(),
     });
+    if (started) this.launchAiTask(started);
   }
 
   private async createPendingApproval(

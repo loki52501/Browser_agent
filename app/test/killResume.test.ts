@@ -541,7 +541,7 @@ describe("§11 End-to-end kill-and-resume at every waiting point", () => {
       auth: auth2,
     });
 
-    const approvalRouter = createApprovalRouter({ auth: auth2, store: store2 });
+    const approvalRouter = createApprovalRouter({ forToken: async () => ({ auth: auth2, store: store2 }) });
 
     await runner2.resumePending();
 
@@ -716,8 +716,7 @@ describe("§11 End-to-end kill-and-resume at every waiting point", () => {
     });
 
     const portalRouter = createPortalRouter({
-      handoffs: handoffs2,
-      engine: engine2,
+      forToken: async () => ({ handoffs: handoffs2, engine: engine2 }),
       onResolved: async (h) => {
         await runner2.resolveHandoff(h.id, "resumed");
       },
@@ -1167,7 +1166,7 @@ describe.skipIf(!pgAvailable)("6. Real Postgres kill-and-resume (waiting_approva
       auth: auth2,
     });
 
-    const approvalRouter = createApprovalRouter({ auth: auth2, store: pgStore2 });
+    const approvalRouter = createApprovalRouter({ forToken: async () => ({ auth: auth2, store: pgStore2 }) });
 
     await runner2.resumePending();
 

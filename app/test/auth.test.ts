@@ -643,7 +643,7 @@ describe("createApprovalRouter (§9)", () => {
     await auth.setPasscode("739104");
     const totp = await auth.setupTotp("owner@example.com", "AgentBrowser");
     const onResolved = vi.fn();
-    const router = createApprovalRouter({ auth, store, onResolved });
+    const router = createApprovalRouter({ forToken: async () => ({ auth, store }), onResolved });
     return {
       store,
       auth,

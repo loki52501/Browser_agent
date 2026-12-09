@@ -7,13 +7,14 @@ import type { Accounts, RequestMeta, SignedIn } from "./service";
 export const SESSION_COOKIE = "__Host-sid";
 
 /**
- * Who may open which part of the panel. Tasks, memory, the live browser and their event stream are
- * the owner's one harness until each user has their own, so they stay owner-only until then.
+ * Who may open which part of the panel. Every signed-in user has a harness of their own: the
+ * panel, its API and event stream, and the monitor answer with that user's tasks only (admins see
+ * everyone's runs in the monitor). Model settings and the process-wide monitor pages are admin-only.
  */
 export function panelAccess(path: string): { role: Role; stepUpWrites: boolean } {
   if (/^\/settings(\/|$)/.test(path)) return { role: "admin", stepUpWrites: true };
-  if (/^\/monitor(\/|$)/.test(path)) return { role: "admin", stepUpWrites: false };
-  return { role: "owner", stepUpWrites: false };
+  if (/^\/monitor\/api\/(system|store)(\/|$)/.test(path)) return { role: "admin", stepUpWrites: false };
+  return { role: "member", stepUpWrites: false };
 }
 
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
@@ -81,6 +82,11 @@ function userJson(u: User) {
 
 function signedInOf(res: Response): SignedIn {
   return res.locals.signedIn as SignedIn;
+}
+
+/** The user the guard signed in for this request. Only for routes mounted after the guard. */
+export function signedInUser(res: Response): User {
+  return signedInOf(res).user;
 }
 
 const bodies: express.RequestHandler[] = [express.urlencoded({ extended: false, limit: "16kb" }), express.json({ limit: "16kb" })];

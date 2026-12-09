@@ -309,7 +309,7 @@ describe("createPortalRouter (§6)", () => {
         "/signin": { title: "Sign In", elements: [] },
       },
     });
-    const router = createPortalRouter({ handoffs, engine });
+    const router = createPortalRouter({ forToken: async () => ({ handoffs, engine }) });
 
     const { handoff, rawToken } = await handoffs.create({
       taskId: "task-portal-1",

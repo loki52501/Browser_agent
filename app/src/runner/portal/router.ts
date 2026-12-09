@@ -10,8 +10,11 @@ const portalHtmlPath = path.join(currentDir, "public", "portal.html");
 
 /** Dependencies required to serve the human verification portal router. */
 export interface PortalRouterDeps {
-  handoffs: HandoffManager;
-  engine: Engine;
+  /**
+   * The hand-off manager and browser of the user whose task the token belongs to, or null. The
+   * portal has no session: the token is the boundary that names the user.
+   */
+  forToken(token: string): Promise<{ handoffs: HandoffManager; engine: Engine } | null>;
   onResolved?: (handoff: HandoffRecord) => void | Promise<void>;
 }
 
@@ -47,16 +50,17 @@ export function createPortalRouter(deps: PortalRouterDeps): Router {
   const requireToken = async (
     req: Request,
     res: Response
-  ): Promise<{ token: string; verified: HandoffRecord } | null> => {
+  ): Promise<{ token: string; verified: HandoffRecord; handoffs: HandoffManager; engine: Engine } | null> => {
     const token = extractToken(req);
-    const verified = await deps.handoffs.verifyToken(token);
-    if (!verified || !token) {
+    const owner = token ? await deps.forToken(token) : null;
+    const verified = owner ? await owner.handoffs.verifyToken(token) : null;
+    if (!owner || !verified || !token) {
       res.status(403).json({
         error: "Verification session is not active or token is invalid.",
       });
       return null;
     }
-    return { token, verified };
+    return { token, verified, handoffs: owner.handoffs, engine: owner.engine };
   };
 
   router.get("/", (_req, res) => {
@@ -71,13 +75,13 @@ export function createPortalRouter(deps: PortalRouterDeps): Router {
     let url = auth.verified.url;
     let viewport = { width: 1280, height: 720 };
     try {
-      url = await deps.engine.url();
+      url = await auth.engine.url();
     } catch {
       // Keep last known URL.
     }
-    if (deps.engine.viewport) {
+    if (auth.engine.viewport) {
       try {
-        viewport = await deps.engine.viewport();
+        viewport = await auth.engine.viewport();
       } catch {
         // Keep default viewport.
       }
@@ -96,7 +100,7 @@ export function createPortalRouter(deps: PortalRouterDeps): Router {
   router.get("/frame", async (req, res) => {
     const auth = await requireToken(req, res);
     if (!auth) return;
-    if (!deps.engine.screenshotBuffer) {
+    if (!auth.engine.screenshotBuffer) {
       res
         .status(501)
         .json({ error: "Engine does not support live portal frames." });
@@ -105,11 +109,11 @@ export function createPortalRouter(deps: PortalRouterDeps): Router {
 
     try {
       const [png, viewport, currentUrl] = await Promise.all([
-        deps.engine.screenshotBuffer(),
-        deps.engine.viewport
-          ? deps.engine.viewport()
+        auth.engine.screenshotBuffer(),
+        auth.engine.viewport
+          ? auth.engine.viewport()
           : Promise.resolve({ width: 1280, height: 720 }),
-        deps.engine.url().catch(() => auth.verified.url),
+        auth.engine.url().catch(() => auth.verified.url),
       ]);
       res.setHeader("Content-Type", "image/png");
       res.setHeader("Cache-Control", "no-store");
@@ -127,7 +131,7 @@ export function createPortalRouter(deps: PortalRouterDeps): Router {
   router.post("/click", async (req, res) => {
     const auth = await requireToken(req, res);
     if (!auth) return;
-    if (!deps.engine.mouseClick) {
+    if (!auth.engine.mouseClick) {
       res.status(501).json({ error: "Engine does not support mouseClick." });
       return;
     }
@@ -142,7 +146,7 @@ export function createPortalRouter(deps: PortalRouterDeps): Router {
     }
 
     try {
-      await deps.engine.mouseClick(x, y);
+      await auth.engine.mouseClick(x, y);
       res.json({ ok: true });
     } catch (err) {
       res
@@ -154,7 +158,7 @@ export function createPortalRouter(deps: PortalRouterDeps): Router {
   router.post("/scroll", async (req, res) => {
     const auth = await requireToken(req, res);
     if (!auth) return;
-    if (!deps.engine.mouseWheel) {
+    if (!auth.engine.mouseWheel) {
       res.status(501).json({ error: "Engine does not support mouseWheel." });
       return;
     }
@@ -166,7 +170,7 @@ export function createPortalRouter(deps: PortalRouterDeps): Router {
     }
 
     try {
-      await deps.engine.mouseWheel(deltaY);
+      await auth.engine.mouseWheel(deltaY);
       res.json({ ok: true });
     } catch (err) {
       res
@@ -178,7 +182,7 @@ export function createPortalRouter(deps: PortalRouterDeps): Router {
   router.post("/type", async (req, res) => {
     const auth = await requireToken(req, res);
     if (!auth) return;
-    if (!deps.engine.insertText) {
+    if (!auth.engine.insertText) {
       res.status(501).json({ error: "Engine does not support insertText." });
       return;
     }
@@ -192,9 +196,9 @@ export function createPortalRouter(deps: PortalRouterDeps): Router {
 
     try {
       // Never log typed text — may contain passwords, card numbers, or OTPs.
-      await deps.engine.insertText(text);
-      if (submit && deps.engine.pressKey) {
-        await deps.engine.pressKey("Enter");
+      await auth.engine.insertText(text);
+      if (submit && auth.engine.pressKey) {
+        await auth.engine.pressKey("Enter");
       }
       res.json({ ok: true });
     } catch {
@@ -205,7 +209,7 @@ export function createPortalRouter(deps: PortalRouterDeps): Router {
   router.post("/key", async (req, res) => {
     const auth = await requireToken(req, res);
     if (!auth) return;
-    if (!deps.engine.pressKey) {
+    if (!auth.engine.pressKey) {
       res.status(501).json({ error: "Engine does not support pressKey." });
       return;
     }
@@ -217,7 +221,7 @@ export function createPortalRouter(deps: PortalRouterDeps): Router {
     }
 
     try {
-      await deps.engine.pressKey(key);
+      await auth.engine.pressKey(key);
       res.json({ ok: true });
     } catch (err) {
       res.status(500).json({
@@ -232,10 +236,10 @@ export function createPortalRouter(deps: PortalRouterDeps): Router {
     const action = req.body?.action;
 
     try {
-      if (action === "back" && deps.engine.goBack) {
-        await deps.engine.goBack();
-      } else if (action === "reload" && deps.engine.reload) {
-        await deps.engine.reload();
+      if (action === "back" && auth.engine.goBack) {
+        await auth.engine.goBack();
+      } else if (action === "reload" && auth.engine.reload) {
+        await auth.engine.reload();
       } else {
         res.status(400).json({ error: "Unsupported navigation action." });
         return;
@@ -251,7 +255,7 @@ export function createPortalRouter(deps: PortalRouterDeps): Router {
   router.post("/resume", async (req, res) => {
     const auth = await requireToken(req, res);
     if (!auth) return;
-    const resolved = await deps.handoffs.resolveByToken(auth.token, "resumed");
+    const resolved = await auth.handoffs.resolveByToken(auth.token, "resumed");
     if (resolved && deps.onResolved) {
       await deps.onResolved(resolved);
     }
@@ -261,7 +265,7 @@ export function createPortalRouter(deps: PortalRouterDeps): Router {
   router.post("/cancel", async (req, res) => {
     const auth = await requireToken(req, res);
     if (!auth) return;
-    const resolved = await deps.handoffs.resolveByToken(
+    const resolved = await auth.handoffs.resolveByToken(
       auth.token,
       "cancelled"
     );

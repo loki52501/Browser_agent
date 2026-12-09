@@ -306,7 +306,8 @@ describe("where the API is mounted", () => {
   it("serves the console, the old panel and their API on the private panel app only", () => {
     const main = fs.readFileSync(path.join(__dirname, "../src/main.ts"), "utf8");
     expect(main.match(/mountWebPages\((\w+)/g)).toEqual(["mountWebPages(panelApp"]);
-    expect(main.match(/(\w+)\.use\([^)]*createPanelRouter/g)).toEqual(['panelApp.use("/", createPanelRouter']);
+    // One panel router per signed-in user, over that user's harness.
+    expect(main.match(/(\w+)\.use\("\/", perUser\(\(h\) => createPanelRouter\(h\.runner\)/g)).toEqual(['panelApp.use("/", perUser((h) => createPanelRouter(h.runner)']);
   });
 
   it("feeds the live stream from the monitor's own tracer", async () => {

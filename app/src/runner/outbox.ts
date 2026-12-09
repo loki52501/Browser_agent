@@ -1,3 +1,4 @@
+import type { UserId } from "../model/accounts";
 import type { Store } from "../model/store/Store";
 import type { ApprovalLevel, Channel, OutboxRecord } from "../model/types";
 import { NOOP_TELEMETRY, type Telemetry } from "../monitor/Telemetry";
@@ -56,7 +57,14 @@ export interface OutboxSender {
 
 /** Configuration options for `OutboxWorker`. */
 export interface OutboxWorkerOptions {
+  /** Claims every user's pending rows. */
   store: Store;
+  /**
+   * The channels that reach a row's user, and that user's store for retries. The senders are the
+   * owner's (one Telegram chat, one phone number), so a member reaches only the panel until P4.
+   * Default: every channel, and `store`.
+   */
+  userOf?: (userId: UserId) => { channels: ReadonlySet<Channel> | "all"; store: Store } | Promise<{ channels: ReadonlySet<Channel> | "all"; store: Store }>;
   batchSize?: number;
   pollIntervalMs?: number;
   baseBackoffMs?: number;
@@ -124,6 +132,7 @@ export class OutboxWorker {
   private readonly onError?: (err: unknown, row?: OutboxRecord) => void;
   private readonly telemetry: Telemetry;
   private readonly senders = new Map<Channel, OutboxSender>();
+  private readonly userOf: NonNullable<OutboxWorkerOptions["userOf"]>;
 
   private running = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
@@ -138,6 +147,7 @@ export class OutboxWorker {
     this.clock = opts.now ?? (() => new Date());
     this.onError = opts.onError;
     this.telemetry = opts.telemetry ?? NOOP_TELEMETRY;
+    this.userOf = opts.userOf ?? (() => ({ channels: "all", store: this.store }));
   }
 
   /** Registers or replaces the outbound sender for a channel. */
@@ -225,13 +235,17 @@ export class OutboxWorker {
       queueMs: Math.max(0, now.getTime() - Date.parse(row.createdAt)),
       final: typeof row.payload.status === "string",
     };
-    return this.telemetry.span(
+    return this.telemetry.forUser(row.userId).span(
       { kind: "channel.out", name: row.channel, traceId: row.taskId ?? row.id, agent: "system", ref: { table: "outbox", id: row.id }, attrs },
       async (span) => {
         try {
           const sender = this.senders.get(row.channel);
           if (!sender || !sender.isConfigured()) {
             throw new Error(`No configured sender for channel "${row.channel}"`);
+          }
+          const { channels } = await this.userOf(row.userId);
+          if (channels !== "all" && !channels.has(row.channel)) {
+            throw new Error(`Channel "${row.channel}" is not one of this user's channels`);
           }
 
           await this.deliverToSender(row, sender);
@@ -344,7 +358,8 @@ export class OutboxWorker {
     );
     const nextAttemptAt = new Date(now.getTime() + backoffMs);
 
-    await this.store.transaction(async (tx) => {
+    const { store } = await this.userOf(row.userId);
+    await store.transaction(async (tx) => {
       await tx.outbox.markRetryOrFailed(
         row.id,
         nextAttemptAt,
