@@ -28,6 +28,7 @@
     "staging:reset": "tsx scripts/staging.ts reset",
     "eval:injection": "tsx scripts/eval-injection.ts",
     "idor:sweep": "tsx scripts/idor-sweep.ts",
+    "leak:replay": "tsx scripts/leak-replay.ts",
     "harness:overhead": "node --expose-gc --import tsx scripts/harness-overhead.ts",
     "build:web": "npm --prefix web ci --no-audit --no-fund && npm --prefix web run build"
   },
