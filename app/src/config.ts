@@ -8,6 +8,8 @@ export interface AppConfig {
   chromePath: string;
   /** CDP port/URL of a running Chrome to work in (one tab per session); empty = launch our own. */
   browserCdp?: string;
+  /** Without BROWSER_CDP: launch the agent's Chromium headless (BROWSER_HEADLESS, default false). */
+  browserHeadless: boolean;
   /** Helpers open a browser tab only while free memory stays above this (MB), and stop under it. */
   memoryFloorMb: number;
   /** Expected memory of one agent tab (MB). */
@@ -136,6 +138,7 @@ export function loadConfig(
     vapiPort: parsePortEnv(env, "VAPI_PORT", 4300),
     chromePath: optionalString(env, "CHROME_PATH") ?? DEFAULT_CHROME_PATH,
     browserCdp: optionalString(env, "BROWSER_CDP"),
+    browserHeadless: parseBoolEnv(env, "BROWSER_HEADLESS", false),
     memoryFloorMb: parseIntEnv(env, "MEMORY_FLOOR_MB", 400),
     memoryTabMb: parseIntEnv(env, "MEMORY_TAB_MB", 250),
     profileDir: optionalString(env, "PROFILE_DIR") ?? ".profile",

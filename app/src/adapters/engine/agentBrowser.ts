@@ -66,6 +66,8 @@ export interface AgentBrowserEngineOptions {
   /** With cdp: the Chrome tab group this session's tab joins (one group per agent), e.g. "lead". */
   tabGroup?: string;
   joinTabGroup?: JoinTabGroup;
+  /** Without cdp: launch Chromium headless instead of in a window. */
+  headless?: boolean;
   exec?: Exec;
 }
 
@@ -515,6 +517,7 @@ export class AgentBrowserEngine implements Engine {
   private readonly chromePath: string;
   private readonly profileDir: string;
   private readonly session: string;
+  private readonly headless: boolean;
   private readonly cdp: string | undefined;
   private readonly tabGroup: { title: string; join: JoinTabGroup } | undefined;
   private readonly exec: Exec;
@@ -540,6 +543,7 @@ export class AgentBrowserEngine implements Engine {
     this.chromePath = opts.chromePath;
     this.profileDir = opts.profileDir;
     this.session = opts.session;
+    this.headless = opts.headless ?? false;
     this.cdp = opts.cdp?.trim() || undefined;
     this.tabGroup =
       this.cdp && opts.tabGroup ? { title: opts.tabGroup, join: opts.joinTabGroup ?? cdpTabGroups(this.cdp) } : undefined;
@@ -571,7 +575,7 @@ export class AgentBrowserEngine implements Engine {
     if (this.chromePath) {
       args.push("--executable-path", this.chromePath);
     }
-    args.push("--headed");
+    if (!this.headless) args.push("--headed");
     return args;
   }
 
