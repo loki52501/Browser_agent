@@ -1,5 +1,5 @@
 import type { Pool, PoolClient, QueryResultRow } from "pg";
-import type { AuditEntry, Invite, InviteRole, Role, Session, User, UserId, UserStatus } from "../accounts";
+import type { AuditEntry, Invite, InviteRole, Role, Session, User, UserId, UserReach, UserStatus } from "../accounts";
 
 type Row = QueryResultRow;
 
@@ -90,6 +90,7 @@ function mapUser(row: Row): User {
     role: row.role as Role,
     status: row.status as UserStatus,
     hasTotp: row.totp_secret_enc !== null,
+    telegramChatId: row.telegram_chat_id == null ? null : String(row.telegram_chat_id),
     createdAt: row.created_at,
   };
 }
@@ -251,7 +252,7 @@ export class AccountsStore {
   async liveSession(tokenHash: string, now: Date): Promise<{ session: Session; user: User } | null> {
     const { rows } = await this.pool.query(
       `SELECT s.*, u.username, u.phone_e164, u.phone_verified_at, u.role, u.status, u.totp_secret_enc,
-              u.created_at AS user_created_at
+              u.telegram_chat_id, u.created_at AS user_created_at
        FROM sessions s JOIN users u ON u.id = s.user_id
        WHERE s.token_hash = $1 AND s.revoked_at IS NULL
          AND s.idle_expires_at > $2 AND s.absolute_expires_at > $2 AND u.status = 'active'`,
@@ -461,6 +462,178 @@ export class AccountsStore {
       [sessionId, now],
     );
     return rows[0] ? { userId: rows[0].user_id as UserId, role: rows[0].role as Role } : null;
+  }
+
+  /** The active user who linked this Telegram chat. */
+  async userByTelegramChat(chatId: string): Promise<User | null> {
+    if (!/^-?\d{1,19}$/.test(chatId)) return null;
+    const { rows } = await this.pool.query(`SELECT * FROM users WHERE telegram_chat_id = $1 AND status = 'active'`, [chatId]);
+    return rows[0] ? mapUser(rows[0]) : null;
+  }
+
+  /** The active user whose verified phone this is. An unverified number names no one. */
+  async userByVerifiedPhone(phone: string): Promise<User | null> {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM users WHERE phone_e164 = $1 AND phone_verified_at IS NOT NULL AND status = 'active'`,
+      [phone],
+    );
+    return rows[0] ? mapUser(rows[0]) : null;
+  }
+
+  async reachOf(userId: UserId): Promise<UserReach> {
+    const { rows } = await this.pool.query(
+      `SELECT telegram_chat_id, CASE WHEN phone_verified_at IS NOT NULL THEN phone_e164 END AS phone
+       FROM users WHERE id = $1 AND status = 'active'`,
+      [userId],
+    );
+    return {
+      telegramChatId: rows[0]?.telegram_chat_id == null ? null : String(rows[0].telegram_chat_id),
+      phone: rows[0]?.phone ?? null,
+    };
+  }
+
+  /**
+   * Records a phone check unless this user, or anyone, already had `limit` calls to this number
+   * since `windowStart`. The user's row is locked meanwhile, so two clicks cannot both pass the count.
+   */
+  async openPhoneCheck(input: {
+    userId: UserId;
+    phone: string;
+    codeHash: string;
+    now: Date;
+    expiresAt: Date;
+    windowStart: Date;
+    limit: number;
+  }): Promise<{ kind: "ok"; id: string } | { kind: "throttled"; retryAt: Date }> {
+    return this.transaction(async (client) => {
+      await client.query(`SELECT 1 FROM users WHERE id = $1 FOR UPDATE`, [input.userId]);
+      const { rows: recent } = await client.query(
+        `SELECT created_at, user_id = $1 AS mine, phone_e164 = $2 AS same_number FROM phone_checks
+         WHERE (user_id = $1 OR phone_e164 = $2) AND created_at > $3 ORDER BY created_at`,
+        [input.userId, input.phone, input.windowStart],
+      );
+      for (const key of ["mine", "same_number"] as const) {
+        const hits = recent.filter((r) => r[key]);
+        if (hits.length >= input.limit) {
+          const oldest: Date = hits[hits.length - input.limit].created_at;
+          return { kind: "throttled", retryAt: new Date(oldest.getTime() + (input.now.getTime() - input.windowStart.getTime())) };
+        }
+      }
+      const { rows } = await client.query(
+        `INSERT INTO phone_checks (user_id, phone_e164, code_hash, expires_at, created_at) VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+        [input.userId, input.phone, input.codeHash, input.expiresAt, input.now],
+      );
+      return { kind: "ok", id: String(rows[0].id) };
+    });
+  }
+
+  async setPhoneCheckCall(id: string, vapiCallId: string): Promise<void> {
+    await this.pool.query(`UPDATE phone_checks SET vapi_call_id = $2 WHERE id = $1`, [id, vapiCallId]);
+  }
+
+  /** True when this Vapi call is one the app placed to read a code. */
+  async isPhoneCheckCall(vapiCallId: string): Promise<boolean> {
+    const { rows } = await this.pool.query(`SELECT 1 FROM phone_checks WHERE vapi_call_id = $1`, [vapiCallId]);
+    return rows.length > 0;
+  }
+
+  /** The user's newest check that is unused and unexpired, for the number they have now. */
+  async openPhoneCheckFor(userId: UserId, now: Date): Promise<{ id: string; phone: string; codeHash: string; attempts: number } | null> {
+    const { rows } = await this.pool.query(
+      `SELECT c.id, c.phone_e164, c.code_hash, c.attempts FROM phone_checks c JOIN users u ON u.id = c.user_id
+       WHERE c.user_id = $1 AND c.used_at IS NULL AND c.expires_at > $2 AND c.phone_e164 = u.phone_e164
+       ORDER BY c.created_at DESC LIMIT 1`,
+      [userId, now],
+    );
+    const r = rows[0];
+    return r ? { id: String(r.id), phone: r.phone_e164, codeHash: r.code_hash, attempts: Number(r.attempts) } : null;
+  }
+
+  /** Counts one try at a check's code; false once `max` tries were spent. */
+  async spendPhoneCheckAttempt(id: string, max: number): Promise<boolean> {
+    const { rowCount } = await this.pool.query(
+      `UPDATE phone_checks SET attempts = attempts + 1 WHERE id = $1 AND attempts < $2 AND used_at IS NULL`,
+      [id, max],
+    );
+    return (rowCount ?? 0) > 0;
+  }
+
+  /** Uses the check and marks the phone verified, if the user still has that number. */
+  async confirmPhoneCheck(id: string, userId: UserId, phone: string, now: Date): Promise<boolean> {
+    return this.transaction(async (client) => {
+      const used = await client.query(`UPDATE phone_checks SET used_at = $2 WHERE id = $1 AND used_at IS NULL`, [id, now]);
+      if (!used.rowCount) return false;
+      const verified = await client.query(
+        `UPDATE users SET phone_verified_at = $3, updated_at = now() WHERE id = $1 AND phone_e164 = $2`,
+        [userId, phone, now],
+      );
+      return (verified.rowCount ?? 0) > 0;
+    });
+  }
+
+  async createTelegramCode(userId: UserId, codeHash: string, expiresAt: Date, now: Date): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO telegram_link_codes (user_id, code_hash, expires_at, created_at) VALUES ($1, $2, $3, $4)`,
+      [userId, codeHash, expiresAt, now],
+    );
+  }
+
+  /**
+   * Links the chat to the active user whose unused, unexpired code this is, using the code. A chat
+   * linked to someone else stays theirs: nothing changes and the code stays usable.
+   */
+  async useTelegramCode(
+    codeHash: string,
+    chatId: string,
+    now: Date,
+  ): Promise<{ kind: "linked"; userId: UserId; previousChatId: string | null } | { kind: "already_linked"; userId: UserId } | { kind: "invalid" } | { kind: "chat_taken"; userId: UserId }> {
+    return this.transaction(async (client) => {
+      const { rows } = await client.query(
+        `SELECT c.id, c.user_id, u.telegram_chat_id FROM telegram_link_codes c JOIN users u ON u.id = c.user_id
+         WHERE c.code_hash = $1 AND c.used_at IS NULL AND c.expires_at > $2 AND u.status = 'active'
+         FOR UPDATE OF c`,
+        [codeHash, now],
+      );
+      const code = rows[0];
+      if (!code) return { kind: "invalid" };
+      const userId = code.user_id as UserId;
+      const holder = await client.query(`SELECT id FROM users WHERE telegram_chat_id = $1`, [chatId]);
+      if (holder.rows[0] && holder.rows[0].id !== userId) return { kind: "chat_taken", userId };
+      await client.query(`UPDATE telegram_link_codes SET used_at = $2, chat_id = $3 WHERE id = $1`, [code.id, now, chatId]);
+      if (holder.rows[0]) return { kind: "already_linked", userId };
+      await client.query(`UPDATE users SET telegram_chat_id = $2, updated_at = now() WHERE id = $1`, [userId, chatId]);
+      return { kind: "linked", userId, previousChatId: code.telegram_chat_id == null ? null : String(code.telegram_chat_id) };
+    });
+  }
+
+  async unlinkTelegram(userId: UserId): Promise<string | null> {
+    const { rows } = await this.pool.query(
+      `UPDATE users u SET telegram_chat_id = NULL, updated_at = now() FROM users old
+       WHERE u.id = $1 AND old.id = u.id AND u.telegram_chat_id IS NOT NULL RETURNING old.telegram_chat_id`,
+      [userId],
+    );
+    return rows[0] ? String(rows[0].telegram_chat_id) : null;
+  }
+
+  /** Links the chat to the owner when the owner has none and no one else has it. True when it linked. */
+  async linkOwnerChat(chatId: string): Promise<boolean> {
+    const { rowCount } = await this.pool.query(
+      `UPDATE users SET telegram_chat_id = $1, updated_at = now()
+       WHERE role = 'owner' AND telegram_chat_id IS NULL
+         AND NOT EXISTS (SELECT 1 FROM users WHERE telegram_chat_id = $1)`,
+      [chatId],
+    );
+    return (rowCount ?? 0) > 0;
+  }
+
+  /** Marks the owner's phone verified when it is this number and is not verified yet. True when it did. */
+  async verifyOwnerPhone(phone: string, now: Date): Promise<boolean> {
+    const { rowCount } = await this.pool.query(
+      `UPDATE users SET phone_verified_at = $2, updated_at = now()
+       WHERE role = 'owner' AND phone_e164 = $1 AND phone_verified_at IS NULL`,
+      [phone, now],
+    );
+    return (rowCount ?? 0) > 0;
   }
 
   private async transaction<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {

@@ -40,6 +40,7 @@ const EXPECTED_TABLES = [
   "phone_checks",
   "audit_log",
   "login_throttle",
+  "telegram_link_codes",
 ] as const;
 
 /** CATScan telemetry (006): no foreign keys to the app's tables, deleted on their own schedule. */
@@ -140,6 +141,7 @@ describe("SQL migrations", () => {
       "008_owner_time_zone.sql",
       "009_accounts.sql",
       "010_harness_rls.sql",
+      "011_channel_links.sql",
     ]);
     expect(DEFAULT_MIGRATIONS_DIR).toBe(MIGRATIONS_DIR);
   });
@@ -278,6 +280,7 @@ describe("migrator", () => {
       "008_owner_time_zone.sql",
       "009_accounts.sql",
       "010_harness_rls.sql",
+      "011_channel_links.sql",
     ]);
     expect(mock.released).toBe(true);
 
@@ -287,8 +290,8 @@ describe("migrator", () => {
 
     const beginCount = sqlTexts.filter((s) => s === "BEGIN").length;
     const commitCount = sqlTexts.filter((s) => s === "COMMIT").length;
-    expect(beginCount).toBe(9);
-    expect(commitCount).toBe(9);
+    expect(beginCount).toBe(10);
+    expect(commitCount).toBe(10);
 
     const insertParams = mock.queries
       .filter((q) => q.sql.startsWith("INSERT INTO schema_migrations"))
@@ -303,6 +306,7 @@ describe("migrator", () => {
       "008_owner_time_zone.sql",
       "009_accounts.sql",
       "010_harness_rls.sql",
+      "011_channel_links.sql",
     ]);
   });
 

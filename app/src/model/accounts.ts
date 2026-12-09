@@ -33,6 +33,8 @@ export interface User {
   role: Role;
   status: UserStatus;
   hasTotp: boolean;
+  /** The Telegram chat this user linked with `/link`, or null. */
+  telegramChatId: string | null;
   createdAt: Date;
 }
 
@@ -74,8 +76,25 @@ export const REAUTH_WINDOW_MS = 10 * MINUTE_MS;
 export const SESSION_TOUCH_MS = MINUTE_MS;
 export const INVITE_TTL_MS = 7 * DAY_MS;
 
+/** A phone check: the code a call reads out works for 10 minutes and 5 tries. */
+export const PHONE_CHECK_TTL_MS = 10 * MINUTE_MS;
+export const PHONE_CHECK_MAX_ATTEMPTS = 5;
+/** Calls that read a code, per hour: this many per user and this many per number. */
+export const PHONE_CHECK_CALLS_PER_HOUR = 3;
+export const PHONE_CHECK_WINDOW_MS = 60 * MINUTE_MS;
+/** A Telegram link code works once, for 10 minutes. */
+export const TELEGRAM_CODE_TTL_MS = 10 * MINUTE_MS;
+
+/** Where a user is reached off the panel: the chat they linked and the phone a call verified (null until then). */
+export interface UserReach {
+  telegramChatId: string | null;
+  phone: string | null;
+}
+
+export type TelegramLinkOutcome = "linked" | "already_linked" | "invalid" | "chat_taken" | "throttled";
+
 /** Failures allowed before backoff starts, per bucket. An IP serves many usernames, so it gets more. */
-export const THROTTLE_FREE = { user: 5, ip: 20 } as const;
+export const THROTTLE_FREE = { user: 5, ip: 20, telegram: 5 } as const;
 export const THROTTLE_MAX_DELAY_SECONDS = 15 * 60;
 /** A bucket that has been quiet this long starts over. */
 export const THROTTLE_QUIET_MS = 60 * MINUTE_MS;
