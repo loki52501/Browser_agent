@@ -11,6 +11,7 @@
     "test": "vitest run",
     "migrate": "tsx scripts/migrate.ts",
     "setup-auth": "tsx scripts/setup-auth.ts",
+    "user:bootstrap": "tsx scripts/user-bootstrap.ts",
     "memory": "tsx scripts/memory-tool.ts",
     "eval:memory": "tsx scripts/eval-memory.ts",
     "smoke": "tsx scripts/smoke.ts",
