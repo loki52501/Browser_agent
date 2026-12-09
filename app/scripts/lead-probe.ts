@@ -13,6 +13,9 @@
  *   prompt=FILE with the system prompt read from FILE
  *   mem=PREFIX  only the memory lines that start with [PREFIX] (rule, episode, ...)
  *   mem-PREFIX  the memory without the lines that start with [PREFIX]
+ * It writes nothing to the store. A pick shows note kinds (reason:criteria) and run_helpers as
+ * run_helpers:N[start hosts], with dupUrl when two helpers share a startUrl; PROBE_VERBOSE=1
+ * prints each sample's tool inputs to stderr.
  * PROBE_NO_MEMORY=1 turns memory off with any variant. PROBE_SKIP_TEXT drops memory lines containing that text (e.g. the episode of the task itself).
  */
 import fs from "node:fs";
@@ -23,6 +26,7 @@ import { TwoStageRetriever } from "../src/model/memory/retrieval";
 import { DefaultSignatureBuilder } from "../src/model/memory/signature";
 import { RuleJudge } from "../src/adapters/judge/ruleJudge";
 import { createPgStore } from "../src/model/store/pgStore";
+import { formatOwnerNow } from "../src/runner/completion";
 import { buildLlmContext } from "../src/runner/contextBuilder";
 import { toolsForTurn } from "../src/runner/orchestration";
 import { TaskRunner } from "../src/runner/taskRunner";
@@ -34,6 +38,10 @@ const turn = Number(turnArg);
 
 const config = loadConfig();
 const store = createPgStore(config.databaseUrl);
+// Read-only: memory retrieval would log itself and count retrievals in the live store.
+store.retrievalLogs.append = async () => ({}) as never;
+store.knowledge.recordStats = async () => null;
+store.skills.recordStats = async () => null;
 const llm = new AnthropicLlm({ apiKey: config.anthropicApiKey!, model: config.plannerModel });
 const persona = new PersonaManager(store);
 const judge = new RuleJudge();
@@ -83,19 +91,32 @@ const context = buildLlmContext({
   stablePersonaText: await persona.formatStableFactsBlock(),
   retrievedMemoryText: memoryText,
   systemPrompt,
+  // The time the task ran, sent as the runner sends the owner's local time (UTC here).
+  now: formatOwnerNow(new Date(task.createdAt), "UTC"),
   fullTurnsKept: settings.fullTurnsKept,
   contextTokenBudget: settings.contextTokenBudget,
 });
 
 if (process.env.PROBE_DUMP) fs.writeFileSync(process.env.PROBE_DUMP, JSON.stringify({ memory, previousTaskSummary, context }, null, 2));
 
+/** run_helpers:N with each helper's start host, and "dupUrl" when two helpers share a startUrl. */
+function helpersLabel(helpers: Array<{ startUrl?: string }> = []): string {
+  const urls = helpers.map((h) => h.startUrl ?? "-");
+  const hosts = urls.map((u) => (URL.canParse(u) ? new URL(u).host.replace(/^www\./, "") : u));
+  return `run_helpers:${helpers.length}[${hosts.join(",")}]${new Set(urls).size < urls.length ? "dupUrl" : ""}`;
+}
+
 const samples = Number(samplesArg);
 const picks = await Promise.all(
   Array.from({ length: samples }, async () => {
     const res = await llm.call({ systemBlocks: context.systemBlocks, tools: context.tools, messages: context.messages, effort: "low" });
-    return (res.toolUses ?? []).map((u: { name: string; input: Record<string, unknown> }) =>
-      u.name === "act" ? `act:${(u.input.steps as Array<{ action: string }>)?.[0]?.action}` : u.name,
-    ).join("+") || "(text)";
+    if (process.env.PROBE_VERBOSE) console.error(JSON.stringify(res.toolUses ?? res.text));
+    return (res.toolUses ?? []).map((u: { name: string; input: Record<string, unknown> }) => {
+      if (u.name === "act") return `act:${(u.input.steps as Array<{ action: string }>)?.[0]?.action}`;
+      if (u.name === "reason" || u.name === "note") return `${u.name}:${u.input.kind}`;
+      if (u.name === "run_helpers") return helpersLabel(u.input.helpers as Array<{ startUrl?: string }>);
+      return u.name;
+    }).join("+") || "(text)";
   }),
 );
 const tally = new Map<string, number>();
