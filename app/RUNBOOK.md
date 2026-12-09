@@ -150,17 +150,40 @@ The panel app listens on `127.0.0.1` at `PANEL_PORT` (default `4200`) and serves
 | `/monitor` | CATScan: traces, models, tools, scripts, channels, store and system screens. |
 | `/settings` | Model providers and their models, the model per role, the limits, and the owner's time zone. |
 
-These pages and their APIs (`/monitor/api`, `/settings/api`) have no login. Anyone who reaches port 4200 can read stored prompts and change the model settings. The app mounts them only on the panel app, never on the phone app at `VAPI_PORT` (`4300`).
+Every page and API on this port needs a signed-in session, except `/approve` and `/portal`, which use their one-time links. The app mounts them only on the panel app, never on the phone app at `VAPI_PORT` (`4300`).
 
-> Never publish port 4200 with Tailscale Funnel, Caddy or any other proxy. Publish only port 4300.
+| Address | Who |
+|---|---|
+| `/login`, `/invite/<token>` | Anyone with the page. |
+| `/account` | Any signed-in user: password, authenticator, phone, sessions. Admins also invite here. |
+| `/settings`, `/settings/api` | Admins and the owner. A change needs the password or authenticator code from the last 10 minutes. |
+| `/monitor`, `/monitor/api` | Admins and the owner. |
+| `/`, `/api/*`, `/events`, `/legacy` | The owner only, until each user has a harness of their own. |
+| `/admin/api` | Admins and the owner: `GET users`, `POST invites`, `POST users/<id>/disable`, `PUT users/<id>/role`. |
 
-To open the pages from another machine, use your tailnet (`http://<machine>:4200`) or an SSH tunnel:
+Set up the owner once, after the app has started on this version (it applies migration 009):
+
+```bash
+npm run user:bootstrap
+```
+
+It asks for a username, phone, password and, if there is none yet, an authenticator. The authenticator you set up with `setup-auth` carries over: sign-ins and money approvals both ask for its code. Running it again changes nothing.
+
+Invite someone (the link works once, for 7 days):
+
+```bash
+npm run user:invite -- --role member --phone +14155550123
+```
+
+Set `PANEL_PUBLIC_URL` to the address people open (for example your `tailscale serve` URL) so the link starts with it.
+
+The session cookie is `__Host-sid` with `Secure`, so browsers keep it only over HTTPS or on `localhost`. Open the panel at `http://localhost:4200` through an SSH tunnel, or over HTTPS with `tailscale serve`:
 
 ```bash
 ssh -L 4200:127.0.0.1:4200 user@server
 ```
 
-Then open `http://localhost:4200`.
+> Never publish port 4200 with Tailscale Funnel, Caddy or any other public proxy. Publish only port 4300.
 
 ---
 
