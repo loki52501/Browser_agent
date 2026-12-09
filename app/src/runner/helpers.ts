@@ -14,10 +14,11 @@ import type { Engine } from "../adapters/engine/Engine";
 import type { LlmAdapter, LlmContentBlock, LlmMessage, LlmToolDefinition } from "../adapters/llm/Llm";
 import { formatSearchResults, type WebTools } from "../adapters/web/parallel";
 import { DEFAULT_AGENT_LIMITS, type AgentLimits } from "../model/providers";
-import type { GateFacts, PageSignature, Snapshot, Step } from "../model/types";
+import type { GateFacts, PageSignature, PersonaFact, Snapshot, Step } from "../model/types";
 import { NOOP_TELEMETRY, type Telemetry } from "../monitor/Telemetry";
 import type { Gate } from "./Runner";
 import { isConsentDismissal } from "./consent";
+import { leakyUrlCheck, recordLeakBlock, stepLeak } from "./leakGuard";
 import type { MemoryGuard } from "./memoryGuard";
 import { readPages } from "./readPage";
 import { seek } from "./seek";
@@ -44,6 +45,8 @@ export interface HelperRunInput {
   /** The owner's success criteria the lead recorded, so a helper aims at what matters. */
   criteria?: readonly string[];
   briefs: HelperBrief[];
+  /** The owner's saved details, which a helper's URLs and fields must not carry out. */
+  facts?: readonly PersonaFact[];
   isCancelled?: () => boolean;
   onProgress?: (line: string) => void;
 }
@@ -305,7 +308,13 @@ export class ParallelHelperRunner implements HelperRunner {
       ...(reason ? { reason } : {}),
     });
     const memory = this.deps.memory;
-    const firstUrl = brief.startUrl && /^https?:\/\//i.test(brief.startUrl) && this.deps.gate.checkOrigin(brief.startUrl, true).allowed ? brief.startUrl : "https://duckduckgo.com/";
+    const firstUrl =
+      brief.startUrl &&
+      /^https?:\/\//i.test(brief.startUrl) &&
+      this.deps.gate.checkOrigin(brief.startUrl, true).allowed &&
+      !leakyUrlCheck(input.facts ?? [], this.telemetry, "navigate", { session: "helper", via: "startUrl" })(brief.startUrl)
+        ? brief.startUrl
+        : "https://duckduckgo.com/";
     const tab: { engine: Engine | null; profileDir: string | null } = { engine: null, profileDir: null };
     /** The helper's tab, opened on first use once memory admits it; null when it does not. */
     const openTab = async (): Promise<Engine | null> => {
@@ -413,7 +422,7 @@ export class ParallelHelperRunner implements HelperRunner {
             return finish(status, report || "(empty report)");
           }
           const out = await this.telemetry.span({ kind: "tool", name: use.name, attrs: { turn: turns } }, async (span) => {
-            const result = await this.runTool(openTab, use.name, use.input, id, turns, urls, progress, limits.seekMaxMoves);
+            const result = await this.runTool(openTab, use.name, use.input, id, turns, urls, progress, limits.seekMaxMoves, input.facts ?? []);
             if (result.isError) span.status("error");
             if (result.screenshot) span.set({ screenshot: result.screenshot });
             span.payload({ input: use.input, output: result.content });
@@ -442,6 +451,7 @@ export class ParallelHelperRunner implements HelperRunner {
     urls: Set<string>,
     progress: (line: string) => void,
     seekMaxMoves: number,
+    facts: readonly PersonaFact[],
   ): Promise<{
     content: string | Array<{ type: "text"; text: string } | { type: "image"; mediaType: "image/png"; base64Data: string }>;
     isError?: boolean;
@@ -452,7 +462,7 @@ export class ParallelHelperRunner implements HelperRunner {
       if (name === "read_page") {
         const webTools = this.deps.webTools;
         if (!webTools) return { content: "read_page is not configured.", isError: true };
-        const out = await readPages((i) => webTools.extract(i), args, this.deps.readOwnHosts?.() ?? []);
+        const out = await readPages((i) => webTools.extract(i), args, this.deps.readOwnHosts?.() ?? [], leakyUrlCheck(facts, this.telemetry, "read_page", { session: "helper" }));
         for (const r of Array.isArray(out.json.reads) ? (out.json.reads as Array<{ url: string }>) : []) urls.add(r.url);
         progress(`read ${Array.isArray(out.json.reads) ? out.json.reads.length : 0} pages`);
         return { content: out.text, ...(out.isError ? { isError: true } : {}) };
@@ -497,7 +507,7 @@ export class ParallelHelperRunner implements HelperRunner {
             screenshotDir: this.deps.screenshotDir,
             shotPrefix: `helper-${id}-t${turn}`,
             maxMoves: seekMaxMoves,
-            gateCheck: (step) => this.check(engine, step),
+            gateCheck: (step) => this.check(engine, step, facts),
             telemetry: this.telemetry,
           },
           { goal: typeof args.goal === "string" ? args.goal : "", maxMoves: typeof args.maxMoves === "number" ? args.maxMoves : undefined },
@@ -523,7 +533,7 @@ export class ParallelHelperRunner implements HelperRunner {
             lines.push(`refused: unsupported or incomplete step ${JSON.stringify(r)}`);
             return { content: lines.join("\n"), isError: true };
           }
-          const verdict = await this.check(engine, step);
+          const verdict = await this.check(engine, step, facts);
           if (verdict) {
             lines.push(`refused ${stepText(step)}: ${verdict}`);
             progress(`refused ${stepText(step)}`);
@@ -563,7 +573,13 @@ export class ParallelHelperRunner implements HelperRunner {
   }
 
   /** The gate for one helper step: null when allowed, else why it is refused. */
-  private async check(engine: Engine, step: Step): Promise<string | null> {
+  private async check(engine: Engine, step: Step, facts: readonly PersonaFact[]): Promise<string | null> {
+    const leak = stepLeak(step, facts);
+    if (leak) {
+      const url = step.action === "navigate" ? step.url : await engine.url().catch(() => "");
+      await recordLeakBlock(this.telemetry, step.action, signatureFor(url).site || null, leak, { session: "helper" });
+      return leak.reason;
+    }
     if (step.action === "navigate") {
       const origin = this.deps.gate.checkOrigin(step.url, true);
       return origin.allowed ? null : (origin.reason ?? `navigation to ${step.url} refused`);
