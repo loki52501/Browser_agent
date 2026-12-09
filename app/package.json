@@ -27,6 +27,8 @@
     "staging:stop": "tsx scripts/staging.ts stop",
     "staging:reset": "tsx scripts/staging.ts reset",
     "eval:injection": "tsx scripts/eval-injection.ts",
+    "idor:sweep": "tsx scripts/idor-sweep.ts",
+    "harness:overhead": "node --expose-gc --import tsx scripts/harness-overhead.ts",
     "build:web": "npm --prefix web ci --no-audit --no-fund && npm --prefix web run build"
   },
   "dependencies": {
