@@ -572,12 +572,11 @@ describe("PgStore unit tests (mocked pg Pool)", () => {
           ],
         };
       }
-      if (sql.startsWith("INSERT INTO auth_secrets")) {
+      if (sql.startsWith("UPDATE users SET approval_passcode_hash")) {
         return {
           rows: [
             {
-              id: 1,
-              passcode_hash: "argon2-hash",
+              approval_passcode_hash: "argon2-hash",
               totp_secret_enc: null,
               email_fallback_hash: null,
               email_fallback_expires_at: null,
@@ -806,6 +805,7 @@ describe.skipIf(!pgAvailable)("PgStore live Postgres integration", () => {
       "006_telemetry.sql",
       "007_model_settings.sql",
       "008_owner_time_zone.sql",
+      "009_accounts.sql",
     ]);
 
     const second = await runMigrations(pool);
@@ -838,7 +838,9 @@ describe.skipIf(!pgAvailable)("PgStore live Postgres integration", () => {
         "handoffs",
         "calls",
         "outbox",
-        "auth_secrets",
+        "users",
+        "sessions",
+        "audit_log",
         "schema_migrations",
       ]),
     );

@@ -637,10 +637,9 @@ function mapRetrievalLog(row: DbRow): RetrievalLogRecord {
 
 function mapAuthSecrets(row: DbRow): AuthSecretRecord {
   return {
-    id: Number(row.id),
     passcodeHash:
-      row.passcode_hash !== null && row.passcode_hash !== undefined
-        ? String(row.passcode_hash)
+      row.approval_passcode_hash !== null && row.approval_passcode_hash !== undefined
+        ? String(row.approval_passcode_hash)
         : null,
     totpEncryptedSecret:
       row.totp_secret_enc !== null && row.totp_secret_enc !== undefined
@@ -2349,19 +2348,14 @@ export class PgStore implements Store {
 
   authSecrets: Store["authSecrets"] = {
     get: async (): Promise<AuthSecretRecord | null> => {
-      const res = await this.query<DbRow>(
-        `SELECT * FROM auth_secrets WHERE id = 1`,
-      );
+      const res = await this.query<DbRow>(`SELECT * FROM users WHERE role = 'owner'`);
       return res.rows[0] ? mapAuthSecrets(res.rows[0]) : null;
     },
 
     upsertPasscode: async (hash: string): Promise<AuthSecretRecord> => {
       const res = await this.query<DbRow>(
-        `INSERT INTO auth_secrets (id, passcode_hash, updated_at)
-         VALUES (1, $1, now())
-         ON CONFLICT (id) DO UPDATE SET
-           passcode_hash = EXCLUDED.passcode_hash,
-           updated_at = now()
+        `UPDATE users SET approval_passcode_hash = $1, updated_at = now()
+         WHERE role = 'owner'
          RETURNING *`,
         [hash],
       );
@@ -2370,11 +2364,8 @@ export class PgStore implements Store {
 
     upsertTotp: async (encryptedSecret: string): Promise<AuthSecretRecord> => {
       const res = await this.query<DbRow>(
-        `INSERT INTO auth_secrets (id, totp_secret_enc, updated_at)
-         VALUES (1, $1, now())
-         ON CONFLICT (id) DO UPDATE SET
-           totp_secret_enc = EXCLUDED.totp_secret_enc,
-           updated_at = now()
+        `UPDATE users SET totp_secret_enc = $1, updated_at = now()
+         WHERE role = 'owner'
          RETURNING *`,
         [encryptedSecret],
       );
@@ -2386,12 +2377,9 @@ export class PgStore implements Store {
       expiresAt: string | Date,
     ): Promise<AuthSecretRecord> => {
       const res = await this.query<DbRow>(
-        `INSERT INTO auth_secrets (id, email_fallback_hash, email_fallback_expires_at, updated_at)
-         VALUES (1, $1, $2::timestamptz, now())
-         ON CONFLICT (id) DO UPDATE SET
-           email_fallback_hash = EXCLUDED.email_fallback_hash,
-           email_fallback_expires_at = EXCLUDED.email_fallback_expires_at,
-           updated_at = now()
+        `UPDATE users
+         SET email_fallback_hash = $1, email_fallback_expires_at = $2::timestamptz, updated_at = now()
+         WHERE role = 'owner'
          RETURNING *`,
         [hash, toIso(expiresAt)],
       );
@@ -2400,9 +2388,9 @@ export class PgStore implements Store {
 
     clearFallbackCode: async (): Promise<void> => {
       await this.query(
-        `UPDATE auth_secrets
+        `UPDATE users
          SET email_fallback_hash = NULL, email_fallback_expires_at = NULL, updated_at = now()
-         WHERE id = 1`,
+         WHERE role = 'owner'`,
       );
     },
   };

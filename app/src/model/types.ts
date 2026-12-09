@@ -604,9 +604,8 @@ export interface PersonaPreference {
   updatedAt: string;
 }
 
-/** Singleton table record storing hashed passcode, encrypted TOTP secret, and email fallback hash. */
+/** The owner's approval secrets (on the owner's users row): hashed passcode, encrypted TOTP secret, and email fallback hash. */
 export interface AuthSecretRecord {
-  id: number;
   passcodeHash: string | null;
   totpEncryptedSecret: string | null;
   fallbackCodeHash: string | null;

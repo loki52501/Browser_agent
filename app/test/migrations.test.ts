@@ -34,6 +34,12 @@ const EXPECTED_TABLES = [
   "auth_secrets",
   "model_providers",
   "model_settings",
+  "users",
+  "invites",
+  "sessions",
+  "phone_checks",
+  "audit_log",
+  "login_throttle",
 ] as const;
 
 /** CATScan telemetry (006): no foreign keys to the app's tables, deleted on their own schedule. */
@@ -132,6 +138,7 @@ describe("SQL migrations", () => {
       "006_telemetry.sql",
       "007_model_settings.sql",
       "008_owner_time_zone.sql",
+      "009_accounts.sql",
     ]);
     expect(DEFAULT_MIGRATIONS_DIR).toBe(MIGRATIONS_DIR);
   });
@@ -268,6 +275,7 @@ describe("migrator", () => {
       "006_telemetry.sql",
       "007_model_settings.sql",
       "008_owner_time_zone.sql",
+      "009_accounts.sql",
     ]);
     expect(mock.released).toBe(true);
 
@@ -277,8 +285,8 @@ describe("migrator", () => {
 
     const beginCount = sqlTexts.filter((s) => s === "BEGIN").length;
     const commitCount = sqlTexts.filter((s) => s === "COMMIT").length;
-    expect(beginCount).toBe(7);
-    expect(commitCount).toBe(7);
+    expect(beginCount).toBe(8);
+    expect(commitCount).toBe(8);
 
     const insertParams = mock.queries
       .filter((q) => q.sql.startsWith("INSERT INTO schema_migrations"))
@@ -291,6 +299,7 @@ describe("migrator", () => {
       "006_telemetry.sql",
       "007_model_settings.sql",
       "008_owner_time_zone.sql",
+      "009_accounts.sql",
     ]);
   });
 

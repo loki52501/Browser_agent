@@ -1688,7 +1688,6 @@ export class FakeStore implements Store {
   private ensureAuthSecrets(): AuthSecretRecord {
     if (!this.state.authSecrets) {
       this.state.authSecrets = {
-        id: 1,
         passcodeHash: null,
         totpEncryptedSecret: null,
         fallbackCodeHash: null,
