@@ -8,6 +8,7 @@
  *   npm run staging -- status
  *
  * STAGING_REAL_LLM=1 at start points the model gateway at Anthropic under STAGING_SPEND_CAP_USD.
+ * The spend total lives in .staging/spend.json and survives restarts and resets; delete it to start over.
  */
 import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";

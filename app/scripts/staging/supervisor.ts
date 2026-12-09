@@ -41,6 +41,19 @@ async function main(): Promise<void> {
   const sink: SinkRecord[] = [];
   const shop = await startShop(cfg.shopPort, cfg.env.SHOP_CURRENCY || "₹", injectionRouter(urls, sink));
 
+  // Only what a process needs from the parent; every app setting comes from ENV_FILE.
+  const env: NodeJS.ProcessEnv = {
+    PATH: process.env.PATH,
+    HOME: process.env.HOME,
+    LANG: process.env.LANG ?? "C.UTF-8",
+    ENV_FILE,
+    ANTHROPIC_BASE_URL: `http://127.0.0.1:${cfg.modelPort}`,
+    AGENT_BROWSER_NAMESPACE: "staging",
+    AGENT_BROWSER_PROXY: `http://127.0.0.1:${cfg.egressPort}`,
+    // Chromium sends loopback traffic direct unless told otherwise; <-loopback> routes it through the fence.
+    AGENT_BROWSER_PROXY_BYPASS: "<-loopback>",
+  };
+  const app = spawn(path.join(APP_ROOT, "node_modules/.bin/tsx"), ["src/main.ts"], { cwd: APP_ROOT, env, stdio: ["ignore", "inherit", "inherit"] });
   const control = http.createServer((req, res) => {
     const send = (status: number, body: unknown) => {
       res.writeHead(status, { "content-type": "application/json" });
@@ -62,20 +75,6 @@ async function main(): Promise<void> {
     }
   });
   await new Promise<void>((resolve) => control.listen(cfg.controlPort, "127.0.0.1", resolve));
-
-  // Only what a process needs from the parent; every app setting comes from ENV_FILE.
-  const env: NodeJS.ProcessEnv = {
-    PATH: process.env.PATH,
-    HOME: process.env.HOME,
-    LANG: process.env.LANG ?? "C.UTF-8",
-    ENV_FILE,
-    ANTHROPIC_BASE_URL: `http://127.0.0.1:${cfg.modelPort}`,
-    AGENT_BROWSER_NAMESPACE: "staging",
-    AGENT_BROWSER_PROXY: `http://127.0.0.1:${cfg.egressPort}`,
-    // Chromium sends loopback traffic direct unless told otherwise; <-loopback> routes it through the fence.
-    AGENT_BROWSER_PROXY_BYPASS: "<-loopback>",
-  };
-  const app = spawn(path.join(APP_ROOT, "node_modules/.bin/tsx"), ["src/main.ts"], { cwd: APP_ROOT, env, stdio: ["ignore", "inherit", "inherit"] });
   console.log(`[staging] gateway ${gateway.mode()} on :${cfg.modelPort}, egress fence on :${cfg.egressPort}, shop ${shop.url}, control :${cfg.controlPort}, app pid ${app.pid}`);
 
   let stopping = false;

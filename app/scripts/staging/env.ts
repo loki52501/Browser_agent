@@ -120,7 +120,3 @@ export function loadStagingConfig(env: EnvMap = parseEnvFile(ENV_PATH)): Staging
   if (problems.length > 0) throw new Error(`Refusing to run staging (${ENV_PATH}):\n  - ${problems.join("\n  - ")}`);
   return cfg;
 }
-
-export function isLivePort(p: number): boolean {
-  return LIVE_PORTS.includes(p);
-}
