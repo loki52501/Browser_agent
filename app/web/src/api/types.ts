@@ -5,6 +5,7 @@
 export type * from "../../../src/monitor/api";
 export type { Channel, TaskMode } from "../../../src/model/types";
 export type * from "../../../src/channels/panel/api";
+export type * from "../../../src/accounts/securityApi";
 export type { AgentName, LlmPurposeTag, SpanKind, SpanLayer, SpanStatus, SPAN_KINDS } from "../../../src/model/telemetry";
 export type {
   Effort,
@@ -37,6 +38,7 @@ import type {
   TraceQuery,
   TracesResponse,
 } from "../../../src/monitor/api";
+import type { AuditPageResponse, AuditQuery, SecuritySummaryResponse, SessionsResponse } from "../../../src/accounts/securityApi";
 
 export interface ScriptQuery extends Range {
   outcome?: string;
@@ -57,6 +59,12 @@ export interface Api {
   channels(range: Range): Promise<ChannelsResponse>;
   store(range: Range): Promise<StoreResponse>;
   system(): Promise<SystemResponse>;
+  security: {
+    summary(query: Partial<Range> & { user?: string }): Promise<SecuritySummaryResponse>;
+    audit(query: AuditQuery): Promise<AuditPageResponse>;
+    sessions(user?: string): Promise<SessionsResponse>;
+    revoke(sessionId: string): Promise<void>;
+  };
   settings: {
     get(): Promise<ModelSettings>;
     createProvider(input: ProviderInput): Promise<ProviderView>;

@@ -50,6 +50,14 @@ export const httpApi: Api = {
   channels: (range) => call("GET", `${m}/channels${qs(range)}`),
   store: (range) => call("GET", `${m}/store${qs(range)}`),
   system: () => call("GET", `${m}/system`),
+  security: {
+    summary: (query) => call("GET", `${m}/security/summary${qs(query)}`),
+    audit: (query) => call("GET", `${m}/security/audit${qs(query)}`),
+    sessions: (user) => call("GET", `${m}/security/sessions${qs({ user })}`),
+    revoke: async (id) => {
+      await call("POST", `${m}/security/sessions/${enc(id)}/revoke`);
+    },
+  },
   settings: {
     get: () => call("GET", s),
     createProvider: (input) => call("POST", `${s}/providers`, input),

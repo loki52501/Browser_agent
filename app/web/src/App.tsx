@@ -13,6 +13,7 @@ import { Store } from "./screens/Store";
 import { System } from "./screens/System";
 import { Tools } from "./screens/Tools";
 import { TracePage } from "./screens/Trace";
+import { Security } from "./screens/Security";
 import { Traces } from "./screens/Traces";
 
 /** The route table: an address pattern, its page title, and the screen. */
@@ -28,6 +29,7 @@ const ROUTES: Array<{ pattern: RegExp; title: string; render: (m: RegExpMatchArr
   { pattern: /^\/monitor\/channels$/, title: "Channels", render: () => <Channels /> },
   { pattern: /^\/monitor\/store$/, title: "Store", render: () => <Store /> },
   { pattern: /^\/monitor\/system$/, title: "System", render: () => <System /> },
+  { pattern: /^\/monitor\/security$/, title: "Security", render: () => <Security /> },
   { pattern: /^\/settings$/, title: "Settings", render: () => <Settings /> },
 ];
 

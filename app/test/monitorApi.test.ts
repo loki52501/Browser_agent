@@ -298,7 +298,7 @@ describe("where the API is mounted", () => {
   it("is on the private panel app only, never the public phone app", () => {
     const main = fs.readFileSync(path.join(__dirname, "../src/main.ts"), "utf8");
     const mounts = main.split("\n").filter((l) => l.includes("/monitor/api"));
-    expect(mounts.filter((l) => /\.use\(/.test(l)).map((l) => l.trim().split(".use(")[0])).toEqual(["panelApp"]);
+    expect(new Set(mounts.filter((l) => /\.use\(/.test(l)).map((l) => l.trim().split(".use(")[0]))).toEqual(new Set(["panelApp"]));
     expect(main).not.toMatch(/vapiApp\.use\(\s*["'`]\/monitor/);
     expect(main).not.toMatch(/vapiApp\.use\([^)]*monitor\.router/);
   });
