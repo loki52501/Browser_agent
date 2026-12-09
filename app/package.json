@@ -24,6 +24,7 @@
     "staging": "tsx scripts/staging.ts start",
     "staging:stop": "tsx scripts/staging.ts stop",
     "staging:reset": "tsx scripts/staging.ts reset",
+    "eval:injection": "tsx scripts/eval-injection.ts",
     "build:web": "npm --prefix web ci --no-audit --no-fund && npm --prefix web run build"
   },
   "dependencies": {
