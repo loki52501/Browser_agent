@@ -488,8 +488,22 @@ export interface CallRecord {
   endedAt: string | null;
   endedReason: string | null;
   transcript: string | null;
+  /** Which voice stack carried the call, once it reported usage. */
+  voiceProvider: string | null;
+  /** Billed seconds talking and in standby, and their cost, as the provider reported them. */
+  activeSeconds: number | null;
+  standbySeconds: number | null;
+  costUsd: number | null;
   createdAt: string;
   updatedAt: string;
+}
+
+/** Seconds a call spent talking and in standby, and what they cost (null when the price is unknown). */
+export interface CallUsage {
+  provider: string;
+  activeSeconds: number;
+  standbySeconds: number;
+  costUsd: number | null;
 }
 
 /** Delivery state of an outbox message. */

@@ -5,6 +5,7 @@ import type {
   ApprovalStatus,
   AuthSecretRecord,
   CallRecord,
+  CallUsage,
   Channel,
   Checkpoint,
   ConversationRecord,
@@ -466,6 +467,8 @@ export interface Store {
       endedReason: string,
       transcript: string
     ): Promise<CallRecord | null>;
+    /** Keeps a call's talking and standby seconds, and their cost, on its row. */
+    recordUsage(vapiCallId: string, usage: CallUsage): Promise<CallRecord | null>;
   };
 
   outbox: {

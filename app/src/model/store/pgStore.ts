@@ -7,6 +7,7 @@ import type {
   ApprovalStatus,
   AuthSecretRecord,
   CallRecord,
+  CallUsage,
   Channel,
   Checkpoint,
   ConversationRecord,
@@ -369,6 +370,10 @@ function mapHandoff(row: DbRow): HandoffRecord {
   };
 }
 
+function numberOrNull(value: unknown): number | null {
+  return value === null || value === undefined ? null : Number(value);
+}
+
 function mapCall(row: DbRow, statusOverride?: string): CallRecord {
   const createdAt = toIso(row.created_at);
   const endedAt = toNullableIso(row.ended_at);
@@ -393,6 +398,10 @@ function mapCall(row: DbRow, statusOverride?: string): CallRecord {
       row.transcript !== null && row.transcript !== undefined
         ? String(row.transcript)
         : null,
+    voiceProvider: row.voice_provider ? String(row.voice_provider) : null,
+    activeSeconds: numberOrNull(row.active_seconds),
+    standbySeconds: numberOrNull(row.standby_seconds),
+    costUsd: numberOrNull(row.cost_usd),
     createdAt,
     updatedAt: endedAt ?? createdAt,
   };
@@ -1642,6 +1651,17 @@ export class PgStore implements Store {
         [vapiCallId, toIso(endedAt), endedReason, transcript],
       );
       return res.rows[0] ? mapCall(res.rows[0], "ended") : null;
+    },
+
+    recordUsage: async (vapiCallId: string, usage: CallUsage): Promise<CallRecord | null> => {
+      const res = await this.query<DbRow>(
+        `UPDATE calls
+         SET voice_provider = $2, active_seconds = $3, standby_seconds = $4, cost_usd = $5
+         WHERE vapi_call_id = $1 AND user_id = :user
+         RETURNING *`,
+        [vapiCallId, usage.provider, usage.activeSeconds, usage.standbySeconds, usage.costUsd],
+      );
+      return res.rows[0] ? mapCall(res.rows[0]) : null;
     },
   };
 

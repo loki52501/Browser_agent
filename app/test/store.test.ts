@@ -811,6 +811,7 @@ describe.skipIf(!pgAvailable)("PgStore live Postgres integration", () => {
       "010_harness_rls.sql",
       "011_channel_links.sql",
       "012_user_email.sql",
+      "013_call_usage.sql",
     ]);
 
     const second = await runMigrations(pool);
@@ -1199,5 +1200,17 @@ describe.skipIf(!pgAvailable)("PgStore live Postgres integration", () => {
       ["voucher activates"],
     );
     expect(kFts.rows.map((r) => r.id)).toContain(kEntry.id);
+  });
+
+  it("keeps a call's active and standby seconds and cost on its row", async () => {
+    await store.calls.upsertCall({ vapiCallId: "live_usage_1", direction: "inbound", status: "in-progress" });
+    const row = await store.calls.recordUsage("live_usage_1", {
+      provider: "openai_live",
+      activeSeconds: 61.5,
+      standbySeconds: 30,
+      costUsd: 0.0613,
+    });
+    expect(row).toMatchObject({ voiceProvider: "openai_live", activeSeconds: 61.5, standbySeconds: 30, costUsd: 0.0613 });
+    expect(await store.calls.getByVapiCallId("live_usage_1")).toMatchObject({ activeSeconds: 61.5, costUsd: 0.0613 });
   });
 });

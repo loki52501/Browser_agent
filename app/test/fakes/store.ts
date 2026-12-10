@@ -32,6 +32,7 @@ import type {
   ApprovalStatus,
   AuthSecretRecord,
   CallRecord,
+  CallUsage,
   Channel,
   Checkpoint,
   ConversationRecord,
@@ -806,6 +807,10 @@ export class FakeStore implements Store {
         endedAt: null,
         endedReason: null,
         transcript: null,
+        voiceProvider: null,
+        activeSeconds: null,
+        standbySeconds: null,
+        costUsd: null,
         createdAt: now,
         updatedAt: now,
       };
@@ -839,6 +844,17 @@ export class FakeStore implements Store {
       record.endedReason = endedReason;
       record.transcript = transcript;
       record.status = "ended";
+      record.updatedAt = new Date().toISOString();
+      return structuredClone(record);
+    },
+
+    recordUsage: async (vapiCallId: string, usage: CallUsage): Promise<CallRecord | null> => {
+      const record = this.state.calls.find((c) => c.vapiCallId === vapiCallId);
+      if (!record) return null;
+      record.voiceProvider = usage.provider;
+      record.activeSeconds = usage.activeSeconds;
+      record.standbySeconds = usage.standbySeconds;
+      record.costUsd = usage.costUsd;
       record.updatedAt = new Date().toISOString();
       return structuredClone(record);
     },

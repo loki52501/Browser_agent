@@ -144,6 +144,7 @@ describe("SQL migrations", () => {
       "010_harness_rls.sql",
       "011_channel_links.sql",
       "012_user_email.sql",
+      "013_call_usage.sql",
     ]);
     expect(DEFAULT_MIGRATIONS_DIR).toBe(MIGRATIONS_DIR);
   });
@@ -284,6 +285,7 @@ describe("migrator", () => {
       "010_harness_rls.sql",
       "011_channel_links.sql",
       "012_user_email.sql",
+      "013_call_usage.sql",
     ]);
     expect(mock.released).toBe(true);
 
@@ -293,8 +295,8 @@ describe("migrator", () => {
 
     const beginCount = sqlTexts.filter((s) => s === "BEGIN").length;
     const commitCount = sqlTexts.filter((s) => s === "COMMIT").length;
-    expect(beginCount).toBe(11);
-    expect(commitCount).toBe(11);
+    expect(beginCount).toBe(12);
+    expect(commitCount).toBe(12);
 
     const insertParams = mock.queries
       .filter((q) => q.sql.startsWith("INSERT INTO schema_migrations"))
@@ -311,6 +313,7 @@ describe("migrator", () => {
       "010_harness_rls.sql",
       "011_channel_links.sql",
       "012_user_email.sql",
+      "013_call_usage.sql",
     ]);
   });
 
