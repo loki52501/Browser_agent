@@ -5,7 +5,7 @@ import type { HandoffRecord, HandoffStatus, Snapshot } from "../model/types";
 
 const CAPTCHA_URL_RE = /validatecaptcha|captcha|challenge|turnstile|arkose/i;
 const CAPTCHA_TEXT_RE =
-  /enter the characters you see|type the characters you see|verify you are human|are you a robot|robot check|confirm you('re| are) human|press & hold|solving this puzzle|cloudflare turnstile|recaptcha|hcaptcha/i;
+  /enter the characters you see|type the characters you see|verify you are human|are you a robot|robot check|confirm you('re| are) human|press & hold|solving this puzzle|cloudflare turnstile|recaptcha|hcaptcha|performing security verification/i;
 
 const MFA_URL_RE =
   /\/ap\/mfa|\/ap\/cvf|\/mfa|\/2fa|\/otp|two-factor|verify-code/i;
@@ -15,6 +15,12 @@ const MFA_TEXT_RE =
 const LOGIN_URL_RE =
   /\/ap\/signin|\/signin|\/sign-in|\/login|\/log-in|accounts\.google\.com\/v3\/signin/i;
 const PASSWORD_FIELD_RE = /\b(password|passcode|pin)\b/i;
+
+/** A bot check (CAPTCHA, Cloudflare) on the page: what the owner must do, or null. */
+export function detectBotCheck(snapshot: Snapshot): string | null {
+  const reason = detectVerificationGate(snapshot);
+  return reason?.startsWith("Complete the bot check") ? reason : null;
+}
 
 /**
  * Inspects a browser page snapshot to detect login, MFA/2FA, or CAPTCHA

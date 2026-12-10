@@ -812,6 +812,7 @@ describe.skipIf(!pgAvailable)("PgStore live Postgres integration", () => {
       "011_channel_links.sql",
       "012_user_email.sql",
       "013_call_usage.sql",
+      "014_helper_ceiling.sql",
     ]);
 
     const second = await runMigrations(pool);

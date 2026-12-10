@@ -73,7 +73,7 @@ const rolesSchema = z
 
 const limitsSchema = z.object({
   maxHelpers: z.int().min(1).max(4),
-  helperBudgetSeconds: z.int().min(30).max(1_800),
+  helperCeilingSeconds: z.int().min(60).max(3_600),
   helperMaxTurns: z.int().min(1).max(60),
   helperMaxRounds: z.int().min(1).max(10),
   seekMaxMoves: z.int().min(1).max(15),

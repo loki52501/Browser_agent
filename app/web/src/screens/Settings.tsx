@@ -491,7 +491,7 @@ function ProviderForm({ base, onDone }: { base: ProviderView | null; onDone: (ch
 
 const LIMIT_FIELDS: Array<{ key: keyof AgentLimits; label: string; hint: string }> = [
   { key: "maxHelpers", label: "Helpers at once", hint: "1 to 4; each is a browser tab" },
-  { key: "helperBudgetSeconds", label: "Helper time, seconds", hint: "a helper stops after this" },
+  { key: "helperCeilingSeconds", label: "Helper ceiling, seconds", hint: "safety net; a helper stops sooner once nothing changes for a minute" },
   { key: "helperMaxTurns", label: "Helper turns", hint: "model calls per helper" },
   { key: "helperMaxRounds", label: "Helper rounds", hint: "times the lead may send helpers per task" },
   { key: "seekMaxMoves", label: "Seek moves", hint: "moves before seek gives up" },

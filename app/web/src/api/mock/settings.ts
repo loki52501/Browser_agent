@@ -68,7 +68,7 @@ function seed(): ModelSettings {
   return {
     providers: [anthropic, openrouter, ollama],
     roles: [role("orchestrator", "claude-opus-5-5", "high"), role("helper", "claude-haiku-5-5"), role("seek", "claude-haiku-5-5"), role("compose", "claude-haiku-5-5"), role("checker", "claude-haiku-5-5"), role("memory", "claude-haiku-5-5")],
-    limits: { maxHelpers: 4, helperBudgetSeconds: 180, helperMaxTurns: 16, helperMaxRounds: 3, seekMaxMoves: 10 },
+    limits: { maxHelpers: 4, helperCeilingSeconds: 600, helperMaxTurns: 16, helperMaxRounds: 3, seekMaxMoves: 10 },
     timeZone: "America/New_York",
     updatedAt: stamp,
   };

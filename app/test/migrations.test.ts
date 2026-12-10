@@ -145,6 +145,7 @@ describe("SQL migrations", () => {
       "011_channel_links.sql",
       "012_user_email.sql",
       "013_call_usage.sql",
+      "014_helper_ceiling.sql",
     ]);
     expect(DEFAULT_MIGRATIONS_DIR).toBe(MIGRATIONS_DIR);
   });
@@ -286,6 +287,7 @@ describe("migrator", () => {
       "011_channel_links.sql",
       "012_user_email.sql",
       "013_call_usage.sql",
+      "014_helper_ceiling.sql",
     ]);
     expect(mock.released).toBe(true);
 
@@ -295,8 +297,8 @@ describe("migrator", () => {
 
     const beginCount = sqlTexts.filter((s) => s === "BEGIN").length;
     const commitCount = sqlTexts.filter((s) => s === "COMMIT").length;
-    expect(beginCount).toBe(12);
-    expect(commitCount).toBe(12);
+    expect(beginCount).toBe(13);
+    expect(commitCount).toBe(13);
 
     const insertParams = mock.queries
       .filter((q) => q.sql.startsWith("INSERT INTO schema_migrations"))
@@ -314,6 +316,7 @@ describe("migrator", () => {
       "011_channel_links.sql",
       "012_user_email.sql",
       "013_call_usage.sql",
+      "014_helper_ceiling.sql",
     ]);
   });
 
