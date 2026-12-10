@@ -47,10 +47,21 @@ The orchestrator can answer one turn with a short JavaScript script instead of o
 | `read(urls, objective?, { full, fresh }?)` | `read_page` |
 | `open(url)`, `act(steps)`, `observe()`, `seek(goal, maxMoves?)` | the same tools; `open` is an act with one navigate step |
 | `note(item, result)` | a checked item in the task checkpoint |
-| `parallel(...fns)` | up to 4 functions at once, which may call only `search`, `decide`, `read` and `observe` |
+| `waitFor({ text?, gone?, upToMs? })` | waits until `text` is on the page or `gone` has left it (for "Loading..."), at most 30 s per call; returns `{ ready, waitedMs, stillLoading, progressed }` |
+| `parallel(...fns)` | up to 4 functions at once, which may call only `search`, `decide`, `read`, `observe` and `waitFor` |
 | `sleep(ms)` | a pause of at most 5 s |
 
-Every call goes through the same handler as the orchestrator's own tool call, so every click still passes the safety gate. Each call is stored as its own tool call with `parent_tool_call_id` set to the script's call, and `finish` can cite it. A step that needs your approval, a step the gate blocks, and a CAPTCHA or login all stop the script there: the orchestrator then runs that step with a normal `act` (or `hand_off`), so approvals work exactly as before. Browser calls and `read` wait until the task has made a web search. A script stops after 90 s, 40 calls or 64 MB, and keeps at most 8,000 characters of its returned value. If the app restarts during a script, the script is marked "outcome unknown" and is not run again.
+Every call goes through the same handler as the orchestrator's own tool call, so every click still passes the safety gate. Each call is stored as its own tool call with `parent_tool_call_id` set to the script's call, and `finish` can cite it. A step that needs your approval, a step the gate blocks, and a CAPTCHA or login all stop the script there: the orchestrator then runs that step with a normal `act` (or `hand_off`), so approvals work exactly as before. Browser calls and `read` wait until the task has made a web search. A script stops after 90 s, 40 calls or 64 MB, and keeps at most 8,000 characters of its returned value. Time a `waitFor` spends on a page that shows loading signs or open requests does not count toward the 90 s, and each `waitFor` counts as one call. `waitFor` changes nothing, so it is never gated, and helpers have it too as their `wait_for` tool. After a step that loads results, the orchestrator calls `waitFor` for the text it expects, and calls it again while `stillLoading` is not empty and `progressed` is true.
+
+## Waiting on slow pages
+
+Waits follow the page, not a fixed clock. After every step the agent waits until the page is quiet or the step's expected result shows, up to 15 s. If the page is still loading then, it looks again. A page that changed since the last look (a new address, other loading signs, or other visible text) gets 5 s more. A page with no change for 20 s has stalled, and the step reports `stalled` with what is still loading. No wait after a step goes past 60 s. An `observe` of a page that is still loading starts with `Page still loading: <signs>`, and the agent never reports a page as empty or failed while it says so.
+
+A helper works on a lease instead of a time budget. It starts with 60 s, and the lease renews to 60 s whenever a turn shows progress: a new address, new page content, a new note, or a tool call that worked. Looking at the same page again does not count. When under 25 s of lease is left, its next turn must report what it found so far. With no progress for a minute it stops as `stalled`. A helper that meets a bot check stops at once and reports it, so you can solve it. The turn cap (`helperMaxTurns`) still applies.
+
+The **helper ceiling** (Settings, Limits, "Helper ceiling, seconds", default 600, 60 to 3600) is only a safety net for pages that keep changing forever; the stall rule ends almost every helper first. It replaces the old "Helper time" budget. Migration `014_helper_ceiling.sql` turns a saved budget into a ceiling of at least 600 s, and a budget above 600 s carries over.
+
+Each act and `wait_for` result stores `waitedMs`, `extendedMs` and `endedBy`, and the tool's span in CATScan carries them too. A wait or helper that stalled shows as `stalled` in the trace view. If the app restarts during a script, the script is marked "outcome unknown" and is not run again.
 
 ## Reading without the browser
 
