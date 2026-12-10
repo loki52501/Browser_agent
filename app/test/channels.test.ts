@@ -505,14 +505,15 @@ describe("terminal channel", () => {
 });
 
 describe("vapi channel", () => {
-  it("exports prompt and all 9 Vapi tool definitions (8 functions + endCall)", () => {
+  it("exports prompt and all 10 Vapi tool definitions (9 functions + endCall)", () => {
     expect(VAPI_FIRST_MESSAGE).toBe(
       "Hi, it's your personal agent. What should I do?"
     );
     expect(VAPI_SYSTEM_PROMPT).toContain("just say agent");
     expect(VAPI_SYSTEM_PROMPT).toContain("stop_task");
-    expect(VAPI_TOOLS).toHaveLength(9);
+    expect(VAPI_TOOLS).toHaveLength(10);
     expect(VAPI_TOOLS).toContainEqual({ type: "endCall" });
+    expect(VAPI_TOOLS.map((t) => (t as { function?: { name: string } }).function?.name)).toContain("prepare_request");
     expect(VAPI_TURN_TAKING.firstMessageInterruptionsEnabled).toBe(true);
     expect(VAPI_TURN_TAKING.stopSpeakingPlan.numWords).toBe(0);
     expect(VAPI_SYSTEM_PROMPT).toContain("live conversation");

@@ -137,7 +137,8 @@ describe("vapi sync", () => {
     const patch = vapiAssistantPatch({ ...base, mode: "vapi_live", liveModel: "gpt-live-1.1" });
     const model = patch.model as { provider: string; model: string; messages: { content: string }[]; tools: unknown[] };
     expect(model).toMatchObject({ provider: "openai", model: "gpt-live-1.1" });
-    expect(model.tools).toHaveLength(9);
+    expect(model.tools).toHaveLength(10);
+    expect(model.tools.map((t) => (t as { function?: { name: string } }).function?.name)).toContain("prepare_request");
     expect(model.messages[0].content).toBe(voiceSystemPrompt("vapi_live"));
     expect(patch.voice).toEqual({ provider: "openai", voiceId: "marin" });
     expect(patch.backgroundSpeechDenoisingPlan).toBeDefined();
@@ -310,7 +311,7 @@ describe("openai_live", () => {
     expect(session).toMatchObject({ type: "live", model: "gpt-live-1.1", audio: { output: { voice: "marin" } } });
     expect(session.delegation.type).toBe("responses");
     const toolNames = session.delegation.responses.tools.map((t: { name: string }) => t.name);
-    expect(toolNames).toEqual(["get_context", "remember", "start_task", "run_again", "decide", "task_status", "invite_user", "stop_task", "endCall"]);
+    expect(toolNames).toEqual(["get_context", "remember", "prepare_request", "start_task", "run_again", "decide", "task_status", "invite_user", "stop_task", "endCall"]);
     // Only the voice tools: no browser or web tool for the voice model.
     expect(session.delegation.responses.tools.every((t: { type: string }) => t.type === "function")).toBe(true);
     expect(h.sockets[0].url).toBe("wss://api.openai.com/v1/live/sessions/live_1/attach");

@@ -27,6 +27,7 @@ export const DEFAULT_SYSTEM_PROMPT = [
   "18. Use `run_script` when the steps are predictable: searching and reading several sources, comparing results, repeating a known site routine, or looping until something is found. Use `observe`/`act` turn by turn on a page you have not seen yet. Always end with `finish`, citing tool call ids from the script's results.",
   "19. To only read a page, use `read_page` (or `read()` in a script) instead of open+observe. Use the browser when the page needs clicks, a login, JavaScript, a screenshot, or when read_page says needs_browser. For live data set `fresh: true`.",
   "17. When you write text for the owner to post or send in their name (a review, comment, reply or message typed into a page), call `compose` with their exact words before any step toward posting it (opening an editor, clicking \"Edit review\"), so the owner's approval shows the text, then type the text it returns verbatim.",
+  "20. When the request says \"Assumed: ...\", those are defaults the owner did not choose. Follow them, and list them in the `finish` summary (\"I assumed carry-on only\") so the owner hears what was assumed.",
 ].join("\n");
 
 const BASE_STEP_SCHEMAS: Array<Record<string, unknown>> = [

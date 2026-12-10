@@ -1,4 +1,5 @@
 import type { InviteSent, LinkChannel } from "../../model/types";
+import { prepareRequest } from "./intake";
 import type { VoiceCaller } from "./VoiceProvider";
 
 /** A function the voice model can call: provider-neutral; each provider wraps it in its own format. */
@@ -30,6 +31,18 @@ export const VOICE_TOOLS: readonly VoiceToolSpec[] = [
         value: { type: "string", description: "The detail as the caller said it." },
       },
       required: ["key", "value"],
+    },
+  },
+  {
+    name: "prepare_request",
+    description:
+      "Before starting anything to be booked, bought or reserved, get what to ask the caller: which details their saved preferences already answer, and which to ask, in order.",
+    parameters: {
+      type: "object",
+      properties: {
+        request: { type: "string", description: "The caller's request in their own words." },
+      },
+      required: ["request"],
     },
   },
   {
@@ -179,6 +192,11 @@ export async function runVoiceTool(
       const key = typeof args.key === "string" ? args.key : "";
       const value = typeof args.value === "string" ? args.value : "";
       return caller.context.remember(key, value);
+    }
+    case "prepare_request": {
+      const request = typeof args.request === "string" ? args.request.trim() : "";
+      if (!request) return "Tell me the caller's request first.";
+      return caller.context ? caller.context.prepare(request) : prepareRequest(request, []);
     }
     case "start_task": {
       const goal = typeof args.goal === "string" ? args.goal.trim() : "";

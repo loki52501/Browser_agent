@@ -207,6 +207,19 @@ Run it again whenever the voice prompt or tools change.
 
 All three use the same tools and the same handlers. A caller is still matched to a user by verified number, and unknown numbers hear a refusal and the call ends. Approval and portal links still go to Telegram or email, and the call only says where they went. The Vapi webhook stays up in every mode, because number-check calls go through Vapi. On `openai_live`, the calls row also keeps the active and standby seconds and their cost. The design, the doc field names and a manual test script are in [docs/plans/voice-duplex.md](docs/plans/voice-duplex.md).
 
+#### Questions before a task
+
+Before it books, buys or reserves something, the voice calls `prepare_request`. That tool matches the request to a checklist by keyword and fills remembered preferences from the caller's own saved details. It returns what is already known and what to ask, required items first. The voice skips what the caller already said, asks every required item and at most two preferences, and uses the defaults for the rest. Those defaults go into the task as `Assumed: ...`, and the answer repeats them ("I assumed carry-on only"). A plain lookup (weather, a price, opening hours) starts with no questions.
+
+| Checklist | Required | Preferences (asking order; remembered ones marked *) |
+| --- | --- | --- |
+| flight | trip type, dates, travellers (default 1) | stops*, bags*, time of day |
+| restaurant | date and time, party size | area, cuisine or budget |
+| movie tickets | film, date and time, seats | seat area, format* |
+| store order | items, pickup or delivery | substitutions* |
+
+To add a checklist, append an entry to `CHECKLISTS` in `app/src/channels/voice/intake.ts`. Give it a name, the match words (whole words, first match wins, so put specific lists before general ones), and items in asking order: `{ key, question, kind: "required" | "preference", default?, remember }`. Set `remember: true` only for a lasting preference. The voice saves it under that key, and the next call reads it back as known. No prompt change and no `vapi:sync` is needed, since the checklist lives on the server.
+
 ### 9. Run it as a service (with a virtual display)
 
 The browser runs headed so screenshots and the takeover portal show a real screen; on a server it draws into Xvfb.
