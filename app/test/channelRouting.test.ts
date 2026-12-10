@@ -206,6 +206,17 @@ describe.skipIf(!pgAvailable)("phone calls and Telegram chats reach their own us
       expect((await stores.forUser(owner.user.id).persona.listFacts()).map((f) => f.value)).not.toContain("Mia");
     });
 
+    it("answers prepare_request from the caller's own saved preferences only", async () => {
+      expect(await toolCall("+15550100000", "call-o3", "remember", { key: "stops", value: "nonstop only" })).toBe("Saved stops.");
+      const ownerPlan = await toolCall("+15550100000", "call-o3", "prepare_request", { request: "book a flight to Chennai" });
+      expect(ownerPlan).toContain("stops: nonstop only");
+      const memberPlan = await toolCall("+15550200000", "call-m3", "prepare_request", { request: "book a flight to Chennai" });
+      expect(memberPlan).toContain("Checklist: flight.");
+      expect(memberPlan).not.toContain("nonstop only");
+      expect(memberPlan).not.toContain("Known from saved details");
+      expect(memberPlan).toContain("stops (preference");
+    });
+
     it("refuses an unknown number: nothing runs, the refusal is spoken, Vapi hangs up, and it is audited once", async () => {
       const stranger = "+15559990000";
       expect(await toolCall(stranger, "call-x1", "start_task", { goal: "spend money" })).toBe(UNKNOWN_CALLER_REPLY);

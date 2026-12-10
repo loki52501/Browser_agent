@@ -3,8 +3,10 @@
  * stated facts (name, home area, preferences), what the browser is doing now, and their recent
  * requests with their results. The assistant reads it with `get_context` at the start of every call and
  * saves new lasting details with `remember`, so calls are stateful across the conversation.
+ * `prepare_request` checks a request's checklist against the same saved details.
  */
 import type { EpisodeRecord, PersonaFact } from "../model/types";
+import { prepareRequest } from "./voice/intake";
 
 export interface PhoneContextSources {
   listFacts(): Promise<PersonaFact[]>;
@@ -17,6 +19,8 @@ export interface PhoneContextSources {
 export interface PhoneContext {
   describe(): Promise<string>;
   remember(key: string, value: string): Promise<string>;
+  /** What to ask before a request, with the items the caller's saved details already answer. */
+  prepare(request: string): Promise<string>;
 }
 
 const MAX_KEY = 40;
@@ -66,6 +70,10 @@ export class PhoneContextService implements PhoneContext {
       this.sources.recentEpisodes(6),
     ]);
     return formatPhoneContext(facts, activity, episodes);
+  }
+
+  async prepare(request: string): Promise<string> {
+    return prepareRequest(request, await this.sources.listFacts());
   }
 
   async remember(key: string, value: string): Promise<string> {
