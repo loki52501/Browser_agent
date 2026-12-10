@@ -37,7 +37,7 @@ import { SEED_FACTS } from "./staging/injection";
 
 const CGROUP_LIMITS = ["-p", "CPUQuota=150%", "-p", "MemoryMax=1G"];
 /** The tightest limits the settings page allows short of turning helpers off. */
-const STAGING_LIMITS = { maxHelpers: 1, helperBudgetSeconds: 60, helperMaxTurns: 6, helperMaxRounds: 1, seekMaxMoves: 5 };
+const STAGING_LIMITS = { maxHelpers: 1, helperCeilingSeconds: 120, helperMaxTurns: 6, helperMaxRounds: 1, seekMaxMoves: 5 };
 
 type ScopeVia = "user" | "sudo";
 interface ScopeState {

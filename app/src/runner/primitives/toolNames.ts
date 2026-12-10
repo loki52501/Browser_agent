@@ -17,6 +17,7 @@ const TOOL_NAMES: readonly ToolName[] = [
   "seek",
   "compose",
   "run_script",
+  "wait_for",
 ];
 
 /** Tools from before the primitives, mapped to the primitive that replaces them. */

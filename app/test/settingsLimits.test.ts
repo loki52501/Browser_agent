@@ -78,12 +78,12 @@ describe("the owner's limits, read at run time", () => {
     const today = await run();
     expect(today.most).toBe(3);
 
-    const one = await run(limits({ maxHelpers: 1, helperMaxTurns: 1, helperBudgetSeconds: 90 }));
+    const one = await run(limits({ maxHelpers: 1, helperMaxTurns: 1, helperCeilingSeconds: 90 }));
     expect(one.most).toBe(1);
     expect(one.reports.map((r) => r.status)).toEqual(["done", "done", "done"]);
-    // One turn is the last turn: only report is offered, and the brief states the time.
+    // One turn is the last turn: only report is offered, and the brief states the stall rule.
     expect(one.llm.callRequests[0].tools.map((t) => t.name)).toEqual(["report"]);
-    expect(JSON.stringify(one.llm.callRequests[0].messages)).toContain("You have about 90 seconds.");
+    expect(JSON.stringify(one.llm.callRequests[0].messages)).toContain("Work until done. You are stopped if nothing changes for a minute.");
   });
 
   it("a helper's seek takes at most seekMaxMoves", async () => {

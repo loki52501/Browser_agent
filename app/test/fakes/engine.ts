@@ -8,6 +8,7 @@ import type {
   Clickability,
   InputKind,
   LoadingSign,
+  ProgressSnapshot,
   SettleResult,
   PageElement,
   PageFacts,
@@ -35,6 +36,8 @@ export interface ScriptedPage {
   pageState?: PageStateRaw;
   /** What `loadingSigns()` finds on this page (absent: none). */
   loadingSigns?: LoadingSign[];
+  /** What `progress()` sees, by call; the last entry repeats (absent: built from the page). */
+  progress?: Array<Omit<ProgressSnapshot, "url" | "found"> & { text?: string }>;
 }
 
 /** Optional dynamic handler invoked for each step in `FakeEngine.act`. */
@@ -114,6 +117,7 @@ export class FakeEngine implements Engine {
   public readonly probePointCalls: Array<{ point: { x: number; y: number }; describe: string }> = [];
   public readonly settleCalls: Array<{ quietMs: number; maxMs: number; loadingMaxMs: number }> = [];
   public loadingSignsCalls = 0;
+  public progressCalls = 0;
   public readonly checkClickableCalls: Step[] = [];
   public readonly typed: Array<{ step: Step; value: string }> = [];
   public readonly setDirect: Array<{ step: Step; value: string }> = [];
@@ -362,6 +366,21 @@ export class FakeEngine implements Engine {
   async loadingSigns(): Promise<LoadingSign[]> {
     this.loadingSignsCalls += 1;
     return structuredClone(this.resolvePage(this.currentUrl).loadingSigns ?? []);
+  }
+
+  async progress(find: readonly string[] = []): Promise<ProgressSnapshot> {
+    const page = this.resolvePage(this.currentUrl);
+    const timeline = page.progress ?? [];
+    const scripted = timeline[Math.min(this.progressCalls++, timeline.length - 1)];
+    const text = scripted?.text ?? page.pageText ?? "";
+    return {
+      url: this.currentUrl,
+      signs: structuredClone(scripted?.signs ?? page.loadingSigns ?? []),
+      inflight: scripted?.inflight ?? 0,
+      textLength: scripted?.textLength ?? text.length,
+      textHash: scripted?.textHash ?? text,
+      found: find.map((f) => text.toLowerCase().includes(f.toLowerCase())),
+    };
   }
 
   async checkClickable(step: Step): Promise<Clickability> {

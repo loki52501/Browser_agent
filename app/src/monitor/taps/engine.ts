@@ -33,6 +33,7 @@ const COMMANDS = [
   "pageState",
   "settle",
   "loadingSigns",
+  "progress",
   "checkClickable",
   "typeText",
   "setValueDirect",

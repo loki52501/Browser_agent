@@ -189,7 +189,7 @@ describe("/settings/api", () => {
 
   it("saves the limits and refuses one out of range", async () => {
     const h = await harness();
-    const limits = { maxHelpers: 2, helperBudgetSeconds: 90, helperMaxTurns: 8, helperMaxRounds: 1, seekMaxMoves: 5 };
+    const limits = { maxHelpers: 2, helperCeilingSeconds: 90, helperMaxTurns: 8, helperMaxRounds: 1, seekMaxMoves: 5 };
     expect((await h.request<ModelSettings>("PUT", "/limits", limits)).body.limits).toEqual(limits);
     expect(h.settings.limits()).toEqual(limits);
     expect(await h.request<ApiError>("PUT", "/limits", { ...limits, maxHelpers: 5 })).toMatchObject({ status: 400, body: { field: "maxHelpers" } });

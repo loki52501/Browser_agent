@@ -41,7 +41,10 @@ export async function runScript(code: string, host: ScriptHost, opts: RunScriptO
   const vm = runtime.newContext();
 
   const startedAt = Date.now();
-  const deadline = startedAt + limits.wallMs;
+  const timedOut: ScriptOutcome = { status: "timeout", message: `The script ran past ${limits.wallMs / 1000} s and was stopped.` };
+  // waitFor on a loading page moves the deadline on by the time it waited (the clock pauses).
+  let deadline = startedAt + limits.wallMs;
+  let waiting = 0;
   let outcome: ScriptOutcome | null = null;
   let resolveDone!: (o: ScriptOutcome) => void;
   const done = new Promise<ScriptOutcome>((r) => (resolveDone = r));
@@ -52,10 +55,17 @@ export async function runScript(code: string, host: ScriptHost, opts: RunScriptO
   };
   // Stops the VM at its next check once the script has ended for any reason.
   runtime.setInterruptHandler(() => outcome !== null || Date.now() > deadline);
-  const timer = setTimeout(
-    () => end({ status: "timeout", message: `The script ran past ${limits.wallMs / 1000} s and was stopped.` }),
-    limits.wallMs
-  );
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const arm = (ms: number): void => {
+    timer = setTimeout(() => {
+      if (outcome) return;
+      if (waiting > 0) return arm(250);
+      const left = deadline - Date.now();
+      if (left > 0) return arm(left);
+      end(timedOut);
+    }, ms);
+  };
+  arm(limits.wallMs);
 
   let searched = opts.searched;
   let primitiveCount = 0;
@@ -68,7 +78,7 @@ export async function runScript(code: string, host: ScriptHost, opts: RunScriptO
 
   const failure = (message: string): ScriptOutcome => {
     if (Date.now() >= deadline || /\binterrupted\b/.test(message)) {
-      return { status: "timeout", message: `The script ran past ${limits.wallMs / 1000} s and was stopped.` };
+      return timedOut;
     }
     if (/out of memory/i.test(message)) {
       return { status: "memory", message: `The script used more than ${limits.memoryBytes / (1024 * 1024)} MB and was stopped.` };
@@ -136,6 +146,11 @@ export async function runScript(code: string, host: ScriptHost, opts: RunScriptO
 
   const callPrimitive = async (name: PrimitiveName, args: Record<string, unknown>): Promise<HostAnswer> => {
     if (outcome) return { err: "the script has ended" };
+    if (Date.now() >= deadline) {
+      // The timer waits while a waitFor runs; a call that starts past the deadline ends the script.
+      end(timedOut);
+      return { err: "the script has ended" };
+    }
     primitiveCount += 1;
     primitives[name] = (primitives[name] ?? 0) + 1;
     if (primitiveCount > limits.maxCalls) {
@@ -156,12 +171,16 @@ export async function runScript(code: string, host: ScriptHost, opts: RunScriptO
     }
     if (name === "search") searched = true;
     let reply;
+    if (name === "waitFor") waiting += 1;
     try {
       reply = await host.call(name as HostPrimitive, args);
     } catch (err) {
       end({ status: "error", message: `${name}() failed in the runner: ${err instanceof Error ? err.message : String(err)}` });
       return { err: "runner error" };
+    } finally {
+      if (name === "waitFor") waiting -= 1;
     }
+    if (name === "waitFor" && reply.kind === "ok" && typeof reply.data?.pausedMs === "number") deadline += reply.data.pausedMs;
     if (reply.kind === "stop") {
       end(reply.stop);
       return { err: "the script has stopped" };

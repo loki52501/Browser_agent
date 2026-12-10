@@ -29,7 +29,7 @@ export const SPAN_KINDS = {
 
 export type SpanKind = keyof typeof SPAN_KINDS;
 
-export type SpanStatus = "ok" | "error" | "blocked" | "timeout" | "cancelled" | "unknown";
+export type SpanStatus = "ok" | "error" | "blocked" | "timeout" | "stalled" | "cancelled" | "unknown";
 
 /** Who did the work: the lead, a helper ("helper-2"), or the system (channels, outbox, memory). */
 export type AgentName = "lead" | `helper-${number}` | "system";

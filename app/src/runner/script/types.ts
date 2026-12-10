@@ -1,7 +1,7 @@
 import type { Step } from "../../model/types";
 
 /** What a run_script script can call. Nothing else is reachable from inside the sandbox. */
-export type PrimitiveName = "search" | "decide" | "read" | "open" | "observe" | "act" | "seek" | "note" | "sleep";
+export type PrimitiveName = "search" | "decide" | "read" | "open" | "observe" | "act" | "seek" | "note" | "waitFor" | "sleep";
 
 /** A primitive the runner answers with an existing tool handler (`sleep` never leaves the sandbox). */
 export type HostPrimitive = Exclude<PrimitiveName, "sleep">;
@@ -17,7 +17,7 @@ export interface PrimitiveSpec {
 
 export interface HostPrimitiveSpec extends PrimitiveSpec {
   /** `tool_calls.tool_name` of the child row, which is also the handler that runs it. */
-  toolName: "web_search" | "web_decide" | "read_page" | "act" | "observe" | "seek" | "reason";
+  toolName: "web_search" | "web_decide" | "read_page" | "act" | "observe" | "seek" | "reason" | "wait_for";
   /** The handler's input, from the script's arguments. */
   toolInput: (args: Record<string, unknown>) => Record<string, unknown>;
 }
@@ -89,6 +89,13 @@ export const PRIMITIVES: { readonly [N in HostPrimitive]: HostPrimitiveSpec } & 
     needsSearch: false,
     toolName: "reason",
     toolInput: ({ item, result }) => ({ kind: "checked", text: String(item ?? ""), result: String(result ?? "") }),
+  },
+  waitFor: {
+    params: ["opts"],
+    readOnly: true,
+    needsSearch: true,
+    toolName: "wait_for",
+    toolInput: ({ opts }) => (opts && typeof opts === "object" ? { ...(opts as Record<string, unknown>) } : {}),
   },
   sleep: { params: ["ms"], readOnly: false, needsSearch: false },
 };

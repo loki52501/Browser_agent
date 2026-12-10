@@ -118,6 +118,51 @@ describe("run_script sandbox", () => {
     expect(res.calls).toHaveLength(host.log.calls.length);
   });
 
+  it("waitFor on a loading page pauses the wall clock and counts as one call", async () => {
+    // The page loads for 500 ms; the script's limit is 300 ms.
+    const host = fakeHost({
+      delayMs: 500,
+      answer: (name, _args, n) =>
+        name === "waitFor"
+          ? {
+              kind: "ok",
+              toolCallId: `child-${n}`,
+              text: "ready",
+              isError: false,
+              data: { ready: true, waitedMs: 500, pausedMs: 500, stillLoading: [], progressed: true },
+            }
+          : null,
+    });
+    const res = await runScript(`const w = await waitFor({ text: "25 flights found", upToMs: 30000 }); return w.data.ready;`, host, {
+      searched: true,
+      limits: limits({ wallMs: 300 }),
+    });
+    expect(res.outcome).toEqual({ status: "ok", valueText: "true" });
+    expect(host.log.calls).toEqual([{ name: "waitFor", args: { opts: { text: "25 flights found", upToMs: 30000 } } }]);
+    expect(res.calls.map((c) => c.toolName)).toEqual(["wait_for"]);
+    expect(res.primitiveCount).toBe(1);
+    expect(res.primitives).toEqual({ waitFor: 1 });
+  });
+
+  it("waitFor on a page that is not loading still counts against the wall clock", async () => {
+    const host = fakeHost({
+      delayMs: 200,
+      answer: (name, _args, n) =>
+        name === "waitFor"
+          ? { kind: "ok", toolCallId: `child-${n}`, text: "not ready", isError: false, data: { ready: false, waitedMs: 200, pausedMs: 0, stillLoading: [], progressed: false } }
+          : null,
+    });
+    const res = await runScript(`while (true) { await waitFor({ text: "x" }); }`, host, { searched: true, limits: limits({ wallMs: 500 }) });
+    expect(res.outcome.status).toBe("timeout");
+  });
+
+  it("waitFor may run inside parallel()", async () => {
+    const res = await runScript(`return (await parallel(() => waitFor({ gone: "Loading" }), () => observe())).length;`, fakeHost(), {
+      searched: true,
+    });
+    expect(res.outcome).toEqual({ status: "ok", valueText: "2" });
+  });
+
   it("stops a busy loop at the time limit", async () => {
     const res = await runScript(`while (true) {}`, fakeHost(), { searched: true, limits: limits({ wallMs: 300 }) });
     expect(res.outcome.status).toBe("timeout");

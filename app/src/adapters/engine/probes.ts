@@ -1088,6 +1088,35 @@ export const LOADING_SIGNS_PROBE = `(function () {
   return JSON.stringify(signs);
 })()`;
 
+/** Most visible text the progress probe hashes; past it only the length changes the fingerprint. */
+const PROGRESS_TEXT_CAP = 400_000;
+
+/**
+ * The progress probe: address, loading signs, open requests (from the settle counters) and a
+ * fingerprint of the visible text (its length and an FNV-1a hash), plus whether each of
+ * `find` is in that text (any case). Returns JSON ProgressSnapshot; the text itself stays in the page.
+ */
+export function buildProgressProbe(find: readonly string[]): string {
+  return `(function () {
+  var signs = JSON.parse(${LOADING_SIGNS_PROBE});
+  var body = document.body;
+  var text = body ? String(body.innerText != null ? body.innerText : body.textContent || "") : "";
+  var flat = text.replace(/\\s+/g, " ").toLowerCase();
+  var h = 0x811c9dc5, n = Math.min(text.length, ${PROGRESS_TEXT_CAP});
+  for (var i = 0; i < n; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+  var c = window[${JSON.stringify(SETTLE_GLOBAL)}];
+  var find = ${JSON.stringify(find.map((f) => f.replace(/\s+/g, " ").toLowerCase()))};
+  return JSON.stringify({
+    url: String(location.href),
+    signs: signs,
+    inflight: c && Number(c.openRequests) > 0 ? Number(c.openRequests) : 0,
+    textLength: text.length,
+    textHash: h.toString(16),
+    found: find.map(function (f) { return flat.indexOf(f) >= 0; })
+  });
+})()`;
+}
+
 /** A box in viewport CSS px, as `agent-browser get box` reports it. */
 export interface ViewportBox {
   x: number;

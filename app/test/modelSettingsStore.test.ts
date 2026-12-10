@@ -71,7 +71,7 @@ function contract(makeStore: () => Promise<Store>) {
     const store = await makeStore();
     await store.modelSettings.saveRoles([role, { ...role, role: "seek", effort: null, maxTokens: null }]);
     await store.modelSettings.saveRoles([role]);
-    const limits = { maxHelpers: 2, helperBudgetSeconds: 120, helperMaxTurns: 10, helperMaxRounds: 2, seekMaxMoves: 6 };
+    const limits = { maxHelpers: 2, helperCeilingSeconds: 120, helperMaxTurns: 10, helperMaxRounds: 2, seekMaxMoves: 6 };
     await store.modelSettings.saveLimits(limits);
     const saved = await store.modelSettings.load();
     expect(saved.roles).toEqual([role]);

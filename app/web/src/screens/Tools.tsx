@@ -11,7 +11,7 @@ import { href, useLocation } from "../lib/router";
 type ToolRow = ToolsResponse["tools"][number];
 type SiteRow = ToolsResponse["sites"][number];
 
-const HELPER_COLORS: Record<string, string> = { done: "var(--sage)", blocked: "var(--saffron)", memory: "var(--l-store)", timeout: "var(--brick)", failed: "var(--brick)", cancelled: "var(--glue)" };
+const HELPER_COLORS: Record<string, string> = { done: "var(--sage)", blocked: "var(--saffron)", stalled: "var(--saffron)", memory: "var(--l-store)", timeout: "var(--brick)", failed: "var(--brick)", cancelled: "var(--glue)" };
 
 export function Tools() {
   const loc = useLocation();

@@ -116,7 +116,8 @@ export interface RoleAssignment {
 export interface AgentLimits {
   /** Helpers running at once (1-4); a run_helpers call with more briefs runs the rest as others finish. */
   maxHelpers: number;
-  helperBudgetSeconds: number;
+  /** Safety net: a helper stops after this many seconds even while it makes progress; the 60 s stall lease ends most helpers first. */
+  helperCeilingSeconds: number;
   helperMaxTurns: number;
   /** run_helpers calls per task. */
   helperMaxRounds: number;
@@ -126,7 +127,7 @@ export interface AgentLimits {
 
 export const DEFAULT_AGENT_LIMITS: AgentLimits = {
   maxHelpers: 4,
-  helperBudgetSeconds: 180,
+  helperCeilingSeconds: 600,
   helperMaxTurns: 16,
   helperMaxRounds: 3,
   seekMaxMoves: 15,

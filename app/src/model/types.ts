@@ -112,6 +112,20 @@ export type LoadingSign = {
   detail: string;
 };
 
+/** What a page looks like at one moment, for telling a page that loads from one that stalled. */
+export interface ProgressSnapshot {
+  url: string;
+  signs: LoadingSign[];
+  /** Requests the settle counters see open; 0 before the first settle in a document. */
+  inflight: number;
+  /** Length of the visible text. */
+  textLength: number;
+  /** Hash of the visible text. */
+  textHash: string;
+  /** Per asked text: whether it is in the visible text (any case). */
+  found?: boolean[];
+}
+
 /** Where a block of the page view sits. */
 export type PageRegion = "popup" | "main" | "header" | "footer" | "nav" | "aside" | "ad";
 
@@ -172,8 +186,10 @@ export interface SettleResult {
 /** How the wait after a step ended. */
 export interface SettleRecord {
   ms: number;
-  endedBy: "quiet" | "done_signal" | "limit" | "nothing_started";
+  endedBy: "quiet" | "done_signal" | "limit" | "stalled" | "nothing_started";
   limitMs: number;
+  /** Time waited past `limitMs` because the page kept making progress. */
+  extendedMs: number;
   stillLoading: LoadingSign[];
   patternId?: string;
   move?: number;
@@ -320,7 +336,9 @@ export type ToolName =
   | "send_message"
   | "seek"
   | "compose"
-  | "run_script";
+  | "run_script"
+  /** Only a script's waitFor calls it: a child row of run_script. */
+  | "wait_for";
 
 /** Tool names from before the primitives, still dispatched for old histories. */
 export type LegacyToolName = "look" | "navigate" | "note" | "run_skill";

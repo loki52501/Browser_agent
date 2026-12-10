@@ -2,6 +2,7 @@ import type {
   Clickability,
   InputKind,
   LoadingSign,
+  ProgressSnapshot,
   OwnTabView,
   PageFacts,
   PageStateRaw,
@@ -88,6 +89,8 @@ export interface Engine {
   settle?(opts: { quietMs: number; maxMs: number; loadingMaxMs: number }): Promise<SettleResult>;
   /** Signs that main content or an open pop-up is still loading; header, footer, nav, aside and ads left out. */
   loadingSigns?(): Promise<LoadingSign[]>;
+  /** Address, loading signs, open requests and a visible-text fingerprint; `found` says which of `find` is on the page. */
+  progress?(find?: readonly string[]): Promise<ProgressSnapshot>;
   /**
    * Would a click on the step's target land on it: shown, enabled, in the viewport, not covered.
    * When off-screen or covered it scrolls the target to the centre and checks once more.
