@@ -87,7 +87,7 @@ import {
 } from "./primitives/composite";
 import { checkExpectation } from "./primitives/expectations";
 import { findNoiseDismissal } from "./primitives/noiseRules";
-import { describeOutcome } from "./primitives/outcome";
+import { describeNewTab, describeOutcome } from "./primitives/outcome";
 import { ACT_PAGE_VIEW_MARKER, renderPageView } from "./primitives/pageView";
 import {
   DEFAULT_WAIT_LIMIT_MS,
@@ -433,6 +433,8 @@ function formatStepText(step: Step): string {
       return step.accept ? "dialog accept" : "dialog dismiss";
     case "route":
       return `route ${step.skillId}`;
+    case "tab":
+      return formatStepSummary(step);
   }
 }
 
@@ -3052,6 +3054,11 @@ export class TaskRunner implements Runner {
         );
       }
     }
+    if (step.action === "tab") {
+      // Moving to another tab is moving to its page: the same origin check as navigate.
+      const refusal = await this.tabStepRefusal(step);
+      if (refusal) return this.blockActStep(run, step, refusal);
+    }
     if (step.action === "navigate" || step.action === "fill") {
       const leak = stepLeak(step, await this.ownerFacts());
       if (leak) {
@@ -3358,6 +3365,16 @@ export class TaskRunner implements Runner {
     return { kind: "known", message: status.message };
   }
 
+  /** Why the gate refuses the page a `tab` step would move to; null when allowed or unknown. */
+  private async tabStepRefusal(step: Extract<Step, { action: "tab" }>): Promise<string | null> {
+    const tabs = (await this.engine.ownTabs?.().catch(() => null)) ?? [];
+    const here = tabs.find((t) => t.current);
+    const dest = step.op === "switch" ? tabs.find((t) => t.n === step.tab) : tabs.find((t) => t.n === here?.opener);
+    if (!dest || dest.url === "about:blank") return null;
+    const check = this.gate.checkOrigin(dest.url, this.allowRealWeb);
+    return check.allowed ? null : (check.reason ?? `Tab ${dest.n} (${dest.url}) blocked.`);
+  }
+
   /** The wait after a step, its outcome line, and a fresh page read when the page changed. */
   private async finishActStep(run: ActRun, step: Step, outcome: StepOutcome, before: string): Promise<void> {
     let mutations = 0;
@@ -3399,6 +3416,7 @@ export class TaskRunner implements Runner {
       const loading = outcome.settle.stillLoading.map((s) => s.detail || s.kind).join(", ");
       outcome.line += ` (slow: still loading${loading ? ` ${loading}` : ""} after ${Math.round(outcome.settle.ms / 1000)} s)`;
     }
+    for (const report of outcome.newTabs ?? []) outcome.line += `; ${describeNewTab(report)}`;
     run.currentUrl = after;
     run.pageFresh = false;
     if (described.changed) {
@@ -5360,6 +5378,8 @@ export class TaskRunner implements Runner {
     task: TaskRecord,
     terminalStatus: TerminalTaskStatus
   ): Promise<void> {
+    // The tabs the task's clicks opened close with it (only those).
+    await this.engine.releaseTabs?.().catch(() => undefined);
     // Per-task visual state ends with the task.
     this.screenshotStamps.delete(task.id);
     this.actSeq.delete(task.id);

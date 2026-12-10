@@ -11,6 +11,7 @@ import type { LlmAdapter, LlmContentBlock, LlmToolDefinition } from "../adapters
 import { DEFAULT_AGENT_LIMITS } from "../model/providers";
 import type { Snapshot, Step } from "../model/types";
 import { NOOP_TELEMETRY, type ActiveSpan, type Telemetry } from "../monitor/Telemetry";
+import { describeNewTab } from "./primitives/outcome";
 import { formatSnapshotText } from "./snapshotText";
 
 export interface SeekDeps {
@@ -194,6 +195,7 @@ export async function seek(deps: SeekDeps, input: SeekInput): Promise<SeekResult
     try {
       const [outcome] = await deps.engine.act([step]);
       moves.push(`${outcome?.ok ? "ok" : "failed"} ${label}${outcome?.ok ? "" : `: ${outcome?.error ?? "unknown error"}`}`);
+      for (const report of outcome?.newTabs ?? []) moves.push(describeNewTab(report, false));
       if (outcome?.ok && use.name === "click" && a.final === true) {
         return done("found", `Clicked ${label}; that completed the goal.`);
       }

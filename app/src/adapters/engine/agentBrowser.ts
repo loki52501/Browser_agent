@@ -8,6 +8,7 @@ import type {
   Clickability,
   InputKind,
   LoadingSign,
+  OwnTabView,
   PageFacts,
   PageStateRaw,
   ScreenshotReason,
@@ -49,6 +50,8 @@ import {
 } from "./pageView";
 import { parseSnapshot, resolveStep, type ParsedPageElement } from "./snapshotParser";
 import { cdpTabGroups, type JoinTabGroup } from "./tabGroups";
+import { browserWsUrl, pageTargets, type PageTarget } from "./cdpBrowser";
+import { OwnTabs, type TabWatch } from "./ownTabs";
 
 export type Exec = (args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>;
 
@@ -69,6 +72,15 @@ export interface AgentBrowserEngineOptions {
   /** Without cdp: launch Chromium headless instead of in a window. */
   headless?: boolean;
   exec?: Exec;
+  /**
+   * The gate for a tab a click opened: why its URL may not be opened, or null. A refused tab is
+   * closed. Default: the allowedOrigin check.
+   */
+  refuseNewTab?: (url: string) => string | null;
+  /** Every page of the browser (default: CDP Target.getTargets on the browser endpoint). */
+  pageTargets?: () => Promise<PageTarget[]>;
+  /** How long a new tab may stay about:blank before it is closed (default 1.5 s). */
+  newTabBlankWaitMs?: number;
 }
 
 const DEFAULT_TIMEOUT_MS = 25_000;
@@ -216,6 +228,8 @@ export function buildCommand(step: Step, ref = ""): string[] {
     case "dialog":
     case "route":
       throw new Error(`${step.action} is expanded by the runner, not sent to the engine as one command`);
+    case "tab":
+      throw new Error("a tab step is run by the engine's own tabs, not sent as one command");
   }
 }
 
@@ -532,6 +546,11 @@ export class AgentBrowserEngine implements Engine {
   private openedOnce = false;
   /** In a shared browser (cdp): a command has bound this session to a tab, to close on stop(). */
   private boundTab = false;
+  /** The tabs this session works in: the one it started in and those its clicks opened. */
+  private readonly tabs: OwnTabs;
+  private readonly targetsOverride: (() => Promise<PageTarget[]>) | undefined;
+  /** The browser's DevTools endpoint, read once per browser. */
+  private browserWs: string | null = null;
 
   private clearProbeCache(): void {
     this.probeGeneration++;
@@ -548,6 +567,54 @@ export class AgentBrowserEngine implements Engine {
     this.tabGroup =
       this.cdp && opts.tabGroup ? { title: opts.tabGroup, join: opts.joinTabGroup ?? cdpTabGroups(this.cdp) } : undefined;
     this.exec = opts.exec ?? defaultExec;
+    this.targetsOverride = opts.pageTargets;
+    this.tabs = new OwnTabs({
+      cli: (args) => this.run(args),
+      targets: () => this.browserTargets(),
+      moved: (targetId) => this.movedToTab(targetId),
+      refuse: opts.refuseNewTab ?? ((url) => this.urlRefusal(url)),
+      log: (line) => console.warn(`[engine ${this.session}] ${line}`),
+      ...(opts.newTabBlankWaitMs !== undefined ? { blankWaitMs: opts.newTabBlankWaitMs } : {}),
+    });
+  }
+
+  private urlRefusal(url: string): string | null {
+    try {
+      this.assertUrlAllowed(url);
+      return null;
+    } catch (err) {
+      return err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  /** Every page of the browser, with openers. */
+  private async browserTargets(): Promise<PageTarget[]> {
+    if (this.targetsOverride) return this.targetsOverride();
+    try {
+      if (!this.browserWs) {
+        if (this.cdp) {
+          this.browserWs = await browserWsUrl(this.cdp);
+        } else {
+          const res = await this.run(["get", "cdp-url"]);
+          const url = unwrapTextOutput(res.stdout, "url").trim();
+          if (res.code !== 0 || !/^wss?:\/\//.test(url)) throw new Error(`no cdp url: ${cliError(res)}`);
+          this.browserWs = url;
+        }
+      }
+      return await pageTargets(this.browserWs);
+    } catch (err) {
+      // A relaunched browser has a new endpoint.
+      this.browserWs = null;
+      throw err;
+    }
+  }
+
+  /** The session now drives `targetId`: page caches are stale; in a shared window keep it live and grouped. */
+  private async movedToTab(targetId: string): Promise<void> {
+    this.clearProbeCache();
+    if (!this.cdp) return;
+    await this.run(["tab", "keep", "live"]).catch(() => undefined);
+    if (this.tabGroup) await this.tabGroup.join(targetId, this.tabGroup.title);
   }
 
   private assertUrlAllowed(url: string): void {
@@ -605,8 +672,17 @@ export class AgentBrowserEngine implements Engine {
     if (this.cdp && args[0] !== "close" && !(args[0] === "tab" && args[1] === "close")) this.boundTab = true;
     if (!this.cdp || res.code === 0 || !/tab_gone/.test(res.stderr + res.stdout)) return res;
     if (args[0] === "close" || (args[0] === "tab" && args[1] === "close")) return res;
+    // A tab the session moved to (a pop-up) closed: back to the tab it came from.
+    const back = await this.tabs.returnTarget().catch(() => null);
+    if (back && (await this.exec([...this.baseArgs(), "tab", back])).code === 0) {
+      this.tabs.movedTo(back);
+      this.clearProbeCache();
+      await this.exec([...this.baseArgs(), "tab", "keep", "live"]).catch(() => undefined);
+      return this.exec([...this.baseArgs(), ...args]);
+    }
     const fresh = await this.exec([...this.baseArgs(), "tab", "new", "about:blank", ...this.jsonIfGrouped()]);
     if (fresh.code !== 0) return res;
+    this.tabs.reset();
     await this.joinGroup(fresh.stdout);
     this.openedOnce = true;
     this.clearProbeCache();
@@ -661,7 +737,8 @@ export class AgentBrowserEngine implements Engine {
 
   async stop(): Promise<void> {
     if (this.cdp && this.boundTab) {
-      // The browser is not ours: close only this session's tab, then detach.
+      // The browser is not ours: close only this session's tabs, then detach.
+      await this.tabs.release().catch(() => undefined);
       try {
         await this.run(["tab", "close"]);
       } catch {
@@ -673,6 +750,29 @@ export class AgentBrowserEngine implements Engine {
     } catch {
       // Ignore if already closed.
     }
+    this.tabs.reset();
+    this.browserWs = null;
+  }
+
+  async ownTabs(): Promise<OwnTabView[]> {
+    return this.tabs.list();
+  }
+
+  async releaseTabs(): Promise<void> {
+    await this.tabs.release();
+  }
+
+  /** The tab a step that may open a tab runs in; null for other steps or when unknown. */
+  private async watchTabs(steps: Step[]): Promise<TabWatch | null> {
+    if (!steps.some((s) => s.action === "click" || s.action === "press" || s.action === "click_at")) return null;
+    return this.tabs.beforeStep();
+  }
+
+  /** Decides on the tabs the watched steps opened and notes them on the last outcome. */
+  private async noteNewTabs(watch: TabWatch | null, outcomes: StepOutcome[]): Promise<void> {
+    if (!watch || outcomes.length === 0) return;
+    const reports = await this.tabs.afterStep(watch);
+    if (reports.length > 0) outcomes[outcomes.length - 1].newTabs = reports;
   }
 
   async open(url: string): Promise<void> {
@@ -729,6 +829,7 @@ export class AgentBrowserEngine implements Engine {
   }
 
   async snapshot(opts: SnapshotOptions = {}): Promise<Snapshot> {
+    await this.tabs.ensureCurrent();
     this.clearProbeCache();
     const generation = this.probeGeneration;
     // Open pop-ups first; a failed probe leaves today's snapshot.
@@ -867,6 +968,15 @@ export class AgentBrowserEngine implements Engine {
 
   async act(steps: Step[]): Promise<StepOutcome[]> {
     if (steps.length === 0) return [];
+    await this.tabs.ensureCurrent();
+
+    const tabStep = steps.find((s): s is Extract<Step, { action: "tab" }> => s.action === "tab");
+    if (tabStep) {
+      if (steps.length !== 1) {
+        return [{ step: tabStep, ok: false, status: "failed", error: "a tab step must be the only step in an engine act() call", ms: 0 }];
+      }
+      return [await this.tabs.runStep(tabStep)];
+    }
 
     const pointStep = steps.find((s): s is Extract<Step, { action: "click_at" }> => s.action === "click_at");
     if (pointStep) {
@@ -875,7 +985,10 @@ export class AgentBrowserEngine implements Engine {
       if (steps.length !== 1) {
         return [{ step: pointStep, ok: false, status: "failed", error: CLICK_AT_ALONE_ERROR, ms: 0 }];
       }
-      return [await this.clickAt(pointStep)];
+      const watch = await this.watchTabs(steps);
+      const outcomes = [await this.clickAt(pointStep)];
+      await this.noteNewTabs(watch, outcomes);
+      return outcomes;
     }
 
     const startResolve = Date.now();
@@ -980,12 +1093,14 @@ export class AgentBrowserEngine implements Engine {
       // A refused click: the steps before it in its batch still run, the click does not.
       const runTo = refusal ? to - 1 : to;
       if (runTo >= from) {
+        const watch = await this.watchTabs(steps.slice(from, runTo + 1));
         const part = await this.runBatch(
           steps.slice(from, runTo + 1),
           commands.slice(from, runTo + 1),
           resolvedRefs.slice(from, runTo + 1),
           details.slice(from, runTo + 1),
         );
+        await this.noteNewTabs(watch, part);
         outcomes.push(...part);
         const stop = part.find((o) => !o.ok || o.dialog);
         if (stop) {
@@ -1533,6 +1648,7 @@ export class AgentBrowserEngine implements Engine {
   async pageState(opts: ProbeOptions = {}): Promise<ProbeResult<PageStateRaw>> {
     try {
       if (opts.signal?.aborted) return probeFail("aborted");
+      await this.tabs.ensureCurrent();
       this.clearProbeCache();
       const generation = this.probeGeneration;
       const res = await this.run(["eval", "-b", Buffer.from(PAGE_STATE_PROBE, "utf8").toString("base64")]);
