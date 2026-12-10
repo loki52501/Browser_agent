@@ -201,6 +201,20 @@ const BASE_STEP_SCHEMAS: Array<Record<string, unknown>> = [
     required: ["action", "skillId", "params"],
     additionalProperties: false,
   },
+  {
+    type: "object",
+    properties: {
+      action: { type: "string", const: "tab" },
+      op: {
+        type: "string",
+        enum: ["back", "close", "switch"],
+        description: "back: to the opener tab; close: this tab, then back; switch: to tab `tab`.",
+      },
+      tab: { type: "integer", minimum: 1 },
+    },
+    required: ["action", "op"],
+    additionalProperties: false,
+  },
 ];
 
 /**
@@ -268,7 +282,7 @@ export const RUNNER_TOOLS: LlmToolDefinition[] = [
   {
     name: "act",
     description:
-      "Execute a sequence of browser steps (click, fill, select, navigate, press, scroll, back, click_at, wait_for, pick_date, dialog, route). Each step may carry an optional `expect` checked after it: `url` (a URL part, or a regex in /…/), `appears` (an element by role and name, or text), `text` (on the page, any case). Scroll takes an optional `target` to scroll an area such as a pop-up; click_at clicks a pixel of the newest screenshot. Stops on the first failure, gated approval, or page change.",
+      "Execute a sequence of browser steps (click, fill, select, navigate, press, scroll, back, click_at, wait_for, pick_date, dialog, route, tab). Each step may carry an optional `expect` checked after it: `url` (a URL part, or a regex in /…/), `appears` (an element by role and name, or text), `text` (on the page, any case). Scroll takes an optional `target` to scroll an area such as a pop-up; click_at clicks a pixel of the newest screenshot. A click's result says if it opened a tab (closed, or now in it); `tab` moves between the task's tabs. Stops on the first failure, gated approval, or page change.",
     inputSchema: {
       type: "object",
       properties: {

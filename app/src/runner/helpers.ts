@@ -20,6 +20,7 @@ import type { Gate } from "./Runner";
 import { isConsentDismissal } from "./consent";
 import { leakyUrlCheck, recordLeakBlock, stepLeak } from "./leakGuard";
 import type { MemoryGuard } from "./memoryGuard";
+import { describeNewTab } from "./primitives/outcome";
 import { readPages } from "./readPage";
 import { seek } from "./seek";
 import { formatSnapshotText } from "./snapshotText";
@@ -545,6 +546,7 @@ export class ParallelHelperRunner implements HelperRunner {
             continue;
           }
           lines.push(outcome?.line ?? `${outcome?.ok ? "ok" : "failed"} ${stepText(step)}${outcome?.error ? `: ${outcome.error}` : ""}`);
+          for (const report of outcome?.newTabs ?? []) lines.push(describeNewTab(report, false));
           if (!outcome?.ok) return { content: lines.join("\n"), isError: true };
         }
         try {

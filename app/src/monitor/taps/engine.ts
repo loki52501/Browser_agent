@@ -4,7 +4,7 @@
  * picture) are counted only. The engine is wrapped from outside, so adapters/ never sees this.
  */
 import type { Engine } from "../../adapters/engine/Engine";
-import type { Snapshot } from "../../model/types";
+import type { Snapshot, StepOutcome } from "../../model/types";
 import type { Telemetry } from "../Telemetry";
 
 /** Every Engine command (all return promises). */
@@ -39,6 +39,8 @@ const COMMANDS = [
   "inputKind",
   "dialog",
   "dialogStatus",
+  "ownTabs",
+  "releaseTabs",
 ] as const satisfies ReadonlyArray<keyof Engine>;
 
 const COMMAND_SET: ReadonlySet<string> = new Set(COMMANDS);
@@ -67,6 +69,16 @@ export function traceEngine<E extends Engine>(engine: E, telemetry: Telemetry, o
           if (prop === "open" && typeof args[0] === "string") lastUrl = args[0];
           else if (prop === "url" && typeof out === "string") lastUrl = out;
           else if (prop === "snapshot" && out && typeof (out as Snapshot).url === "string") lastUrl = (out as Snapshot).url;
+          else if (prop === "act" && Array.isArray(out)) {
+            for (const r of (out as StepOutcome[]).flatMap((o) => o.newTabs ?? [])) {
+              telemetry.event("new_tab", {
+                decision: r.decision,
+                reason: r.reason,
+                site: siteOf(r.tab.url),
+                ...(r.detail ? { detail: r.detail } : {}),
+              });
+            }
+          }
           return out;
         });
       };

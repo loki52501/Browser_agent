@@ -358,6 +358,12 @@ async function main(): Promise<void> {
 
   const settings = await store.settings.get();
   const shopUrl = `http://127.0.0.1:${config.shopPort}`;
+  const gate = new DeterministicGate({ shopUrl });
+  /** A tab a click opened is closed when the gate would refuse to navigate there. */
+  const refuseNewTab = (allowRealWeb: boolean) => (url: string) => {
+    const check = gate.checkOrigin(url, allowRealWeb);
+    return check.allowed ? null : (check.reason ?? `${url} blocked`);
+  };
   // The owner's browser: the one shared visible Chromium (BROWSER_CDP) with the owner's logins.
   const ownerEngine = new AgentBrowserEngine({
     allowedOrigin: config.allowRealWeb ? "*" : shopUrl,
@@ -367,6 +373,7 @@ async function main(): Promise<void> {
     cdp: config.browserCdp,
     headless: config.browserHeadless,
     tabGroup: "lead",
+    refuseNewTab: refuseNewTab(config.allowRealWeb),
   });
   await ownerEngine.start();
 
@@ -409,7 +416,6 @@ async function main(): Promise<void> {
   const signatureBuilder = new DefaultSignatureBuilder({
     classifyPageType: (snapshot) => judge.classifyPageType(snapshot),
   });
-  const gate = new DeterministicGate({ shopUrl });
 
   /** Telegram reaches a user when a bot is set up and they linked a chat. */
   const telegramReaches = async (userId: UserId) =>
@@ -465,6 +471,7 @@ async function main(): Promise<void> {
               session: `member-${userId}`,
               headless: config.browserHeadless,
               tabGroup: "lead",
+              refuseNewTab: refuseNewTab(config.allowRealWeb),
             }),
           idleMs: config.memberBrowserIdleMinutes * 60_000,
           hasActiveTask: async () => (await userStore.tasks.getActive()) !== null,
@@ -492,7 +499,7 @@ async function main(): Promise<void> {
       makeEngine: (session, helperProfileDir, tabGroup) =>
         // The owner's helpers: a tab each in the shared browser (a bot check solved once helps every
         // helper). A member's, and everyone's without BROWSER_CDP: agent-browser's own Chromium each.
-        monitor.engine(new AgentBrowserEngine({ allowedOrigin: "*", chromePath: "", profileDir: helperProfileDir, session, cdp: isOwner ? config.browserCdp : undefined, headless: config.browserHeadless, tabGroup })),
+        monitor.engine(new AgentBrowserEngine({ allowedOrigin: "*", chromePath: "", profileDir: helperProfileDir, session, cdp: isOwner ? config.browserCdp : undefined, headless: config.browserHeadless, tabGroup, refuseNewTab: refuseNewTab(true) })),
       model: helperModel,
       seekModel,
       screenshotDir,
