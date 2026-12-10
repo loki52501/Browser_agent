@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { PhoneContextService } from "../src/channels/phoneContext";
 import { CHECKLISTS, fillChecklist, findChecklist, NO_CHECKLIST, prepareRequest } from "../src/channels/voice/intake";
+import { voiceSystemPrompt } from "../src/channels/voice/prompt";
 import { runVoiceTool } from "../src/channels/voice/tools";
+import { VOICE_PROVIDERS } from "../src/channels/voice/VoiceProvider";
 import type { PersonaFact } from "../src/model/types";
+import { DEFAULT_SYSTEM_PROMPT } from "../src/runner/tools";
 
 const fact = (key: string, value: string): PersonaFact => ({ key, value, source: "phone", createdAt: "", updatedAt: "" });
 
@@ -48,6 +51,25 @@ describe("intake checklists", () => {
   it("says there is no checklist when nothing matches", () => {
     expect(prepareRequest("what time does Costco close", [fact("stops", "nonstop only")])).toBe(NO_CHECKLIST);
     expect(NO_CHECKLIST).toBe("No checklist. Ask only for a detail the request cannot run without.");
+  });
+
+  it("tells every provider's voice to prepare a request and say what it assumed, not to ask one short question", () => {
+    for (const provider of VOICE_PROVIDERS) {
+      const prompt = voiceSystemPrompt(provider);
+      expect(prompt).toContain("Before start_task for anything to be booked, bought or reserved, call prepare_request");
+      expect(prompt).toContain("Ask at most two preference items, highest first");
+      expect(prompt).toContain("Ask one question per turn, and offer the default");
+      expect(prompt).toContain("For a plain lookup (weather, a price, opening hours) ask nothing");
+      expect(prompt).toContain("with the defaults as 'Assumed: ...'");
+      expect(prompt).toContain("never save trip_type or dates");
+      expect(prompt).toContain("In group mode, ask these questions only to the person who made the request.");
+      expect(prompt).not.toContain("ask one short question first");
+    }
+  });
+
+  it("tells the lead to repeat the assumptions in finish", () => {
+    expect(DEFAULT_SYSTEM_PROMPT).toContain('When the request says "Assumed: ...", those are defaults the owner did not choose.');
+    expect(DEFAULT_SYSTEM_PROMPT).toContain('list them in the `finish` summary ("I assumed carry-on only")');
   });
 
   it("answers the prepare_request voice tool from the caller's own saved facts", async () => {
