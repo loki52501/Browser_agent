@@ -24,6 +24,8 @@ never the shared 9222 browser.
 - **Timing (measured).** The new target is already listed when the `click` command returns:
   4 of 4 cases, both modes (target=_blank, window.open, about:blank, open + navigate). So the
   check needs no wait. The only wait is for a tab that is still `about:blank`, bounded at 1.5 s.
+  A click that opens nothing pays one `tab list --json` (6.7 ms) and one `Target.getTargets`
+  (9.5 ms): means of 20 runs on a local headless Chrome with 11 tabs.
 - **Rebinding.** `tab <targetId>` moves the session (and its pin) to that tab.
   `tab close <targetId>` closes another tab and keeps the binding. Closing the bound tab under
   `--pin-tab` makes every later command fail with `tab_gone`.
@@ -60,7 +62,9 @@ decideNewTab(facts, refuse: (url) => string | null): NewTabDecision
 
 The engine keeps its own tabs as an ordered list `{ n, targetId, openerId }` plus the current
 one. A tab belongs to the session only if the session started in it or its `openerId` is one of
-the session's tabs. Nothing else is ever switched to or closed.
+the session's tabs. Nothing else is ever switched to or closed. Only tabs the browser reported
+as opened from one of the session's tabs are closed by target id; the tab the session started
+in is closed only as before, by `tab close` on the bound tab at `stop()`.
 
 ## Decision table (first match wins)
 
@@ -93,8 +97,9 @@ Only the lead gets it (helpers get the automatic decisions and a line saying wha
 
 - At task end (`runPostTaskHooks`) the runner calls `engine.releaseTabs()`: back to the first
   own tab still open, close the other own tabs.
-- `stop()` closes every own tab in the shared browser, then detaches (own browser: `close`).
-- At most 4 own tabs are kept; focusing a fifth closes the oldest one the session is not in.
+- `stop()` in the shared browser does the same, then `tab close` on its first tab as before,
+  then detaches (own browser: `close`).
+- At most 4 own tabs are kept; focusing a fifth closes the oldest opened tab the session is not in.
 - The memory guard reads free memory from the OS, so open tabs already count against it; with
   the cap and the cleanup no extra accounting is added.
 
@@ -106,6 +111,12 @@ Only the lead gets it (helpers get the automatic decisions and a line saying wha
 - The engine tap emits a `new_tab` event per report on the act span
   (`decision`, `reason`, `host`, `detail`), so the monitor shows it.
 - The engine logs each closed tab with its reason.
+
+## Results
+
+`npm run tabs:drill`: 8 cases x 2 modes, all as the table says, and no tab left after `stop()`
+in the pinned mode. A click that opened a tab took 160-360 ms including the decision; a blank
+tab 1.75 s (the 1.5 s wait).
 
 ## What is not proven
 
