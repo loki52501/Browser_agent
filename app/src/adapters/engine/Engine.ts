@@ -2,6 +2,7 @@ import type {
   Clickability,
   InputKind,
   LoadingSign,
+  OwnTabView,
   PageFacts,
   PageStateRaw,
   SettleResult,
@@ -109,4 +110,8 @@ export interface Engine {
    * none is; null when the status cannot be read.
    */
   dialogStatus?(): Promise<{ open: boolean; message: string } | null>;
+  /** The tabs this session started in or opened and kept, still open. */
+  ownTabs?(): Promise<OwnTabView[]>;
+  /** Task end: back to the session's first tab; close the other tabs it opened (only those). */
+  releaseTabs?(): Promise<void>;
 }

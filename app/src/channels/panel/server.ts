@@ -56,6 +56,8 @@ function formatStep(step: Step): string {
       return step.accept ? "Accept the dialog" : "Dismiss the dialog";
     case "route":
       return `Run saved route ${step.skillId}`;
+    case "tab":
+      return step.op === "switch" ? `Switch to tab ${step.tab ?? "?"}` : step.op === "close" ? "Close this tab" : "Back to the previous tab";
   }
 }
 

@@ -172,6 +172,8 @@ function stepToText(step: Step): string {
         .join(" ");
     case "route":
       return [step.action, step.skillId, ...Object.entries(step.params).map(([k, v]) => `${k} ${v}`)].join(" ");
+    case "tab":
+      return [step.action, step.op, step.tab].filter((p) => p !== undefined).join(" ");
   }
 }
 

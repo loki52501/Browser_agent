@@ -60,7 +60,48 @@ export type Step = (
   | { action: "dialog"; accept: boolean; text?: string }
   /** Run a stored skill's steps, each through the gate. */
   | { action: "route"; skillId: string; params: Record<string, string> }
+  /**
+   * Move between the tabs this task opened: `back` to the tab this one was opened from (this
+   * one stays open), `close` this tab and go back, `switch` to own tab `tab`.
+   */
+  | { action: "tab"; op: "back" | "close" | "switch"; tab?: number }
 ) & { expect?: StepExpect };
+
+/** Why a click's new tab was closed (blank … gate_refused) or driven (the rest). */
+export type NewTabReason =
+  | "blank"
+  | "duplicate"
+  | "ad_host"
+  | "gate_refused"
+  | "opened_for_this"
+  | "auth_popup"
+  | "unclear";
+
+/** One of the task's own tabs as the agent sees it: `n` is its number for a `tab` step. */
+export interface TabView {
+  n: number;
+  url: string;
+  title: string;
+}
+
+/** One of the task's own tabs still open. */
+export interface OwnTabView extends TabView {
+  /** The session works in this tab now. */
+  current: boolean;
+  /** The number of the tab it was opened from. */
+  opener?: number;
+}
+
+/** A tab a step opened, and what the engine did with it. */
+export interface NewTabReport {
+  decision: "closed" | "focused";
+  reason: NewTabReason;
+  /** The ad host, or the gate's reason. */
+  detail?: string;
+  tab: TabView;
+  /** The tab the step ran in, as it is now. */
+  opener: TabView;
+}
 
 /** Most seconds a `wait_for` step may wait. */
 export const WAIT_FOR_MAX_SECONDS = 30;
@@ -199,6 +240,8 @@ export interface StepOutcome {
   settle?: SettleRecord;
   /** A page dialog (confirm, prompt) opened by the step and still waiting for an answer. */
   dialog?: { message: string };
+  /** Tabs the step opened, each closed or now driven. */
+  newTabs?: NewTabReport[];
 }
 
 /** Whether a click would land on its target: checked before every click. */

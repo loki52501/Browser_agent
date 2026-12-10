@@ -179,6 +179,8 @@ export function formatStepSummary(step: Step): string {
       return step.accept ? "dialog accept" : "dialog dismiss";
     case "route":
       return `route ${step.skillId}`;
+    case "tab":
+      return step.op === "switch" ? `tab switch ${step.tab ?? "?"}` : `tab ${step.op}`;
   }
 }
 
