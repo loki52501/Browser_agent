@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
-import type { LoadingSign, SettleResult } from "../src/model/types";
+import type { LoadingSign, ProgressSnapshot, SettleRecord, SettleResult } from "../src/model/types";
 import { AgentBrowserEngine } from "../src/adapters/engine/agentBrowser";
 import { LOADING_SIGNS_PROBE, SETTLE_GLOBAL, buildSettleScript } from "../src/adapters/engine/probes";
-import { DEFAULT_WAIT_LIMIT_MS, POLL_MS, SETTLE_OPTIONS, waitAfterStep } from "../src/runner/primitives/waitAfterStep";
+import { DEFAULT_WAIT_LIMIT_MS, MAX_WAIT_MS, POLL_MS, SETTLE_OPTIONS, STALL_MS, waitAfterStep, waitSummary } from "../src/runner/primitives/waitAfterStep";
 import { FakeEngine } from "./fakes/engine";
 
 const SPINNER: LoadingSign = { kind: "spinner", detail: "div.seat-map-spinner" };
@@ -164,6 +164,92 @@ describe("waitAfterStep", () => {
       sleep: c.sleep,
     });
     expect(r).toMatchObject({ endedBy: "quiet", ms: POLL_MS, stillLoading: [] });
+  });
+});
+
+/**
+ * A page on a fake clock that loads until `readyAt`: a request starts, a spinner shows, and
+ * while `moving` the visible text grows every second; from `readyAt` on, the results are there.
+ */
+function loadingPage(readyAt: number, opts: { moving: boolean; doneSignal?: boolean }) {
+  const c = clock();
+  let settles = 0;
+  const text = () => {
+    if (c.now() >= readyAt) return "25 flights found";
+    return opts.moving ? `Searching ${Math.floor(c.now() / 1000)}` : "Searching";
+  };
+  return {
+    settle: async () => settleResult({ urlChanged: settles++ === 0, requests: 1, loading: c.now() < readyAt }),
+    loadingSigns: async () => (c.now() < readyAt ? [SPINNER] : []),
+    progress: async (): Promise<ProgressSnapshot> => ({
+      url: "https://flights.example/results",
+      signs: c.now() < readyAt ? [SPINNER] : [],
+      inflight: c.now() < readyAt ? 1 : 0,
+      textLength: text().length,
+      textHash: text(),
+    }),
+    ...(opts.doneSignal ? { doneSignal: async () => text().includes("flights found") } : {}),
+    now: c.now,
+    sleep: c.sleep,
+  };
+}
+
+describe("waitAfterStep on a page that keeps loading", () => {
+  it("waits past the limit while the page makes progress, and succeeds when it loads at 22 s", async () => {
+    const r = await waitAfterStep(loadingPage(22_000, { moving: true }));
+    expect(r.endedBy).toBe("quiet");
+    expect(r.ms).toBeGreaterThanOrEqual(22_000);
+    expect(r.ms).toBeLessThan(22_000 + POLL_MS + 1);
+    expect(r.extendedMs).toBe(r.ms - DEFAULT_WAIT_LIMIT_MS);
+    expect(r.stillLoading).toEqual([]);
+  });
+
+  it("stops at about 20 s as stalled when a spinner shows and nothing changes", async () => {
+    const r = await waitAfterStep(loadingPage(Number.POSITIVE_INFINITY, { moving: false }));
+    expect(r.endedBy).toBe("stalled");
+    expect(r.ms).toBeGreaterThanOrEqual(STALL_MS);
+    expect(r.ms).toBeLessThanOrEqual(STALL_MS + 1_000);
+    expect(r.stillLoading).toEqual([SPINNER]);
+  });
+
+  it("returns at once on a page that is ready in 300 ms", async () => {
+    const r = await waitAfterStep(loadingPage(300, { moving: true }));
+    expect(r.endedBy).toBe("quiet");
+    expect(r.ms).toBeLessThan(1_000);
+    expect(r.extendedMs).toBe(0);
+  });
+
+  it("stops at the 60 s cap on a page that changes forever", async () => {
+    const r = await waitAfterStep(loadingPage(Number.POSITIVE_INFINITY, { moving: true }));
+    expect(r.endedBy).toBe("limit");
+    expect(r.ms).toBe(MAX_WAIT_MS);
+  });
+
+  it("replays the 17:52 Trip.com case: results at 18 s are waited for, not cut off at 15 s", async () => {
+    // Before: the wait ended at 15 s by its limit with five loading signs, and the lead
+    // reported that results never loaded.
+    const r = await waitAfterStep(loadingPage(18_000, { moving: true, doneSignal: true }));
+    expect(r.endedBy).toBe("done_signal");
+    expect(r.ms).toBeGreaterThanOrEqual(18_000);
+    expect(r.ms).toBeLessThan(18_000 + POLL_MS + 1);
+    expect(r.stillLoading).toEqual([]);
+  });
+
+  it("without a progress probe still stops at the limit", async () => {
+    const { progress: _unused, ...deps } = loadingPage(22_000, { moving: true });
+    expect(await waitAfterStep(deps)).toMatchObject({ endedBy: "limit", ms: DEFAULT_WAIT_LIMIT_MS, extendedMs: 0 });
+  });
+});
+
+describe("waitSummary", () => {
+  it("adds up the waits and keeps the most telling end", () => {
+    const rec = (endedBy: SettleRecord["endedBy"], ms: number, extendedMs = 0): SettleRecord => ({ ms, endedBy, limitMs: 15_000, extendedMs, stillLoading: [] });
+    expect(waitSummary([rec("quiet", 900), rec("stalled", 20_000, 5_000), rec("done_signal", 2_000)])).toEqual({
+      waitedMs: 22_900,
+      extendedMs: 5_000,
+      endedBy: "stalled",
+    });
+    expect(waitSummary([])).toEqual({ waitedMs: 0, extendedMs: 0, endedBy: null });
   });
 });
 

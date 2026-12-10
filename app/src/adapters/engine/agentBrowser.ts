@@ -8,6 +8,7 @@ import type {
   Clickability,
   InputKind,
   LoadingSign,
+  ProgressSnapshot,
   OwnTabView,
   PageFacts,
   PageStateRaw,
@@ -23,6 +24,7 @@ import type { Engine, ProbeOptions, ProbeResult, SnapshotOptions } from "./Engin
 import { filterElementsByQuery, redactPageBlocks, redactSnapshot } from "./redaction";
 import {
   LOADING_SIGNS_PROBE,
+  buildProgressProbe,
   PAGE_FACTS_PROBE,
   PAGE_STATE_PROBE,
   buildClickableProbe,
@@ -466,6 +468,15 @@ const LoadingSignsSchema = z.array(
     detail: z.string(),
   }),
 );
+
+const ProgressSnapshotSchema = z.object({
+  url: z.string(),
+  signs: LoadingSignsSchema,
+  inflight: z.number().int().nonnegative(),
+  textLength: z.number().int().nonnegative(),
+  textHash: z.string(),
+  found: z.array(z.boolean()),
+});
 
 /** Parse the value `agent-browser eval` printed for a probe that returns JSON.stringify(...). */
 function parseEvalJson(raw: string): unknown {
@@ -1610,6 +1621,14 @@ export class AgentBrowserEngine implements Engine {
     const res = await this.run(["eval", "-b", Buffer.from(LOADING_SIGNS_PROBE, "utf8").toString("base64")]);
     const parsed = parseProbeOutput(res, LoadingSignsSchema);
     if (!parsed.value) throw new Error(`loading signs failed: ${parsed.reason}${parsed.detail ? ` (${parsed.detail})` : ""}`);
+    return parsed.value;
+  }
+
+  /** Address, loading signs, open requests and a text fingerprint in one probe. Throws when it cannot run or answer. */
+  async progress(find: readonly string[] = []): Promise<ProgressSnapshot> {
+    const res = await this.run(["eval", "-b", Buffer.from(buildProgressProbe(find), "utf8").toString("base64")]);
+    const parsed = parseProbeOutput(res, ProgressSnapshotSchema);
+    if (!parsed.value) throw new Error(`progress failed: ${parsed.reason}${parsed.detail ? ` (${parsed.detail})` : ""}`);
     return parsed.value;
   }
 
