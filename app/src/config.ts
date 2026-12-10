@@ -1,3 +1,7 @@
+/** The voice stacks VOICE_PROVIDER can name (channels/voice/VoiceProvider has the same list). */
+const VOICE_PROVIDERS = ["vapi", "vapi_live", "openai_live"] as const;
+export type VoiceProviderName = (typeof VOICE_PROVIDERS)[number];
+
 /** Application runtime configuration loaded from environment variables. */
 export interface AppConfig {
   databaseUrl: string;
@@ -31,6 +35,20 @@ export interface AppConfig {
   vapiAssistantId?: string;
   vapiWebhookSecret?: string;
   vapiPhoneNumberId?: string;
+  /** Which voice stack answers the phone (VOICE_PROVIDER): vapi (default), vapi_live or openai_live. */
+  voiceProvider: VoiceProviderName;
+  /** openai_live: the API key, the webhook secret (whsec_...), and the Live model and voice. */
+  openaiApiKey?: string;
+  openaiWebhookSecret?: string;
+  openaiLiveModel: string;
+  openaiLiveVoice: string;
+  /** openai_live: the backend model that decides when to call the voice tools (Responses delegation). */
+  openaiLiveDelegateModel: string;
+  /** openai_live call-backs: the SIP trunk OpenAI dials out through, and the number it calls from. */
+  openaiSipTrunkUrl?: string;
+  openaiSipTrunkUsername?: string;
+  openaiSipTrunkPassword?: string;
+  openaiSipCallerNumber?: string;
   ownerPhoneNumber?: string;
   mailFrom?: string;
   ownerEmail?: string;
@@ -127,6 +145,14 @@ function parseBoolEnv(
   throw new Error(`Invalid boolean for ${key}: "${raw}"`);
 }
 
+function parseVoiceProvider(env: Record<string, string | undefined>): VoiceProviderName {
+  const raw = optionalString(env, "VOICE_PROVIDER")?.toLowerCase() ?? "vapi";
+  if (!(VOICE_PROVIDERS as readonly string[]).includes(raw)) {
+    throw new Error(`Invalid VOICE_PROVIDER: "${raw}" (expected ${VOICE_PROVIDERS.join(", ")})`);
+  }
+  return raw as VoiceProviderName;
+}
+
 /**
  * Loads and validates `AppConfig` from an environment variable dictionary.
  * Defaults to `process.env` when no argument is provided.
@@ -160,6 +186,16 @@ export function loadConfig(
     vapiAssistantId: optionalString(env, "VAPI_ASSISTANT_ID"),
     vapiWebhookSecret: optionalString(env, "VAPI_WEBHOOK_SECRET"),
     vapiPhoneNumberId: optionalString(env, "VAPI_PHONE_NUMBER_ID"),
+    voiceProvider: parseVoiceProvider(env),
+    openaiApiKey: optionalString(env, "OPENAI_API_KEY"),
+    openaiWebhookSecret: optionalString(env, "OPENAI_WEBHOOK_SECRET"),
+    openaiLiveModel: optionalString(env, "OPENAI_LIVE_MODEL") ?? "gpt-live-1.1",
+    openaiLiveVoice: optionalString(env, "OPENAI_LIVE_VOICE") ?? "marin",
+    openaiLiveDelegateModel: optionalString(env, "OPENAI_LIVE_DELEGATE_MODEL") ?? "gpt-5.6-luna",
+    openaiSipTrunkUrl: optionalString(env, "OPENAI_SIP_TRUNK_URL"),
+    openaiSipTrunkUsername: optionalString(env, "OPENAI_SIP_TRUNK_USERNAME"),
+    openaiSipTrunkPassword: optionalString(env, "OPENAI_SIP_TRUNK_PASSWORD"),
+    openaiSipCallerNumber: optionalString(env, "OPENAI_SIP_CALLER_NUMBER"),
     ownerPhoneNumber: optionalString(env, "OWNER_PHONE_NUMBER"),
     mailFrom: optionalString(env, "MAIL_FROM"),
     ownerEmail: optionalString(env, "OWNER_EMAIL"),

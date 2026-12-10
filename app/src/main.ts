@@ -28,12 +28,15 @@ import { createEmailSender } from "./channels/email";
 import { createTerminalSender, startTerminal } from "./channels/terminal";
 import {
   createVapiCodeCaller,
-  createVapiRouter,
-  createVapiSender,
   vapiCanCall,
+  VapiVoiceProvider,
   type VapiCaller,
   type VapiCallEvent,
 } from "./channels/vapi";
+import { OpenAiLiveVoiceProvider } from "./channels/voice/openaiLive";
+import { createVoiceSender } from "./channels/voice/sender";
+import { effectiveVoiceProvider, vapiAssistantRunsLive } from "./channels/voice/vapiAssistant";
+import type { VoiceProvider } from "./channels/voice/VoiceProvider";
 import { loadConfig } from "./config";
 import { publicBaseUrl } from "./publicBaseUrl";
 import { webToolsFromEnv } from "./adapters/web/parallel";
@@ -280,6 +283,33 @@ async function main(): Promise<void> {
     vapiAssistantId: config.vapiAssistantId,
     vapiPhoneNumberId: config.vapiPhoneNumberId,
   };
+  // The phone voice (VOICE_PROVIDER). The Vapi webhook stays up whatever runs: number checks call
+  // through Vapi, and a switch back needs no new wiring.
+  const vapiVoice = new VapiVoiceProvider({ ...vapiOutbound, secret: config.vapiWebhookSecret });
+  const voiceName = await effectiveVoiceProvider({
+    requested: config.voiceProvider,
+    openaiConfigured: Boolean(config.openaiApiKey),
+    assistantRunsLive: () => vapiAssistantRunsLive({ apiKey: config.vapiApiKey, assistantId: config.vapiAssistantId }),
+    log: (line) => console.warn(line),
+  });
+  const voice: VoiceProvider =
+    voiceName === "openai_live"
+      ? new OpenAiLiveVoiceProvider({
+          apiKey: config.openaiApiKey,
+          webhookSecret: config.openaiWebhookSecret,
+          model: config.openaiLiveModel,
+          voice: config.openaiLiveVoice,
+          delegateModel: config.openaiLiveDelegateModel,
+          trunk: {
+            url: config.openaiSipTrunkUrl,
+            username: config.openaiSipTrunkUsername,
+            password: config.openaiSipTrunkPassword,
+            callerNumber: config.openaiSipCallerNumber,
+          },
+        })
+      : voiceName === "vapi_live"
+        ? new VapiVoiceProvider({ ...vapiOutbound, secret: config.vapiWebhookSecret }, "vapi_live")
+        : vapiVoice;
   const mail: MailAdapter =
     config.smtpHost && config.mailFrom
       ? new SmtpMailAdapter({
@@ -505,6 +535,7 @@ async function main(): Promise<void> {
     const phoneCalls = new PhoneCallCoordinator({
       store: userStore,
       runner,
+      voice,
       telegramConfigured: () => telegramReaches(userId),
       telemetry,
     });
@@ -530,7 +561,7 @@ async function main(): Promise<void> {
         phoneCalls.handleCallEvent(
           ev.type === "status-update"
             ? { kind: "status-update", callId: ev.vapiCallId, status: ev.status, controlUrl: ev.controlUrl }
-            : { kind: "end-of-call-report", callId: ev.vapiCallId, endedReason: ev.endedReason, transcript: ev.transcript },
+            : { kind: "end-of-call-report", callId: ev.vapiCallId, endedReason: ev.endedReason, transcript: ev.transcript, usage: ev.usage },
         ),
     };
     return {
@@ -606,6 +637,7 @@ async function main(): Promise<void> {
     panelApp.use("/", perUser((h) => createPanelRouter(h.runner)));
     panelServer = await startHttpServer(panelApp, config.panelPort);
 
+    const phoneInbound = { callerOf: phoneCallers(channelAccounts, harnessOf), tap: monitor.channelTap };
     const vapiApp = createPublicApp({
       rateHits: publicRateHits,
       approvals: approvalRouter,
@@ -617,13 +649,8 @@ async function main(): Promise<void> {
         surface: "public",
         trustedOrigins: () => [getPublicBaseUrl()],
       }),
-      vapi: config.vapiWebhookSecret
-        ? createVapiRouter({
-            secret: config.vapiWebhookSecret,
-            callerOf: phoneCallers(channelAccounts, harnessOf),
-            tap: monitor.channelTap,
-          })
-        : undefined,
+      vapi: (voice.name === "openai_live" ? vapiVoice : voice).inbound(phoneInbound),
+      voice: voice.name === "openai_live" ? voice.inbound(phoneInbound) : undefined,
     });
     vapiServer = await startHttpServer(vapiApp, config.vapiPort);
   } catch (err) {
@@ -674,8 +701,7 @@ async function main(): Promise<void> {
     })
   );
   outbox.registerSender(
-    createVapiSender({
-      ...vapiOutbound,
+    createVoiceSender(voice, {
       getControlUrl: async (userId) => (await harnesses.for(userId)).phone.liveControlUrl(),
       phoneOf: async (userId) => (await channelAccounts.reachOf(userId)).phone,
     })
@@ -697,6 +723,9 @@ async function main(): Promise<void> {
   console.log(`Panel + Approve + Portal: ${panelServer.url}`);
   console.log(
     `Vapi + Approve + Portal:  ${vapiServer.url}${config.vapiWebhookSecret ? "/vapi" : " (webhook disabled: VAPI_WEBHOOK_SECRET unset)"}`
+  );
+  console.log(
+    `Phone voice: ${voice.name}${voice.name === "openai_live" ? (config.openaiWebhookSecret ? " (webhook /openai/voice)" : " (webhook disabled: OPENAI_WEBHOOK_SECRET unset)") : ""}`
   );
   console.log(
     `Telegram: ${telegramHandle ? "listening (chats linked with /link reach their users)" : "disabled"}`

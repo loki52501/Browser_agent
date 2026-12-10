@@ -15,6 +15,8 @@ export interface PublicAppParts {
   accounts: AccountsHttp;
   /** The Vapi webhook (POST /vapi), when a secret is set. */
   vapi?: express.Handler;
+  /** The OpenAI Live webhook (POST /openai/voice), which needs the raw body, so it goes before any body parser. */
+  voice?: express.Handler;
 }
 
 /**
@@ -28,6 +30,7 @@ export function createPublicApp(parts: PublicAppParts): express.Express {
   app.use(securityHeaders(), rateLimit(PUBLIC_RATE_RULES, parts.now ?? Date.now, parts.rateHits));
   app.use("/approve", parts.approvals);
   app.use("/portal", parts.portal);
+  if (parts.voice) app.use(parts.voice);
   // The webhook carries no Origin, so the CSRF check covers the account paths only.
   app.use(PUBLIC_ACCOUNT_PATHS, parts.accounts.sameOrigin);
   app.use(parts.accounts.router);
