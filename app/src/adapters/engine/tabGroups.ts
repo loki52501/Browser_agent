@@ -4,6 +4,8 @@
  * browser with --load-extension) to do it. Grouping is cosmetic: every failure is swallowed.
  */
 
+import { browserWsUrl, withBrowserCdp } from "./cdpBrowser";
+
 const WORKER_FILE = "/agent-tab-groups.js";
 const TIMEOUT_MS = 4_000;
 
@@ -12,36 +14,8 @@ export type JoinTabGroup = (targetId: string, title: string) => Promise<void>;
 
 let warned = false;
 
-/** The browser-level DevTools WebSocket URL for a BROWSER_CDP value ("9222", "http://host:9222" or a ws:// URL). */
-async function browserWsUrl(cdp: string): Promise<string> {
-  if (/^wss?:\/\//i.test(cdp)) return cdp;
-  const base = /^\d+$/.test(cdp) ? `http://127.0.0.1:${cdp}` : cdp.replace(/\/+$/, "");
-  const res = await fetch(`${base}/json/version`, { signal: AbortSignal.timeout(TIMEOUT_MS) });
-  const body = (await res.json()) as { webSocketDebuggerUrl?: string };
-  if (!body.webSocketDebuggerUrl) throw new Error("no webSocketDebuggerUrl");
-  return body.webSocketDebuggerUrl;
-}
-
 async function groupOverCdp(cdp: string, targetId: string, title: string): Promise<string> {
-  const ws = new WebSocket(await browserWsUrl(cdp));
-  let nextId = 0;
-  const pending = new Map<number, (msg: { result?: any; error?: { message: string } }) => void>();
-  ws.onmessage = (e) => {
-    const msg = JSON.parse(String(e.data));
-    pending.get(msg.id)?.(msg);
-    pending.delete(msg.id);
-  };
-  const send = (method: string, params: object = {}, sessionId?: string) =>
-    new Promise<any>((resolve, reject) => {
-      const id = ++nextId;
-      pending.set(id, (msg) => (msg.error ? reject(new Error(`${method}: ${msg.error.message}`)) : resolve(msg.result)));
-      ws.send(JSON.stringify({ id, method, params, sessionId }));
-    });
-  try {
-    await new Promise<void>((resolve, reject) => {
-      ws.onopen = () => resolve();
-      ws.onerror = () => reject(new Error("cannot connect"));
-    });
+  return withBrowserCdp(await browserWsUrl(cdp), async (send) => {
     // The worker wakes on the agent's new tab; give it a moment to show up.
     let worker: { targetId: string } | undefined;
     for (let i = 0; i < 10 && !worker; i++) {
@@ -58,9 +32,7 @@ async function groupOverCdp(cdp: string, targetId: string, title: string): Promi
     );
     if (out.exceptionDetails) throw new Error(out.exceptionDetails.exception?.description ?? out.exceptionDetails.text);
     return String(out.result?.value);
-  } finally {
-    ws.close();
-  }
+  });
 }
 
 /** The JoinTabGroup for the browser at `cdp`. Never throws; warns once when grouping is unavailable. */
