@@ -46,6 +46,8 @@ export interface ChannelHandoffPrompt {
 export interface OutboundCallRequest {
   userId: UserId;
   text: string;
+  /** On a call-back that brings an answer: the request and the answer, heard in full first. */
+  callback?: { goal: string; answer: string };
   taskId?: string;
   conversationId?: string;
 }

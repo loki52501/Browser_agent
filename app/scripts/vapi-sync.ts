@@ -1,12 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import {
-  VAPI_FIRST_MESSAGE,
-  VAPI_SYSTEM_PROMPT,
-  VAPI_TOOLS,
-  VAPI_TURN_TAKING,
-} from "../src/channels/vapi";
+import { syncVapiAssistant } from "../src/channels/voice/vapiAssistant";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const appRoot = path.resolve(__dirname, "..");
@@ -100,72 +95,24 @@ async function main(): Promise<void> {
 
   const baseUrl = resolvePublicBaseUrl(process.argv.slice(2));
   const webhookUrl = `${baseUrl}/vapi`;
-  const assistantUrl = `https://api.vapi.ai/assistant/${encodeURIComponent(
-    vapiAssistantId!
-  )}`;
+  // vapi_live sets GPT-Live as the model; every other VOICE_PROVIDER keeps Vapi on its classic
+  // pipeline (openai_live still uses it for number-check calls).
+  const mode = process.env.VOICE_PROVIDER?.trim() === "vapi_live" ? "vapi_live" : "vapi";
 
-  const getRes = await fetch(assistantUrl, {
-    method: "GET",
-    headers: {
-      Authorization: `Bearer ${vapiApiKey}`,
-    },
+  const synced = await syncVapiAssistant({
+    apiKey: vapiApiKey!,
+    assistantId: vapiAssistantId!,
+    mode,
+    webhookUrl,
+    webhookSecret: vapiWebhookSecret!,
+    liveModel: process.env.OPENAI_LIVE_MODEL?.trim() || undefined,
+    liveVoice: process.env.OPENAI_LIVE_VOICE?.trim() || undefined,
+    log: (line) => console.warn(line),
   });
-  if (!getRes.ok) {
-    throw new Error(`Failed to fetch Vapi assistant (HTTP ${getRes.status})`);
-  }
-
-  const assistant = (await getRes.json()) as {
-    name?: string;
-    model?: Record<string, unknown>;
-  };
-
-  const existingModel =
-    assistant.model &&
-    typeof assistant.model === "object" &&
-    !Array.isArray(assistant.model)
-      ? assistant.model
-      : {};
-
-  const patchBody = {
-    server: {
-      url: webhookUrl,
-      timeoutSeconds: 20,
-      headers: {
-        "x-vapi-secret": vapiWebhookSecret,
-      },
-    },
-    serverMessages: ["tool-calls", "status-update", "end-of-call-report"],
-    firstMessage: VAPI_FIRST_MESSAGE,
-    // Keep long tasks alive on quiet phone lines before callback handoff/recovery.
-    silenceTimeoutSeconds: 600,
-    maxDurationSeconds: 3600,
-    // Live turn taking: the caller can interrupt at any time, the greeting included.
-    ...VAPI_TURN_TAKING,
-    model: {
-      ...existingModel,
-      messages: [{ role: "system", content: VAPI_SYSTEM_PROMPT }],
-      tools: VAPI_TOOLS,
-    },
-  };
-
-  const patchRes = await fetch(assistantUrl, {
-    method: "PATCH",
-    headers: {
-      Authorization: `Bearer ${vapiApiKey}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(patchBody),
-  });
-  if (!patchRes.ok) {
-    throw new Error(`Failed to update Vapi assistant (HTTP ${patchRes.status})`);
-  }
-
-  const updated = (await patchRes.json()) as { name?: string };
-  const assistantName = updated.name ?? assistant.name ?? vapiAssistantId;
-  console.log(`Assistant: ${assistantName}`);
+  console.log(`Assistant: ${synced.name}`);
+  console.log(`Mode: ${synced.mode}`);
   console.log(`Webhook URL: ${webhookUrl}`);
 }
-
 main().catch((err) => {
   console.error(err instanceof Error ? err.message : String(err));
   process.exitCode = 1;

@@ -37,6 +37,8 @@ export interface OutboxHandoffPrompt {
 export interface OutboxCallRequest {
   userId: UserId;
   text: string;
+  /** On a call-back that brings an answer: the request and the answer, heard in full first. */
+  callback?: { goal: string; answer: string };
   taskId?: string;
   conversationId?: string;
 }
@@ -347,9 +349,11 @@ export class OutboxWorker {
           );
         }
         const text = extractText(payload);
+        const goal = stringField(payload, "goal");
         const res = await sender.placeOutboundCall({
           userId: row.userId,
           text,
+          ...(goal ? { callback: { goal, answer: text } } : {}),
           taskId: row.taskId ?? undefined,
           conversationId: row.conversationId ?? undefined,
         });
