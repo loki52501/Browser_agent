@@ -93,8 +93,12 @@ import {
   DEFAULT_WAIT_LIMIT_MS,
   POLL_MS,
   SETTLE_OPTIONS,
+  STALL_MS,
   waitAfterStep,
+  waitSummary,
+  type WaitSummary,
 } from "./primitives/waitAfterStep";
+import { formatWaitFor, loadingLine, parseWaitForArgs, signsText, waitForPage } from "./primitives/progress";
 import { formatOwnerNow, verifyTaskCompletion } from "./completion";
 import { extractAmountFromText } from "./gate";
 import { classifyScope } from "./scope";
@@ -194,6 +198,8 @@ interface ToolRunResult {
   terminated: boolean;
   cancelled: boolean;
   scriptStop?: ScriptStop;
+  /** Time spent waiting on pages, recorded on the tool's span. */
+  wait?: WaitSummary;
 }
 
 /** What the act does after one step: go on, stop (with why), or leave the task. */
@@ -2456,8 +2462,10 @@ export class TaskRunner implements Runner {
       const url = this.snapshotCache.get(toolCallId)?.url;
       if (url) span.update({ site: safeHostname(url) });
       if (res.scriptStop) span.set({ scriptStop: res.scriptStop.status });
+      if (res.wait?.endedBy) span.set({ ...res.wait });
       if (res.cancelled) span.status("cancelled");
       else if (res.isError) span.status("error");
+      else if (res.wait?.endedBy === "stalled") span.status("stalled");
       return res;
     });
   }
@@ -2594,6 +2602,8 @@ export class TaskRunner implements Runner {
         return this.handleComposeTool(task, turn, llmCallId, toolCallId, args, startMs);
       case "run_script":
         return this.handleRunScriptTool(task, control, turn, llmCallId, toolCallId, args, startMs, settings);
+      case "wait_for":
+        return this.handleWaitForTool(task, turn, llmCallId, toolCallId, args, startMs, script);
       case "finish":
         return this.handleFinishTool(
           task,
@@ -2766,7 +2776,9 @@ export class TaskRunner implements Runner {
 
     await this.stampScreenshot(task.id, snap);
 
-    const resultText = formatSnapshotResultText(snap);
+    const stillLoading = (await this.engine.loadingSigns?.().catch(() => [])) ?? [];
+    const loading = loadingLine(stillLoading);
+    const resultText = loading ? `${loading}\n${formatSnapshotResultText(snap)}` : formatSnapshotResultText(snap);
     const tc = await this.store.toolCalls.append({
       id: toolCallId,
       taskId: task.id,
@@ -2775,7 +2787,7 @@ export class TaskRunner implements Runner {
       toolName,
       args,
       resultText,
-      resultJson: { snapshot: stripSnapshotBase64(snap) },
+      resultJson: { snapshot: stripSnapshotBase64(snap), ...(stillLoading.length > 0 ? { stillLoading } : {}) },
       isError: false,
       screenshotPath: snap.screenshotPath ?? null,
       durationMs: Date.now() - startMs,
@@ -2980,6 +2992,7 @@ export class TaskRunner implements Runner {
     const scriptStop: ScriptStop | undefined =
       stop?.scriptStop ?? (handoffReason ? { status: "needs_handoff", toolCallId, reason: handoffReason } : undefined);
 
+    const wait = waitSummary(run.outcomes.flatMap((o) => (o.settle ? [o.settle] : [])));
     const tc = await this.store.transaction(async (tx) => {
       await tx.tasks.updateCheckpoint(task.id, clearedCp);
       return tx.toolCalls.append({
@@ -2991,6 +3004,7 @@ export class TaskRunner implements Runner {
         args,
         resultText,
         resultJson: {
+          ...wait,
           outcomes: run.outcomes,
           approvalIds: run.approvalIds,
           ...(run.approvalIds.length > 0 ? { approvalId: run.approvalIds[0] } : {}),
@@ -3010,7 +3024,7 @@ export class TaskRunner implements Runner {
     // The newest page read is what the next gate check and look-up use.
     if (snapshot) this.snapshotCache.set(tc.id, snapshot);
 
-    return { isError: hadError, terminated: false, cancelled: false, ...(scriptStop ? { scriptStop } : {}) };
+    return { isError: hadError, terminated: false, cancelled: false, wait, ...(scriptStop ? { scriptStop } : {}) };
   }
 
   /** One of the agent's steps (or a route's), with its checks, expansion, gate and wait. */
@@ -3389,6 +3403,7 @@ export class TaskRunner implements Runner {
             return r;
           },
           loadingSigns: async () => (engine.loadingSigns ? engine.loadingSigns() : []),
+          ...(engine.progress ? { progress: () => engine.progress!() } : {}),
           ...(expect
             ? {
                 doneSignal: async () => {
@@ -3412,9 +3427,13 @@ export class TaskRunner implements Runner {
       // The engine's error may not say which step failed ("Not found").
       outcome.line += ` (${formatStepText(step)})`;
     }
-    if (outcome.settle?.endedBy === "limit") {
-      const loading = outcome.settle.stillLoading.map((s) => s.detail || s.kind).join(", ");
-      outcome.line += ` (slow: still loading${loading ? ` ${loading}` : ""} after ${Math.round(outcome.settle.ms / 1000)} s)`;
+    const settle = outcome.settle;
+    if (settle?.endedBy === "limit" || settle?.endedBy === "stalled") {
+      const loading = signsText(settle.stillLoading).join(", ");
+      outcome.line +=
+        settle.endedBy === "stalled"
+          ? ` (stalled: still loading${loading ? ` ${loading}` : ""}, nothing changed for ${Math.round(STALL_MS / 1000)} s)`
+          : ` (slow: still loading${loading ? ` ${loading}` : ""} after ${Math.round(settle.ms / 1000)} s)`;
     }
     for (const report of outcome.newTabs ?? []) outcome.line += `; ${describeNewTab(report)}`;
     run.currentUrl = after;
@@ -4302,6 +4321,51 @@ export class TaskRunner implements Runner {
       return { isError: true, terminated: true, cancelled: true };
     }
     return { isError, terminated: false, cancelled: false };
+  }
+
+  /** A script's waitFor: looks at the page until the text shows (or goes), at most 30 s. Changes nothing, so no gate. */
+  private async handleWaitForTool(
+    task: TaskRecord,
+    turn: number,
+    llmCallId: string,
+    toolCallId: string,
+    args: Record<string, unknown>,
+    startMs: number,
+    script: ScriptCall | null
+  ): Promise<ToolRunResult> {
+    const parsed = parseWaitForArgs(args);
+    const engine = this.engine;
+    let resultText: string;
+    let resultJson: Record<string, unknown>;
+    let wait: WaitSummary | undefined;
+    if (typeof parsed === "string" || !engine.progress) {
+      resultText = typeof parsed === "string" ? parsed : "waitFor is not available on this browser: use observe.";
+      resultJson = { error: resultText };
+    } else {
+      const res = await waitForPage(
+        { progress: (find) => engine.progress!(find), now: () => Date.now(), sleep: (ms) => new Promise((r) => setTimeout(r, ms)) },
+        parsed
+      );
+      const endedBy = res.ready ? "done_signal" : res.progressed ? "limit" : "stalled";
+      wait = { waitedMs: res.waitedMs, extendedMs: 0, endedBy };
+      resultText = formatWaitFor(parsed, res);
+      resultJson = { ...res, extendedMs: 0, endedBy };
+    }
+    const isError = wait === undefined;
+    await this.store.toolCalls.append({
+      id: toolCallId,
+      taskId: task.id,
+      llmCallId,
+      turn,
+      toolName: "wait_for",
+      args,
+      resultText,
+      resultJson,
+      isError,
+      durationMs: Date.now() - startMs,
+      parentToolCallId: script?.parentToolCallId,
+    });
+    return { isError, terminated: false, cancelled: false, ...(wait ? { wait } : {}) };
   }
 
   /** send_message: a message to the owner on telegram, panel or phone, through the outbox. */

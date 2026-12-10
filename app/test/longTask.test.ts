@@ -73,8 +73,9 @@ describe("§11 Long task (105 options)", () => {
     async () => {
     const store = new FakeStore();
     // 16,000 plus the run_script tool and rule (about 310 tokens of fixed prompt) and the
-    // read_page tool and rule (174 tokens), and the criteria and helper-count rules (171 tokens).
-    const contextTokenBudget = 17_000;
+    // read_page tool and rule (174 tokens), the criteria and helper-count rules (171 tokens),
+    // and the waitFor and still-loading lines in rules 8 and 18 and run_script (about 150 tokens).
+    const contextTokenBudget = 17_150;
     await store.settings.update({
       maxTurns: 250,
       fullTurnsKept: 4,
@@ -376,10 +377,10 @@ describe("§11 Long task (105 options)", () => {
       checkpoint: finalTask!.checkpoint,
       turns: syntheticTurns,
       fullTurnsKept: 4,
-      contextTokenBudget: 8_600,
+      contextTokenBudget: 8_750,
     });
-    // The fixed part (system prompt and 13 tool definitions) is about 7k tokens.
-    expect(tightlyTrimmed.estimatedTokens).toBeLessThanOrEqual(8_600);
+    // The fixed part (system prompt and 13 tool definitions) is about 7k tokens (8,600 before the waitFor lines).
+    expect(tightlyTrimmed.estimatedTokens).toBeLessThanOrEqual(8_750);
     expect(tightlyTrimmed.droppedTurns).toBeGreaterThan(0);
     expect(toolCalls.length).toBeGreaterThan(400);
   });

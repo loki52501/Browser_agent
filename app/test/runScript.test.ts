@@ -318,3 +318,71 @@ describe("run_script in the runner", () => {
     expect(JSON.stringify(resumedRequest!.messages)).toContain("was not run again");
   });
 });
+
+describe("waitFor and loading pages in the runner", () => {
+  it("waitFor resolves on the text, records how long it waited, and observe says the page is still loading", async () => {
+    const spinner = { kind: "spinner" as const, detail: "div.progress-loading" };
+    // The browser is already on the page, which still shows a spinner.
+    const { store, llm, runner } = setup({
+      engine: {
+        initialUrl: `${shopUrl}/weather`,
+        pages: { "/weather": { title: "Paris weather", elements: [], pageText: "Paris: 18°C, sunny", loadingSigns: [spinner] } },
+      },
+    });
+    llm.queueCall(
+      response([
+        toolUse("run_script", {
+          purpose: "Wait for the forecast",
+          code: `await search(["paris weather"]);
+                 const w = await waitFor({ text: "sunny", upToMs: 5000 });
+                 const page = await observe();
+                 return { ready: w.data.ready, text: page.text };`,
+        }),
+      ])
+    );
+    const taskId = await startTask(runner, "What is the weather in Paris?");
+    await runner.waitForIdle();
+
+    const rows = await store.toolCalls.listByTask(taskId);
+    const script = scriptRow(rows);
+    expect(script.resultJson?.status).toBe("ok");
+    expect(script.resultJson?.primitiveCount).toBe(3);
+    const wait = rows.find((r) => r.toolName === "wait_for" && r.parentToolCallId === script.id)!;
+    expect(wait.isError).toBe(false);
+    expect(wait.resultJson).toMatchObject({ ready: true, endedBy: "done_signal", extendedMs: 0, stillLoading: ["div.progress-loading"] });
+    expect(typeof wait.resultJson?.waitedMs).toBe("number");
+    expect(wait.resultText).toMatch(/^ready: waited \d+\.\d s for "sunny" to show\.$/);
+
+    const observe = rows.find((r) => r.toolName === "observe" && r.parentToolCallId === script.id)!;
+    expect(observe.resultText.split("\n")[0]).toBe("Page still loading: div.progress-loading");
+  });
+
+  it("an act records how long it waited and how the wait ended", async () => {
+    const { store, llm, runner } = setup();
+    llm.queueCall(
+      response([toolUse("run_script", { purpose: "Open", code: `const s = await search(["paris weather"]); await open(s.data.urls[0]); return 1;` })])
+    );
+    const taskId = await startTask(runner, "What is the weather in Paris?");
+    await runner.waitForIdle();
+    const rows = await store.toolCalls.listByTask(taskId);
+    const act = rows.find((r) => r.toolName === "act")!;
+    expect(act.resultJson).toMatchObject({ waitedMs: expect.any(Number), extendedMs: 0, endedBy: expect.any(String) });
+  });
+
+  it("waitFor needs text or gone", async () => {
+    const { store, llm, runner } = setup();
+    llm.queueCall(
+      response([
+        toolUse("run_script", {
+          purpose: "Wait",
+          code: `await search(["paris weather"]); const w = await waitFor({}); return w.isError;`,
+        }),
+      ])
+    );
+    const taskId = await startTask(runner, "What is the weather in Paris?");
+    await runner.waitForIdle();
+    const rows = await store.toolCalls.listByTask(taskId);
+    const wait = rows.find((r) => r.toolName === "wait_for")!;
+    expect(wait).toMatchObject({ isError: true, resultText: "waitFor needs text (to appear) or gone (to disappear)" });
+  });
+});

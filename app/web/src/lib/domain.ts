@@ -126,6 +126,7 @@ export function toneOf(status: string): Tone {
     case "needs_handoff":
     case "approval":
     case "blocked":
+    case "stalled":
     case "queued":
       return "needs";
     case "failed":
