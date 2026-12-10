@@ -197,6 +197,16 @@ npm run vapi:sync        # pushes the voice prompt and tools; the webhook is POR
 
 Run it again whenever the voice prompt or tools change.
 
+`VOICE_PROVIDER` in `.env` picks the voice stack. The startup log says which one runs (`Phone voice: ...`).
+
+| `VOICE_PROVIDER` | What answers the phone | Setup |
+| --- | --- | --- |
+| `vapi` (default) | Vapi's classic pipeline: it takes turns, and the caller's speech cuts it off. Background voice filtering is on. | `npm run vapi:sync` |
+| `vapi_live` | Vapi with OpenAI GPT-Live as the model: full duplex, the same webhook and tools. | Set `VOICE_PROVIDER=vapi_live`, then `npm run vapi:sync`. If Vapi refuses GPT-Live for the account, the sync falls back to `vapi` and says so. At startup, an assistant that does not run GPT-Live is used as `vapi`, with one log line. |
+| `openai_live` | OpenAI GPT-Live over SIP, with no Vapi in the call. | `OPENAI_API_KEY`, `OPENAI_WEBHOOK_SECRET` (a webhook for `live.transport.incoming` pointed at `PORTAL_BASE_URL/openai/voice`), and a SIP trunk pointed at `sip:$PROJECT_ID@sip.api.openai.com;transport=tls`. Call-backs also need `OPENAI_SIP_TRUNK_URL` (`sips:...`), `OPENAI_SIP_CALLER_NUMBER` and, when the trunk asks for it, `OPENAI_SIP_TRUNK_USERNAME` / `OPENAI_SIP_TRUNK_PASSWORD`. Optional: `OPENAI_LIVE_MODEL` (default `gpt-live-1.1`), `OPENAI_LIVE_VOICE` (`marin`), `OPENAI_LIVE_DELEGATE_MODEL` (`gpt-5.6-luna`). Without `OPENAI_API_KEY` it runs as `vapi`. |
+
+All three use the same tools and the same handlers. A caller is still matched to a user by verified number, and unknown numbers hear a refusal and the call ends. Approval and portal links still go to Telegram or email, and the call only says where they went. The Vapi webhook stays up in every mode, because number-check calls go through Vapi. On `openai_live`, the calls row also keeps the active and standby seconds and their cost. The design, the doc field names and a manual test script are in [docs/plans/voice-duplex.md](docs/plans/voice-duplex.md).
+
 ### 9. Run it as a service (with a virtual display)
 
 The browser runs headed so screenshots and the takeover portal show a real screen; on a server it draws into Xvfb.
