@@ -4,39 +4,58 @@ import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import express from "express";
+import { idleEngine } from "./adapters/engine/idleEngine";
 import { AgentBrowserEngine } from "./adapters/engine/agentBrowser";
 import { RuleJudge } from "./adapters/judge/ruleJudge";
 import { AnthropicLlm } from "./adapters/llm/anthropic";
 import type { MailAdapter } from "./adapters/mail/Mail";
 import { NoopMailAdapter, SmtpMailAdapter } from "./adapters/mail/smtp";
+import { ChannelAccounts } from "./accounts/channels";
+import { createAccountsHttp, signedInUser } from "./accounts/http";
+import { createSecurityRouter } from "./accounts/security";
+import { InviteLinks } from "./accounts/invites";
+import { Accounts } from "./accounts/service";
 import { createApprovalRouter } from "./auth/approvalPage";
 import { AuthServiceImpl } from "./auth/service";
 import { createPanelRouter } from "./channels/panel/server";
+import { phoneCallers, telegramChats } from "./channelRouting";
 import {
   createTelegramSender,
   httpTelegramApi,
   startTelegram,
 } from "./channels/telegram";
+import { createEmailSender } from "./channels/email";
 import { createTerminalSender, startTerminal } from "./channels/terminal";
 import {
-  createVapiRouter,
-  createVapiSender,
+  createVapiCodeCaller,
+  vapiCanCall,
+  VapiVoiceProvider,
+  type VapiCaller,
   type VapiCallEvent,
 } from "./channels/vapi";
+import { OpenAiLiveVoiceProvider } from "./channels/voice/openaiLive";
+import { createVoiceSender } from "./channels/voice/sender";
+import { effectiveVoiceProvider, vapiAssistantRunsLive } from "./channels/voice/vapiAssistant";
+import type { VoiceProvider } from "./channels/voice/VoiceProvider";
 import { loadConfig } from "./config";
+import { publicBaseUrl } from "./publicBaseUrl";
 import { webToolsFromEnv } from "./adapters/web/parallel";
 import { ParallelHelperRunner } from "./runner/helpers";
 import { PhoneContextService } from "./channels/phoneContext";
 import { DefaultEpisodeWriter } from "./model/memory/episodes";
-import { KnowledgeManager } from "./model/memory/knowledge";
 import { PostTaskLearner } from "./model/memory/learning";
 import { PersonaManager } from "./model/memory/persona";
 import { TwoStageRetriever } from "./model/memory/retrieval";
 import { DefaultSignatureBuilder } from "./model/memory/signature";
 import { SkillManager } from "./model/memory/skills";
-import { runMigrations } from "./model/store/migrator";
-import { createPgStore } from "./model/store/pgStore";
-import type { TaskEvent } from "./model/types";
+import { migrateDatabase } from "./model/store/migrator";
+import { AccountsStore } from "./model/store/pgAccounts";
+import { createPgStores } from "./model/store/pgStore";
+import { roleAtLeast, type AuditEntry, type UserId } from "./model/accounts";
+import { Harnesses, type Harness, type HarnessKind } from "./harness";
+import type { TaskQueue } from "./runner/taskQueue";
+import { createMonitor, readCodeVersion } from "./monitor";
+import type { Channel, LinkChannel, TaskEvent } from "./model/types";
 import { DeterministicGate } from "./runner/gate";
 import { detectVerificationGate, HandoffManager } from "./runner/handoff";
 import { createMemoryGuard, watchMemory } from "./runner/memoryGuard";
@@ -44,7 +63,13 @@ import { OutboxWorker } from "./runner/outbox";
 import { PhoneCallCoordinator } from "./runner/phoneCalls";
 import { createPortalRouter } from "./runner/portal/router";
 import type { Runner } from "./runner/Runner";
+import { createSettingsRouter } from "./runner/settings/router";
+import { RoutingLlm } from "./runner/settings/routingLlm";
+import { ModelSettingsService } from "./runner/settings/service";
 import { TaskRunner } from "./runner/taskRunner";
+import { mountWebPages } from "./webPages";
+import { RateLimitCounter } from "./http/guards";
+import { createPublicApp } from "./http/publicApp";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = path.resolve(__dirname, "..");
@@ -83,19 +108,6 @@ function loadDotEnvIfPresent(filePath: string): void {
     if (key && process.env[key] === undefined) {
       process.env[key] = val;
     }
-  }
-}
-
-function readTunnelUrl(): string | undefined {
-  const tunnelPath = path.join(APP_ROOT, ".tunnel-url");
-  if (!fs.existsSync(tunnelPath)) {
-    return undefined;
-  }
-  try {
-    const raw = fs.readFileSync(tunnelPath, "utf8").trim().replace(/\/+$/, "");
-    return raw.startsWith("https://") ? raw : undefined;
-  } catch {
-    return undefined;
   }
 }
 
@@ -231,8 +243,14 @@ function createVapiRunnerProxy(
 }
 
 async function main(): Promise<void> {
-  loadDotEnvIfPresent(path.resolve(process.cwd(), ".env"));
-  loadDotEnvIfPresent(path.join(APP_ROOT, ".env"));
+  // ENV_FILE (e.g. .env.staging) replaces .env entirely, so a second instance never inherits live keys.
+  const envFile = process.env.ENV_FILE?.trim();
+  if (envFile) {
+    loadDotEnvIfPresent(path.resolve(APP_ROOT, envFile));
+  } else {
+    loadDotEnvIfPresent(path.resolve(process.cwd(), ".env"));
+    loadDotEnvIfPresent(path.join(APP_ROOT, ".env"));
+  }
 
   const config = loadConfig(process.env);
   const missing: string[] = [];
@@ -244,38 +262,54 @@ async function main(): Promise<void> {
     );
   }
 
-  const store = createPgStore(config.databaseUrl);
-  const storePool = (
-    store as unknown as { pool?: Parameters<typeof runMigrations>[0] }
-  ).pool;
-  if (!storePool) {
-    throw new Error("PgStore did not expose a database pool for migrations.");
-  }
-  const applied = await runMigrations(storePool);
+  // Migrations run as the superuser; everything after runs as the RLS role (migration 010).
+  const applied = await migrateDatabase(config.databaseUrl);
   if (applied.length > 0) {
     console.log(`Applied ${applied.length} migration(s): ${applied.join(", ")}`);
   }
+  const stores = createPgStores({ connectionString: config.databaseUrl });
+  // Every user's rows: the task queue, token pages, the outbox worker and the admin monitor.
+  const store = stores.all;
 
-  const persona = new PersonaManager(store);
-  await seedProfileIfEmpty(persona);
-
-  const settings = await store.settings.get();
-  const shopUrl = `http://127.0.0.1:${config.shopPort}`;
-  const engine = new AgentBrowserEngine({
-    allowedOrigin: config.allowRealWeb ? "*" : shopUrl,
-    chromePath: config.chromePath,
-    profileDir: path.resolve(APP_ROOT, config.profileDir),
-    session: "agent-app",
-    cdp: config.browserCdp,
-    tabGroup: "lead",
+  const accountsStore = new AccountsStore(stores.allPool);
+  const accounts = new Accounts({ store: accountsStore, encryptionKey: config.authEncryptionKey! });
+  const owner = await accountsStore.owner();
+  if (!owner) throw new Error("No owner user: migration 009 makes one.");
+  if (owner.user.status !== "active") {
+    console.warn("[accounts] No one can sign in to the panel yet. Run `npm run user:bootstrap` in app/ to set up the owner.");
+  }
+  const vapiOutbound = {
+    vapiApiKey: config.vapiApiKey,
+    vapiAssistantId: config.vapiAssistantId,
+    vapiPhoneNumberId: config.vapiPhoneNumberId,
+  };
+  // The phone voice (VOICE_PROVIDER). The Vapi webhook stays up whatever runs: number checks call
+  // through Vapi, and a switch back needs no new wiring.
+  const vapiVoice = new VapiVoiceProvider({ ...vapiOutbound, secret: config.vapiWebhookSecret });
+  const voiceName = await effectiveVoiceProvider({
+    requested: config.voiceProvider,
+    openaiConfigured: Boolean(config.openaiApiKey),
+    assistantRunsLive: () => vapiAssistantRunsLive({ apiKey: config.vapiApiKey, assistantId: config.vapiAssistantId }),
+    log: (line) => console.warn(line),
   });
-  await engine.start();
-
-  const llm = new AnthropicLlm({
-    apiKey: config.anthropicApiKey!,
-    model: config.plannerModel,
-  });
-  const judge = new RuleJudge();
+  const voice: VoiceProvider =
+    voiceName === "openai_live"
+      ? new OpenAiLiveVoiceProvider({
+          apiKey: config.openaiApiKey,
+          webhookSecret: config.openaiWebhookSecret,
+          model: config.openaiLiveModel,
+          voice: config.openaiLiveVoice,
+          delegateModel: config.openaiLiveDelegateModel,
+          trunk: {
+            url: config.openaiSipTrunkUrl,
+            username: config.openaiSipTrunkUsername,
+            password: config.openaiSipTrunkPassword,
+            callerNumber: config.openaiSipCallerNumber,
+          },
+        })
+      : voiceName === "vapi_live"
+        ? new VapiVoiceProvider({ ...vapiOutbound, secret: config.vapiWebhookSecret }, "vapi_live")
+        : vapiVoice;
   const mail: MailAdapter =
     config.smtpHost && config.mailFrom
       ? new SmtpMailAdapter({
@@ -287,48 +321,101 @@ async function main(): Promise<void> {
           from: config.mailFrom,
         })
       : new NoopMailAdapter();
-
-  const auth = new AuthServiceImpl({
-    store,
-    encryptionKey: config.authEncryptionKey!,
+  // The base of every link sent out (approval, portal, invite, email confirm): the public app.
+  const getPublicBaseUrl = () => publicBaseUrl(config, APP_ROOT);
+  // Telegram chats, phone numbers and email addresses name users (P4). The owner's chat and
+  // number from .env were theirs before accounts existed, so they stay theirs.
+  const channelAccounts = new ChannelAccounts({
+    store: accountsStore,
+    audit: (entry) => accounts.audit(entry),
+    callCode: vapiCanCall(vapiOutbound) ? createVapiCodeCaller(vapiOutbound) : null,
     mail,
-    ownerEmail: config.ownerEmail,
-    maxAttempts: settings.approvalMaxAttempts,
-    defaultApprovalTtlSeconds: settings.approvalTimeoutSeconds,
+    publicBaseUrl: getPublicBaseUrl,
   });
-
-  const skills = new SkillManager(store);
-  const knowledge = new KnowledgeManager(store);
-  const signatureBuilder = new DefaultSignatureBuilder({
-    classifyPageType: (snapshot) => judge.classifyPageType(snapshot),
-  });
-  const retriever = new TwoStageRetriever(store);
-  const episodes = new DefaultEpisodeWriter({
-    store,
-    completer: llm,
-    model: config.plannerModel,
-  });
-  const learner = new PostTaskLearner({
-    store,
-    completer: llm,
-    episodeWriter: episodes,
-    model: config.plannerModel,
-  });
-  const gate = new DeterministicGate({ shopUrl });
-  const handoffs = new HandoffManager(store, settings.handoffTimeoutSeconds);
-
   const telegramApi = config.telegramBotToken
     ? httpTelegramApi(config.telegramBotToken)
     : undefined;
-  const telegramConfigured = () =>
-    Boolean(telegramApi && config.telegramChatId);
+  /** A user's confirmed email; the owner's falls back to OWNER_EMAIL. */
+  const emailOf = async (userId: UserId): Promise<string | null> =>
+    (await channelAccounts.reachOf(userId)).email ?? (userId === owner.user.id ? config.ownerEmail?.trim() || null : null);
+  /** Where a phone task's approval and portal links go: Telegram, else email, else nowhere. */
+  const linksGoTo = async (userId: UserId): Promise<LinkChannel | null> => {
+    if (telegramApi && (await channelAccounts.reachOf(userId)).telegramChatId) return "telegram";
+    return mail.isConfigured() && (await emailOf(userId)) ? "email" : null;
+  };
+  // Invites asked for by call, Telegram or the panel; the link goes to the requester's own chat or email.
+  const inviteLinks = new InviteLinks({
+    accounts,
+    userOf: async (id) => (await accountsStore.credentials(id))?.user ?? null,
+    publicBaseUrl: getPublicBaseUrl,
+    telegram: telegramApi ? async (chatId, text) => void (await telegramApi.sendMessage(chatId, text)) : undefined,
+    mail,
+    ownerEmail: config.ownerEmail,
+  });
+  for (const line of await channelAccounts.adoptOwnerChannels({ telegramChatId: config.telegramChatId, phone: config.ownerPhoneNumber })) {
+    console.log(`[accounts] ${line}`);
+  }
 
-  const getPublicBaseUrl = () =>
-    config.portalBaseUrl ??
-    readTunnelUrl() ??
-    `http://127.0.0.1:${config.panelPort}`;
+  const settings = await store.settings.get();
+  const shopUrl = `http://127.0.0.1:${config.shopPort}`;
+  // The owner's browser: the one shared visible Chromium (BROWSER_CDP) with the owner's logins.
+  const ownerEngine = new AgentBrowserEngine({
+    allowedOrigin: config.allowRealWeb ? "*" : shopUrl,
+    chromePath: config.chromePath,
+    profileDir: path.resolve(APP_ROOT, config.profileDir),
+    session: "agent-app",
+    cdp: config.browserCdp,
+    headless: config.browserHeadless,
+    tabGroup: "lead",
+  });
+  await ownerEngine.start();
 
-  const webTools = webToolsFromEnv();
+  // The model per role and the limits from the settings page (§7.4), read at run time. A role with
+  // nothing saved runs on the environment's model (PLANNER_MODEL, HELPER_MODEL, SEEK_MODEL) as before.
+  const helperModel = process.env.HELPER_MODEL?.trim() || "claude-haiku-5-5";
+  const seekModel = process.env.SEEK_MODEL?.trim() || "claude-haiku-5-5";
+  const envLlm = new AnthropicLlm({
+    apiKey: config.anthropicApiKey!,
+    model: config.plannerModel,
+  });
+  const modelSettings = new ModelSettingsService({
+    store,
+    encryptionKey: config.authEncryptionKey!,
+    builtin: { llm: envLlm, apiKey: config.anthropicApiKey!, models: [config.plannerModel, helperModel, seekModel] },
+    defaultTimeZone: config.ownerTimeZone,
+    log: (line) => console.warn(line),
+  });
+  await modelSettings.load();
+  const llm = new RoutingLlm(envLlm, modelSettings);
+
+  // CATScan: every model, browser, web, store and channel call is recorded (MONITOR=off: none).
+  // The stores are instrumented in place; the other adapters are wrapped where they are handed out.
+  const monitor = createMonitor({
+    env: process.env,
+    store,
+    codeVersion: readCodeVersion(APP_ROOT),
+    settings: () => ({
+      plannerModel: config.plannerModel,
+      helperModel,
+      seekModel,
+      settings,
+    }),
+    gauges: [{ name: "memory.floor_mb", read: () => config.memoryFloorMb }],
+  });
+  const tracedLlm = monitor.llm(llm);
+  console.log(`CATScan monitoring: ${monitor.mode} (payloads ${monitor.config.payloads})`);
+  const judge = new RuleJudge();
+
+  const signatureBuilder = new DefaultSignatureBuilder({
+    classifyPageType: (snapshot) => judge.classifyPageType(snapshot),
+  });
+  const gate = new DeterministicGate({ shopUrl });
+
+  /** Telegram reaches a user when a bot is set up and they linked a chat. */
+  const telegramReaches = async (userId: UserId) =>
+    Boolean(telegramApi) && (await channelAccounts.reachOf(userId)).telegramChatId !== null;
+
+  const webTools = monitor.web(webToolsFromEnv());
   // read_page never reads the app's own pages (the panel, the phone webhook, the public base URL).
   const readOwnHosts = () => {
     const hosts = [`:${config.panelPort}`, `:${config.vapiPort}`];
@@ -341,128 +428,248 @@ async function main(): Promise<void> {
   };
   const memory = createMemoryGuard({ floorMb: config.memoryFloorMb, tabMb: config.memoryTabMb });
   watchMemory(memory);
-  const helpers = new ParallelHelperRunner({
-    llm,
-    gate,
-    webTools,
-    readOwnHosts,
-    memory,
-    makeEngine: (session, profileDir, tabGroup) =>
-      // With BROWSER_CDP: a tab of its own in the one shared browser (shared cookies, so a bot
-      // check solved once helps every helper). Without: agent-browser's own Chromium per helper.
-      new AgentBrowserEngine({ allowedOrigin: "*", chromePath: "", profileDir, session, cdp: config.browserCdp, tabGroup }),
-    model: process.env.HELPER_MODEL?.trim() || "claude-haiku-5-5",
-    seekModel: process.env.SEEK_MODEL?.trim() || "claude-haiku-5-5",
-    screenshotDir: path.resolve(APP_ROOT, config.screenshotDir),
-  });
-  console.log(`Web tools (Parallel): ${webTools ? "enabled" : "disabled (no PARALLEL_API_KEY)"}; helpers: up to 4 in parallel, each when a tab fits above ${config.memoryFloorMb} MB free (now ${memory.freeMb()} MB)`);
+  const screenshotRoot = path.resolve(APP_ROOT, config.screenshotDir);
+  const profilesRoot = path.resolve(APP_ROOT, config.profilesDir);
+  fs.mkdirSync(profilesRoot, { recursive: true, mode: 0o700 });
+  console.log(`Web tools (Parallel): ${webTools ? "enabled" : "disabled (no PARALLEL_API_KEY)"}; helpers: up to ${modelSettings.limits().maxHelpers} in parallel, each when a tab fits above ${config.memoryFloorMb} MB free (now ${memory.freeMb()} MB)`);
   console.log(
     config.browserCdp
-      ? `Browser: one shared browser at CDP ${config.browserCdp}; the orchestrator and each helper work in their own tab`
+      ? `Browser: the owner's tasks share the browser at CDP ${config.browserCdp} (a tab each); members' tasks run their own ${config.browserHeadless ? "headless " : ""}Chromium on profiles/<user>, closed after ${config.memberBrowserIdleMinutes} idle min`
       : "Browser: agent-browser's own Chromium (one per helper)",
   );
 
-  const runner = new TaskRunner({
-    store,
-    engine,
-    llm,
-    webTools,
-    readOwnHosts,
-    helpers,
-    shopUrl,
-    allowRealWeb: config.allowRealWeb,
-    gate,
-    auth,
-    detectVerificationGate,
-    getPortalBaseUrl: getPublicBaseUrl,
-    getApprovalBaseUrl: getPublicBaseUrl,
-    screenshotDir: path.resolve(APP_ROOT, config.screenshotDir),
-    signatureBuilder,
-    retriever,
-    persona,
-    skills,
-    episodes,
-    learner,
-    telegramConfigured,
-    scopeModel: config.plannerModel,
-    log: (line) => console.warn(line),
-  });
+  /**
+   * One user's harness. The owner keeps the shared browser and the terminal; a member's tasks run
+   * in their own Chromium and profile (never the CDP browser with the owner's logins), launched on
+   * use and closed when idle. Everyone is reached on the panel, their linked Telegram chat and their verified phone.
+   */
+  const buildHarness = async (userId: UserId, kind: HarnessKind, queue: TaskQueue): Promise<Harness> => {
+    const isOwner = kind === "owner";
+    const userStore = monitor.store(stores.forUser(userId));
+    const telemetry = monitor.telemetry.forUser(userId);
+    const audit = (entry: AuditEntry) => accounts.audit({ ...entry, userId: entry.userId ?? userId });
+    const screenshotDir = isOwner ? screenshotRoot : path.join(screenshotRoot, "users", userId);
+    fs.mkdirSync(screenshotDir, { recursive: true });
+    // A member's own Chromium profile: their cookies and logins survive restarts, and no other
+    // user's browser opens it. Chromium runs only while they use it (idleEngine).
+    const profileDir = isOwner ? null : path.join(profilesRoot, userId);
+    if (profileDir) fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+    const engine = isOwner
+      ? ownerEngine
+      : idleEngine({
+          make: () =>
+            new AgentBrowserEngine({
+              allowedOrigin: config.allowRealWeb ? "*" : shopUrl,
+              chromePath: config.chromePath,
+              profileDir: profileDir!,
+              session: `member-${userId}`,
+              headless: config.browserHeadless,
+              tabGroup: "lead",
+            }),
+          idleMs: config.memberBrowserIdleMinutes * 60_000,
+          hasActiveTask: async () => (await userStore.tasks.getActive()) !== null,
+          log: (line) => console.log(`[browser ${userId}] ${line}`),
+        });
+    await engine.start();
+    const tracedEngine = monitor.engine(engine);
+    const auth = new AuthServiceImpl({
+      store: userStore,
+      encryptionKey: config.authEncryptionKey!,
+      audit,
+      mail,
+      // The email fallback code goes to the owner's address only.
+      ownerEmail: isOwner ? config.ownerEmail : undefined,
+      maxAttempts: settings.approvalMaxAttempts,
+      defaultApprovalTtlSeconds: settings.approvalTimeoutSeconds,
+    });
+    const episodes = new DefaultEpisodeWriter({ store: userStore, completer: tracedLlm, model: config.plannerModel });
+    const helpers = new ParallelHelperRunner({
+      llm: tracedLlm,
+      gate,
+      webTools,
+      readOwnHosts,
+      memory,
+      makeEngine: (session, helperProfileDir, tabGroup) =>
+        // The owner's helpers: a tab each in the shared browser (a bot check solved once helps every
+        // helper). A member's, and everyone's without BROWSER_CDP: agent-browser's own Chromium each.
+        monitor.engine(new AgentBrowserEngine({ allowedOrigin: "*", chromePath: "", profileDir: helperProfileDir, session, cdp: isOwner ? config.browserCdp : undefined, headless: config.browserHeadless, tabGroup })),
+      model: helperModel,
+      seekModel,
+      screenshotDir,
+      telemetry,
+      limits: () => modelSettings.limits(),
+    });
+    const channels: ReadonlySet<Channel> | "all" = isOwner ? "all" : new Set<Channel>(["panel", "telegram", "phone", "email"]);
+    const runner = new TaskRunner({
+      store: userStore,
+      queue,
+      channels: channels === "all" ? undefined : channels,
+      engine: tracedEngine,
+      llm: tracedLlm,
+      webTools,
+      readOwnHosts,
+      helpers,
+      shopUrl,
+      allowRealWeb: config.allowRealWeb,
+      gate,
+      auth,
+      detectVerificationGate,
+      getPortalBaseUrl: getPublicBaseUrl,
+      getApprovalBaseUrl: getPublicBaseUrl,
+      screenshotDir,
+      signatureBuilder,
+      retriever: new TwoStageRetriever(userStore),
+      persona: new PersonaManager(userStore),
+      skills: new SkillManager(userStore),
+      episodes,
+      learner: new PostTaskLearner({ store: userStore, completer: tracedLlm, episodeWriter: episodes, model: config.plannerModel }),
+      telegramConfigured: () => telegramReaches(userId),
+      linksGoTo: () => linksGoTo(userId),
+      scopeModel: config.plannerModel,
+      log: (line) => console.warn(line),
+      telemetry,
+      limits: () => modelSettings.limits(),
+      timeZone: () => modelSettings.timeZone(),
+    });
+    // This user's calls: the live call's control URL, the call-back promise, and call-backs.
+    const phoneCalls = new PhoneCallCoordinator({
+      store: userStore,
+      runner,
+      voice,
+      telegramConfigured: () => telegramReaches(userId),
+      telemetry,
+    });
+    const persona = new PersonaManager(userStore);
+    const caller: Extract<VapiCaller, { kind: "user" }> = {
+      kind: "user",
+      runner: createVapiRunnerProxy(runner, phoneCalls),
+      context: new PhoneContextService({
+        listFacts: () => userStore.persona.listFacts(),
+        setFact: async (key, value) => {
+          await persona.setStatedFact(key, value, "phone");
+        },
+        recentEpisodes: (limit) => userStore.episodes.listRecent(limit),
+        currentActivity: async () => {
+          const st = await runner.status();
+          if (st.status === "idle" || !st.goal) return "idle";
+          return `${st.status.replace(/_/g, " ")}: ${st.goal}${st.pendingQuestion ? ` (waiting for your answer: ${st.pendingQuestion})` : ""}`;
+        },
+      }),
+      // invite_user on this user's calls: deterministic, never a planner tool.
+      invite: (ask) => inviteLinks.send(userId, ask, "phone", { ip: null, userAgent: "vapi" }),
+      onCallEvent: (ev: VapiCallEvent) =>
+        phoneCalls.handleCallEvent(
+          ev.type === "status-update"
+            ? { kind: "status-update", callId: ev.vapiCallId, status: ev.status, controlUrl: ev.controlUrl }
+            : { kind: "end-of-call-report", callId: ev.vapiCallId, endedReason: ev.endedReason, transcript: ev.transcript, usage: ev.usage },
+        ),
+    };
+    return {
+      userId,
+      kind,
+      store: userStore,
+      runner,
+      auth,
+      handoffs: new HandoffManager(userStore, settings.handoffTimeoutSeconds, audit),
+      engine: tracedEngine,
+      screenshotDir,
+      channels,
+      phone: { caller, liveControlUrl: () => phoneCalls.getActiveControlUrl() },
+      close: async () => {
+        phoneCalls.dispose();
+        if (isOwner) return;
+        // The profile stays: it is the user's, like their memory.
+        await engine.stop().catch(() => {});
+      },
+    };
+  };
 
-  const unsubscribeLogs = runner.onEvent((event) => {
+  const harnesses = new Harnesses({ all: store, ownerId: owner.user.id, build: buildHarness });
+  const ownerHarness = await harnesses.owner();
+  await seedProfileIfEmpty(new PersonaManager(ownerHarness.store));
+
+  const unsubscribeLogs = harnesses.onEvent((event, userId) => {
     const line = formatTaskEventLine(event);
     if (line) {
-      console.log(line);
+      console.log(userId === owner.user.id ? line : `[user ${userId.slice(0, 8)}] ${line}`);
     }
   });
 
-  const phoneCoordinator = new PhoneCallCoordinator({ store, runner, telegramConfigured });
+  // A verified number reaches its user's harness, and a linked chat its user's runner.
+  const harnessOf = (userId: UserId) => harnesses.for(userId);
 
-  const approvalRouter = createApprovalRouter({ auth, store });
-  const portalRouter = createPortalRouter({ handoffs, engine });
+  // The approval and portal pages have no session: the token names the task, the task its user.
+  const approvalRouter = createApprovalRouter({ forToken: (token) => harnesses.forApprovalToken(token) });
+  const portalRouter = createPortalRouter({ forToken: (token) => harnesses.forHandoffToken(token) });
+
+  const perUser = (make: (harness: Harness) => express.RequestHandler) => harnesses.perUser((res) => signedInUser(res).id, make);
+  const everyoneStatus = async () => {
+    const active = await store.tasks.getActive();
+    const queued = (await store.tasks.listRecoverable()).filter((t) => t.status === "queued").length;
+    return { activeTaskId: active?.id ?? null, queuedCount: queued };
+  };
+  const adminMonitor = monitor.router({ status: everyoneStatus, screenshotDir: screenshotRoot });
+  const memberMonitor = perUser((h) =>
+    monitor.router({ status: () => h.runner.status(), screenshotDir: h.screenshotDir, user: { id: h.userId, store: h.store } }),
+  );
 
   let panelServer: { url: string; close(): Promise<void> } | undefined;
   let vapiServer: { url: string; close(): Promise<void> } | undefined;
+  const publicRateHits = new RateLimitCounter();
   try {
     const panelApp = express();
+    // Behind `tailscale serve` or an SSH tunnel every request arrives from loopback; the client is in X-Forwarded-For.
+    panelApp.set("trust proxy", "loopback");
     panelApp.use("/approve", approvalRouter);
     panelApp.use("/portal", portalRouter);
-    panelApp.use("/", createPanelRouter(runner));
+    const accountsLog = (line: string) => console.warn(line);
+    const accountsHttp = createAccountsHttp(accounts, { invites: inviteLinks, channels: channelAccounts, log: accountsLog });
+    panelApp.use(accountsHttp.sameOrigin, accountsHttp.router, accountsHttp.guard);
+    panelApp.use("/monitor/api/security", createSecurityRouter({ accounts, store: accountsStore, rateLimits: () => publicRateHits.snapshot() }));
+    // CATScan's read API: the private panel port only, never the public phone app. Admins see
+    // every user's runs; a member sees their own.
+    panelApp.use("/monitor/api", (req, res, next) =>
+      roleAtLeast(signedInUser(res).role, "admin") ? adminMonitor(req, res, next) : memberMonitor(req, res, next),
+    );
+    // Private port only: the settings API never goes on the public app below.
+    panelApp.use("/settings/api", createSettingsRouter(modelSettings, (line) => console.warn(line)));
+    mountWebPages(panelApp, (line) => console.warn(line));
+    panelApp.use("/", perUser((h) => createPanelRouter(h.runner)));
     panelServer = await startHttpServer(panelApp, config.panelPort);
 
-    const vapiApp = express();
-    vapiApp.use("/approve", approvalRouter);
-    vapiApp.use("/portal", portalRouter);
-    if (config.vapiWebhookSecret) {
-      const vapiRunner = createVapiRunnerProxy(runner, phoneCoordinator);
-      vapiApp.use(
-        createVapiRouter({
-          secret: config.vapiWebhookSecret,
-          runner: vapiRunner,
-          context: new PhoneContextService({
-            listFacts: () => store.persona.listFacts(),
-            setFact: async (key, value) => {
-              await persona.setStatedFact(key, value, "phone");
-            },
-            recentEpisodes: (limit) => store.episodes.listRecent(limit),
-            currentActivity: async () => {
-              const st = await runner.status();
-              if (st.status === "idle" || !st.goal) return "idle";
-              return `${st.status.replace(/_/g, " ")}: ${st.goal}${st.pendingQuestion ? ` (waiting for your answer: ${st.pendingQuestion})` : ""}`;
-            },
-          }),
-          onCallEvent: async (ev: VapiCallEvent) => {
-            if (ev.type === "status-update") {
-              await phoneCoordinator.handleCallEvent({
-                kind: "status-update",
-                callId: ev.vapiCallId,
-                status: ev.status,
-                controlUrl: ev.controlUrl,
-              });
-            } else {
-              await phoneCoordinator.handleCallEvent({
-                kind: "end-of-call-report",
-                callId: ev.vapiCallId,
-                endedReason: ev.endedReason,
-                transcript: ev.transcript,
-              });
-            }
-          },
-        })
-      );
-    }
+    const phoneInbound = { callerOf: phoneCallers(channelAccounts, harnessOf), tap: monitor.channelTap };
+    const vapiApp = createPublicApp({
+      rateHits: publicRateHits,
+      approvals: approvalRouter,
+      portal: portalRouter,
+      accounts: createAccountsHttp(accounts, {
+        invites: inviteLinks,
+        channels: channelAccounts,
+        log: accountsLog,
+        surface: "public",
+        trustedOrigins: () => [getPublicBaseUrl()],
+      }),
+      vapi: (voice.name === "openai_live" ? vapiVoice : voice).inbound(phoneInbound),
+      voice: voice.name === "openai_live" ? voice.inbound(phoneInbound) : undefined,
+    });
     vapiServer = await startHttpServer(vapiApp, config.vapiPort);
   } catch (err) {
     unsubscribeLogs();
-    phoneCoordinator.dispose();
     await vapiServer?.close().catch(() => {});
     await panelServer?.close().catch(() => {});
-    await engine.stop().catch(() => {});
-    await store.close?.().catch(() => {});
+    await harnesses.close().catch(() => {});
+    await ownerEngine.stop().catch(() => {});
+    await stores.close().catch(() => {});
     throw err;
   }
 
   const outbox = new OutboxWorker({
     store,
+    telemetry: monitor.telemetry,
+    userOf: async (userId) => {
+      const harness = await harnesses.for(userId);
+      return { channels: harness.channels, store: harness.store };
+    },
     onError: (err, row) => {
       const msg = err instanceof Error ? err.message : String(err);
       console.error(
@@ -471,6 +678,13 @@ async function main(): Promise<void> {
     },
   });
   outbox.registerSender(createTerminalSender());
+  // Approval and portal links for a user Telegram does not reach: their own confirmed address.
+  outbox.registerSender(
+    createEmailSender({
+      send: mail.isConfigured() ? (message) => mail.send(message) : undefined,
+      addressOf: emailOf,
+    })
+  );
   // The panel shows results on its live dashboard; its outbox messages are logged, not retried.
   outbox.registerSender({
     channel: "panel",
@@ -479,19 +693,17 @@ async function main(): Promise<void> {
       console.log(`[panel] ${text.length > 300 ? `${text.slice(0, 300)}…` : text}`);
     },
   });
+  // Each message goes to its own user's linked chat, live call or verified number.
   outbox.registerSender(
     createTelegramSender({
       api: telegramApi,
-      ownerChatId: config.telegramChatId,
+      chatOf: async (userId) => (await channelAccounts.reachOf(userId)).telegramChatId,
     })
   );
   outbox.registerSender(
-    createVapiSender({
-      getControlUrl: () => phoneCoordinator.getActiveControlUrl(),
-      vapiApiKey: config.vapiApiKey,
-      vapiAssistantId: config.vapiAssistantId,
-      vapiPhoneNumberId: config.vapiPhoneNumberId,
-      ownerPhoneNumber: config.ownerPhoneNumber,
+    createVoiceSender(voice, {
+      getControlUrl: async (userId) => (await harnesses.for(userId)).phone.liveControlUrl(),
+      phoneOf: async (userId) => (await channelAccounts.reachOf(userId)).phone,
     })
   );
   outbox.start();
@@ -499,26 +711,31 @@ async function main(): Promise<void> {
   const telegramHandle = telegramApi
     ? startTelegram({
         api: telegramApi,
-        ownerChatId: config.telegramChatId,
-        runner,
+        chats: telegramChats(channelAccounts, harnessOf, inviteLinks),
+        tap: monitor.channelTap,
       })
     : undefined;
 
-  const terminalHandle = startTerminal({ runner, showEvents: true });
+  const terminalHandle = startTerminal({ runner: ownerHarness.runner, userId: owner.user.id, showEvents: true });
 
-  await runner.resumePending();
+  await harnesses.resumePending();
 
   console.log(`Panel + Approve + Portal: ${panelServer.url}`);
   console.log(
     `Vapi + Approve + Portal:  ${vapiServer.url}${config.vapiWebhookSecret ? "/vapi" : " (webhook disabled: VAPI_WEBHOOK_SECRET unset)"}`
   );
   console.log(
-    `Telegram: ${telegramHandle ? (config.telegramChatId ? "listening" : "listening (TELEGRAM_CHAT_ID unset)") : "disabled"}`
+    `Phone voice: ${voice.name}${voice.name === "openai_live" ? (config.openaiWebhookSecret ? " (webhook /openai/voice)" : " (webhook disabled: OPENAI_WEBHOOK_SECRET unset)") : ""}`
+  );
+  console.log(
+    `Telegram: ${telegramHandle ? "listening (chats linked with /link reach their users)" : "disabled"}`
+  );
+  console.log(
+    `Phone: ${channelAccounts.canCallCodes ? "verified numbers reach their users; /account checks a number by call" : "verified numbers reach their users; number checks off (Vapi outbound not configured)"}`
   );
   console.log(
     `Memory: ${settings.memoryEnabled ? "enabled" : "disabled"} (knowledge entries loaded dynamically)`
   );
-  void knowledge;
 
   let stopping = false;
   const shutdown = async () => {
@@ -527,12 +744,13 @@ async function main(): Promise<void> {
     unsubscribeLogs();
     terminalHandle.stop();
     telegramHandle?.stop();
-    phoneCoordinator.dispose();
     await outbox.stop().catch(() => {});
     await vapiServer.close().catch(() => {});
     await panelServer.close().catch(() => {});
-    await engine.stop().catch(() => {});
-    await store.close?.().catch(() => {});
+    await harnesses.close().catch(() => {});
+    await ownerEngine.stop().catch(() => {});
+    await monitor.stop().catch(() => {});
+    await stores.close().catch(() => {});
     process.exit(0);
   };
 

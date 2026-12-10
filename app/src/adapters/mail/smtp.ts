@@ -1,6 +1,6 @@
 import nodemailer from "nodemailer";
 import type { Transporter } from "nodemailer";
-import type { MailAdapter } from "./Mail";
+import type { MailAdapter, MailMessage } from "./Mail";
 
 /** Configuration options for {@link SmtpMailAdapter}. */
 export interface SmtpMailConfig {
@@ -18,6 +18,10 @@ export interface SmtpMailConfig {
 export class NoopMailAdapter implements MailAdapter {
   isConfigured(): boolean {
     return false;
+  }
+
+  async send(_message: MailMessage): Promise<void> {
+    throw new Error("Mail adapter is not configured");
   }
 
   async sendCode(_to: string, _code: string, _summary: string): Promise<void> {
@@ -57,19 +61,20 @@ export class SmtpMailAdapter implements MailAdapter {
     return this.transporter !== null && Boolean(this.host && this.from);
   }
 
-  async sendCode(to: string, code: string, summary: string): Promise<void> {
+  async send(message: MailMessage): Promise<void> {
     if (!this.isConfigured() || !this.transporter || !this.from) {
       throw new Error("SMTP mail adapter is not configured");
     }
-
-    const recipient = to.trim();
+    const recipient = message.to.trim();
     if (!recipient) {
       throw new Error("Recipient email address is required");
     }
+    await this.transporter.sendMail({ from: this.from, to: recipient, subject: message.subject, text: message.text });
+  }
 
-    await this.transporter.sendMail({
-      from: this.from,
-      to: recipient,
+  async sendCode(to: string, code: string, summary: string): Promise<void> {
+    await this.send({
+      to,
       subject: "Agent Approval Verification Code",
       text: [
         `Verification code: ${code}`,

@@ -13,9 +13,12 @@ import path from "node:path";
 import type { Engine } from "../adapters/engine/Engine";
 import type { LlmAdapter, LlmContentBlock, LlmMessage, LlmToolDefinition } from "../adapters/llm/Llm";
 import { formatSearchResults, type WebTools } from "../adapters/web/parallel";
-import type { GateFacts, PageSignature, Snapshot, Step } from "../model/types";
+import { DEFAULT_AGENT_LIMITS, type AgentLimits } from "../model/providers";
+import type { GateFacts, PageSignature, PersonaFact, Snapshot, Step } from "../model/types";
+import { NOOP_TELEMETRY, type Telemetry } from "../monitor/Telemetry";
 import type { Gate } from "./Runner";
 import { isConsentDismissal } from "./consent";
+import { leakyUrlCheck, recordLeakBlock, stepLeak } from "./leakGuard";
 import type { MemoryGuard } from "./memoryGuard";
 import { readPages } from "./readPage";
 import { seek } from "./seek";
@@ -32,6 +35,8 @@ export interface HelperReport {
   ms: number;
   turns: number;
   urls: string[];
+  /** Why a blocked helper stopped, when it was the server and not the site. */
+  reason?: "memory";
 }
 
 export interface HelperRunInput {
@@ -40,6 +45,8 @@ export interface HelperRunInput {
   /** The owner's success criteria the lead recorded, so a helper aims at what matters. */
   criteria?: readonly string[];
   briefs: HelperBrief[];
+  /** The owner's saved details, which a helper's URLs and fields must not carry out. */
+  facts?: readonly PersonaFact[];
   isCancelled?: () => boolean;
   onProgress?: (line: string) => void;
 }
@@ -62,10 +69,11 @@ export interface HelperRunnerDeps {
   /** Fast vision model for seek (default claude-haiku-5-5). */
   seekModel?: string;
   screenshotDir: string;
-  budgetMs?: number;
-  maxTurns?: number;
-  maxConcurrent?: number;
+  /** The owner's limits (helpers at once, time, turns, seek moves), read at each run; default as before settings. */
+  limits?: () => AgentLimits;
   tmpRoot?: string;
+  /** Each helper is a `helper` span (agent helper-N) holding its model calls, tools and gate checks. */
+  telemetry?: Telemetry;
 }
 
 const HELPER_SYSTEM = [
@@ -247,44 +255,74 @@ function dropOldImages(messages: LlmMessage[]): void {
 }
 
 export class ParallelHelperRunner implements HelperRunner {
-  private readonly budgetMs: number;
-  private readonly maxTurns: number;
-  private readonly maxConcurrent: number;
   private readonly tmpRoot: string;
   private seq = 0;
 
   constructor(private readonly deps: HelperRunnerDeps) {
-    this.budgetMs = deps.budgetMs ?? 180_000;
-    this.maxTurns = deps.maxTurns ?? 16;
-    this.maxConcurrent = deps.maxConcurrent ?? 4;
     this.tmpRoot = deps.tmpRoot ?? os.tmpdir();
   }
 
-  async run(input: HelperRunInput): Promise<HelperReport[]> {
-    const briefs = input.briefs.slice(0, this.maxConcurrent);
-    return Promise.all(briefs.map((b, i) => this.runOne(input, b, i + 1)));
+  private get telemetry(): Telemetry {
+    return this.deps.telemetry ?? NOOP_TELEMETRY;
   }
 
-  private async runOne(input: HelperRunInput, brief: HelperBrief, n: number): Promise<HelperReport> {
+  /** Every brief gets a helper; at most `maxHelpers` run at once, the rest start as others finish. */
+  async run(input: HelperRunInput): Promise<HelperReport[]> {
+    const limits = this.deps.limits?.() ?? DEFAULT_AGENT_LIMITS;
+    const reports: HelperReport[] = [];
+    let next = 0;
+    const runTraced = (b: HelperBrief, n: number) =>
+      this.telemetry.span(
+        { kind: "helper", name: `helper ${n}`, agent: `helper-${n}`, attrs: { brief: b.brief, startUrl: b.startUrl ?? null } },
+        async (span) => {
+          const report = await this.runOne(input, b, n, limits);
+          span.set({ status: report.status, turns: report.turns, urls: report.urls.length, ...(report.reason ? { reason: report.reason } : {}) });
+          if (report.status !== "done") span.status(report.status === "failed" ? "error" : report.status);
+          return report;
+        },
+      );
+    const worker = async () => {
+      while (next < input.briefs.length) {
+        const i = next++;
+        reports[i] = await runTraced(input.briefs[i], i + 1);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(limits.maxHelpers, input.briefs.length) }, worker));
+    return reports;
+  }
+
+  private async runOne(input: HelperRunInput, brief: HelperBrief, n: number, limits: AgentLimits): Promise<HelperReport> {
+    const budgetMs = limits.helperBudgetSeconds * 1000;
+    const maxTurns = limits.helperMaxTurns;
     const started = Date.now();
     const id = `${input.taskId.slice(0, 8)}-${++this.seq}`;
     const urls = new Set<string>();
     let turns = 0;
     const progress = (line: string) => input.onProgress?.(`helper ${n}: ${line}`);
-    const finish = (status: HelperReport["status"], report: string): HelperReport => ({
+    const finish = (status: HelperReport["status"], report: string, reason?: "memory"): HelperReport => ({
       status,
       report,
       ms: Date.now() - started,
       turns,
       urls: [...urls],
+      ...(reason ? { reason } : {}),
     });
     const memory = this.deps.memory;
-    const firstUrl = brief.startUrl && /^https?:\/\//i.test(brief.startUrl) ? brief.startUrl : "https://duckduckgo.com/";
+    const firstUrl =
+      brief.startUrl &&
+      /^https?:\/\//i.test(brief.startUrl) &&
+      this.deps.gate.checkOrigin(brief.startUrl, true).allowed &&
+      !leakyUrlCheck(input.facts ?? [], this.telemetry, "navigate", { session: "helper", via: "startUrl" })(brief.startUrl)
+        ? brief.startUrl
+        : "https://duckduckgo.com/";
     const tab: { engine: Engine | null; profileDir: string | null } = { engine: null, profileDir: null };
     /** The helper's tab, opened on first use once memory admits it; null when it does not. */
     const openTab = async (): Promise<Engine | null> => {
       if (tab.engine) return tab.engine;
-      if (memory && !(await memory.admitTab(input.isCancelled))) return null;
+      const waitStart = Date.now();
+      const admitted = !memory || (await memory.admitTab(input.isCancelled));
+      if (memory) this.telemetry.event("memory_wait", { ms: Date.now() - waitStart, admitted });
+      if (!admitted) return null;
       tab.profileDir = fs.mkdtempSync(path.join(this.tmpRoot, `agent-helper-${id}-`));
       const engine = this.deps.makeEngine(`helper-${id}`, tab.profileDir, `task ${input.taskId.slice(0, 8)}`);
       tab.engine = engine;
@@ -310,7 +348,7 @@ export class ParallelHelperRunner implements HelperRunner {
       if (!reads && !(await openTab())) {
         if (input.isCancelled?.()) return finish("cancelled", "Cancelled by the lead.");
         progress(`not started: only ${memory?.freeMb()} MB of memory free`);
-        return finish("blocked", `Not started: the server is low on memory (${memory?.freeMb()} MB free). Run fewer helpers at once.`);
+        return finish("blocked", `Not started: the server is low on memory (${memory?.freeMb()} MB free). Run fewer helpers at once.`, "memory");
       }
       const messages: LlmMessage[] = [
         {
@@ -328,24 +366,24 @@ export class ParallelHelperRunner implements HelperRunner {
                     ? `\nYour start page: ${brief.startUrl}. Read it with read_page first; the browser opens on it when you first observe, act or seek.`
                     : `\nYour browser is already on ${brief.startUrl}.`
                   : ""
-              }\n\nYou have about ${Math.round(this.budgetMs / 1000)} seconds. Start now.`,
+              }\n\nYou have about ${Math.round(budgetMs / 1000)} seconds. Start now.`,
             },
           ],
         },
       ];
       let lastText = "";
       let searched = false;
-      while (turns < this.maxTurns) {
+      while (turns < maxTurns) {
         if (input.isCancelled?.()) return finish("cancelled", "Cancelled by the lead.");
         // A helper that has only read holds no tab, so low memory does not stop it.
         if (tab.engine && memory?.isLow()) {
           progress(`stopped: only ${memory.freeMb()} MB of memory free`);
-          return finish("blocked", `Stopped early: the server ran low on memory.${lastText ? ` Last note: ${lastText}` : ""}`);
+          return finish("blocked", `Stopped early: the server ran low on memory.${lastText ? ` Last note: ${lastText}` : ""}`, "memory");
         }
-        const left = this.budgetMs - (Date.now() - started);
+        const left = budgetMs - (Date.now() - started);
         if (left <= 0) break;
         turns++;
-        const lastTurn = left < 25_000 || turns === this.maxTurns;
+        const lastTurn = left < 25_000 || turns === maxTurns;
         if (lastTurn) {
           messages.push({
             role: "user",
@@ -356,6 +394,7 @@ export class ParallelHelperRunner implements HelperRunner {
         // Web search first: a helper without a starting link searches before it browses.
         const mustSearchFirst = !brief.startUrl && this.deps.webTools !== null && !searched;
         const res = await this.callWithOneRetry({
+          purpose: "helper.turn",
           model: this.deps.model,
           systemBlocks: [{ text: HELPER_SYSTEM, cache: true }],
           tools: lastTurn
@@ -382,7 +421,13 @@ export class ParallelHelperRunner implements HelperRunner {
             progress(`${status} after ${turns} turns`);
             return finish(status, report || "(empty report)");
           }
-          const out = await this.runTool(openTab, use.name, use.input, id, turns, urls, progress);
+          const out = await this.telemetry.span({ kind: "tool", name: use.name, attrs: { turn: turns } }, async (span) => {
+            const result = await this.runTool(openTab, use.name, use.input, id, turns, urls, progress, limits.seekMaxMoves, input.facts ?? []);
+            if (result.isError) span.status("error");
+            if (result.screenshot) span.set({ screenshot: result.screenshot });
+            span.payload({ input: use.input, output: result.content });
+            return result;
+          });
           results.push({ type: "tool_result", toolUseId: use.id, content: out.content, ...(out.isError ? { isError: true } : {}) });
         }
         messages.push({ role: "user", content: results });
@@ -405,12 +450,19 @@ export class ParallelHelperRunner implements HelperRunner {
     turn: number,
     urls: Set<string>,
     progress: (line: string) => void,
-  ): Promise<{ content: string | Array<{ type: "text"; text: string } | { type: "image"; mediaType: "image/png"; base64Data: string }>; isError?: boolean }> {
+    seekMaxMoves: number,
+    facts: readonly PersonaFact[],
+  ): Promise<{
+    content: string | Array<{ type: "text"; text: string } | { type: "image"; mediaType: "image/png"; base64Data: string }>;
+    isError?: boolean;
+    /** The screenshot file this call wrote, when it is safe to show the owner. */
+    screenshot?: string;
+  }> {
     try {
       if (name === "read_page") {
         const webTools = this.deps.webTools;
         if (!webTools) return { content: "read_page is not configured.", isError: true };
-        const out = await readPages((i) => webTools.extract(i), args, this.deps.readOwnHosts?.() ?? []);
+        const out = await readPages((i) => webTools.extract(i), args, this.deps.readOwnHosts?.() ?? [], leakyUrlCheck(facts, this.telemetry, "read_page", { session: "helper" }));
         for (const r of Array.isArray(out.json.reads) ? (out.json.reads as Array<{ url: string }>) : []) urls.add(r.url);
         progress(`read ${Array.isArray(out.json.reads) ? out.json.reads.length : 0} pages`);
         return { content: out.text, ...(out.isError ? { isError: true } : {}) };
@@ -443,7 +495,7 @@ export class ParallelHelperRunner implements HelperRunner {
         const text = formatSnapshotText(snap);
         const b64 = (snap as Snapshot & { screenshotBase64?: string }).screenshotBase64;
         return b64 && !snap.hasSensitiveValue
-          ? { content: [{ type: "text", text }, { type: "image", mediaType: "image/png", base64Data: b64 }] }
+          ? { content: [{ type: "text", text }, { type: "image", mediaType: "image/png", base64Data: b64 }], ...(snap.screenshotPath ? { screenshot: snap.screenshotPath } : {}) }
           : { content: text };
       }
       if (name === "seek") {
@@ -454,7 +506,9 @@ export class ParallelHelperRunner implements HelperRunner {
             engine,
             screenshotDir: this.deps.screenshotDir,
             shotPrefix: `helper-${id}-t${turn}`,
-            gateCheck: (step) => this.check(engine, step),
+            maxMoves: seekMaxMoves,
+            gateCheck: (step) => this.check(engine, step, facts),
+            telemetry: this.telemetry,
           },
           { goal: typeof args.goal === "string" ? args.goal : "", maxMoves: typeof args.maxMoves === "number" ? args.maxMoves : undefined },
         );
@@ -479,7 +533,7 @@ export class ParallelHelperRunner implements HelperRunner {
             lines.push(`refused: unsupported or incomplete step ${JSON.stringify(r)}`);
             return { content: lines.join("\n"), isError: true };
           }
-          const verdict = await this.check(engine, step);
+          const verdict = await this.check(engine, step, facts);
           if (verdict) {
             lines.push(`refused ${stepText(step)}: ${verdict}`);
             progress(`refused ${stepText(step)}`);
@@ -519,27 +573,45 @@ export class ParallelHelperRunner implements HelperRunner {
   }
 
   /** The gate for one helper step: null when allowed, else why it is refused. */
-  private async check(engine: Engine, step: Step): Promise<string | null> {
-    if (step.action === "navigate" || step.action === "back" || step.action === "scroll") return null;
+  private async check(engine: Engine, step: Step, facts: readonly PersonaFact[]): Promise<string | null> {
+    const leak = stepLeak(step, facts);
+    if (leak) {
+      const url = step.action === "navigate" ? step.url : await engine.url().catch(() => "");
+      await recordLeakBlock(this.telemetry, step.action, signatureFor(url).site || null, leak, { session: "helper" });
+      return leak.reason;
+    }
+    if (step.action === "navigate") {
+      const origin = this.deps.gate.checkOrigin(step.url, true);
+      return origin.allowed ? null : (origin.reason ?? `navigation to ${step.url} refused`);
+    }
+    if (step.action === "back" || step.action === "scroll") return null;
     if (step.action === "press") {
       // Enter in a form is not gated for the lead (owner's choice); a helper may only press
       // keys that do not submit what it has typed into anything but a search box.
       return null;
     }
-    let url = "";
-    try {
-      url = await engine.url();
-    } catch {
-      url = "";
-    }
-    const target = engine.probeTarget ? (await engine.probeTarget(step)).value : null;
-    const page = engine.probePage ? (await engine.probePage()).value : null;
-    const facts: GateFacts = { session: "helper", target, page };
-    const cls = this.deps.gate.classifyStep(step, signatureFor(url), url, facts);
-    if (cls.refused) return cls.reason;
-    // Owner rule: cookie/privacy/terms pop-ups may always be answered (no money in play).
-    if (cls.needsApproval && (await isConsentDismissal(engine, step))) return null;
-    if (cls.needsApproval) return `helpers only look things up (${cls.reason})`;
-    return null;
+    return this.telemetry.span({ kind: "gate", name: step.action, attrs: { session: "helper" } }, async (span) => {
+      let url = "";
+      try {
+        url = await engine.url();
+      } catch {
+        url = "";
+      }
+      const target = engine.probeTarget ? (await engine.probeTarget(step)).value : null;
+      const page = engine.probePage ? (await engine.probePage()).value : null;
+      const facts: GateFacts = { session: "helper", target, page };
+      const signature = signatureFor(url);
+      const cls = this.deps.gate.classifyStep(step, signature, url, facts);
+      // Owner rule: cookie/privacy/terms pop-ups may always be answered (no money in play).
+      const verdict = cls.refused
+        ? cls.reason
+        : cls.needsApproval && !(await isConsentDismissal(engine, step))
+          ? `helpers only look things up (${cls.reason})`
+          : null;
+      span.update({ site: signature.site || null });
+      span.set({ decision: verdict ? "refused" : "allowed", rule: cls.record?.rule ?? null, reason: cls.reason });
+      if (verdict) span.status("blocked", verdict);
+      return verdict;
+    });
   }
 }

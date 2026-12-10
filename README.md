@@ -89,7 +89,10 @@ git clone https://github.com/loki52501/Browser_agent.git
 cd Browser_agent
 cd app
 npm ci
+npm run build:web      # the console, CATScan and Settings pages (app/web)
 ```
+
+Run `npm run build:web` again after every pull that changes `app/web/`, then restart the app. The app looks for the build only at start. Without it, `npm start` logs a `[web] ... not built` line, `/` shows the old panel, and `/monitor` and `/settings` answer `503`.
 
 ### 3. The browser driver (agent-browser + Chromium)
 
@@ -143,6 +146,10 @@ nano .env
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | optional | Telegram bot (create with @BotFather) and your chat id |
 | `VAPI_API_KEY`, `VAPI_ASSISTANT_ID`, `VAPI_WEBHOOK_SECRET`, `VAPI_PHONE_NUMBER_ID`, `OWNER_PHONE_NUMBER` | optional | Phone calls and call-backs |
 | `MAIL_FROM`, `OWNER_EMAIL`, `SMTP_*` | optional | Email fallback for approval links |
+| `OWNER_TIMEZONE` | no | Your IANA time zone, for example `America/New_York` (default `UTC`). It sets "today" for the agent. A time zone saved on `/settings` overrides it |
+| `MONITOR` | no | `off` turns CATScan monitoring off (default on) |
+| `MONITOR_PAYLOADS` | no | `full` (default) stores prompts and replies, `summary` only replies and results, `off` neither |
+| `MONITOR_PAYLOAD_DAYS`, `MONITOR_SPAN_DAYS`, `MONITOR_METRIC_DAYS` | no | Days to keep prompts and replies (14), spans (180) and per-minute metrics (30) |
 
 Your own details can be preloaded from `app/profile.json` (a flat JSON object, imported once when none are saved); otherwise the phone assistant saves them as you mention them.
 
@@ -157,7 +164,7 @@ Set a passcode and scan the authenticator QR code. Purchases and payments ask fo
 
 ### 7. Public HTTPS address
 
-Vapi, the approval pages and the takeover portal need to reach port **4300** over HTTPS. Keep the panel (port 4200) **private**: it has no login.
+Vapi, the approval pages and the takeover portal need to reach port **4300** over HTTPS. Keep port 4200 **private**. It serves the console, CATScan and Settings with no login, so anyone who reaches it can read stored prompts and change the model settings. Publish only port 4300.
 
 **Option A: Tailscale Funnel** (no domain needed)
 
@@ -190,6 +197,16 @@ npm run vapi:sync        # pushes the voice prompt and tools; the webhook is POR
 
 Run it again whenever the voice prompt or tools change.
 
+`VOICE_PROVIDER` in `.env` picks the voice stack. The startup log says which one runs (`Phone voice: ...`).
+
+| `VOICE_PROVIDER` | What answers the phone | Setup |
+| --- | --- | --- |
+| `vapi` (default) | Vapi's classic pipeline: it takes turns, and the caller's speech cuts it off. Background voice filtering is on. | `npm run vapi:sync` |
+| `vapi_live` | Vapi with OpenAI GPT-Live as the model: full duplex, the same webhook and tools. | Set `VOICE_PROVIDER=vapi_live`, then `npm run vapi:sync`. If Vapi refuses GPT-Live for the account, the sync falls back to `vapi` and says so. At startup, an assistant that does not run GPT-Live is used as `vapi`, with one log line. |
+| `openai_live` | OpenAI GPT-Live over SIP, with no Vapi in the call. | `OPENAI_API_KEY`, `OPENAI_WEBHOOK_SECRET` (a webhook for `live.transport.incoming` pointed at `PORTAL_BASE_URL/openai/voice`), and a SIP trunk pointed at `sip:$PROJECT_ID@sip.api.openai.com;transport=tls`. Call-backs also need `OPENAI_SIP_TRUNK_URL` (`sips:...`), `OPENAI_SIP_CALLER_NUMBER` and, when the trunk asks for it, `OPENAI_SIP_TRUNK_USERNAME` / `OPENAI_SIP_TRUNK_PASSWORD`. Optional: `OPENAI_LIVE_MODEL` (default `gpt-live-1.1`), `OPENAI_LIVE_VOICE` (`marin`), `OPENAI_LIVE_DELEGATE_MODEL` (`gpt-5.6-luna`). Without `OPENAI_API_KEY` it runs as `vapi`. |
+
+All three use the same tools and the same handlers. A caller is still matched to a user by verified number, and unknown numbers hear a refusal and the call ends. Approval and portal links still go to Telegram or email, and the call only says where they went. The Vapi webhook stays up in every mode, because number-check calls go through Vapi. On `openai_live`, the calls row also keeps the active and standby seconds and their cost. The design, the doc field names and a manual test script are in [docs/plans/voice-duplex.md](docs/plans/voice-duplex.md).
+
 ### 9. Run it as a service (with a virtual display)
 
 The browser runs headed so screenshots and the takeover portal show a real screen; on a server it draws into Xvfb.
@@ -217,7 +234,16 @@ sudo systemctl enable --now agentic-browser
 journalctl -u agentic-browser -f        # logs
 ```
 
-You should see `Web tools (Parallel): enabled`, `Panel + Approve + Portal: http://127.0.0.1:4200` and `Telegram: listening`.
+You should see `CATScan monitoring: on (payloads full)`, `Web tools (Parallel): enabled`, `Panel + Approve + Portal: http://127.0.0.1:4200` and `Telegram: listening`.
+
+To update, pull, then rebuild the pages and restart:
+
+```bash
+git pull
+npm ci
+npm run build:web
+sudo systemctl restart agentic-browser
+```
 
 ### 10. Check it
 
@@ -241,6 +267,21 @@ The link works once and expires; nothing you type there is stored by the agent. 
 - **Telegram:** message the bot. Say "again" to repeat the last task, "stop" to cancel.
 - **Panel:** live steps, screenshots, timeline, approvals and the current browser screen.
 - Ask for delivery anywhere: *"…and send me the answer on Telegram."*
+
+The panel port (`127.0.0.1:4200`) serves these pages:
+
+| Address | Page |
+|---|---|
+| `/` | The CATS Console: tasks, helpers, questions, approvals and recent runs |
+| `/legacy` | The old single-file panel |
+| `/monitor` | CATScan: every request as a trace of its model, browser, web, store and channel calls, with time, tokens and cost |
+| `/settings` | Model providers, the model per role, limits and your time zone |
+
+## Monitoring (CATScan)
+
+CATScan stores each request's calls as spans in Postgres, with the prompts and replies and a summary per request. An hourly clean-up deletes prompts and replies after 14 days, spans after 180 days and per-minute metrics after 30 days. It never deletes request summaries. To print one request as a tree from the terminal, run `npm run monitor:report -- last` in `app/`.
+
+Monitoring adds about 10 ms of CPU to a task with 11 model calls, measured on fakes with `npm run monitor:overhead`. That is under 0.02% of a one-minute task. [`app/RUNBOOK.md`](app/RUNBOOK.md), section 8, has the settings, the retention rules, the tables with example SQL, the test scripts and the measurement.
 
 ## Development
 

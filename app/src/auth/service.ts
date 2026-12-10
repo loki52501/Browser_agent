@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { MailAdapter } from "../adapters/mail/Mail";
+import type { AuditEntry } from "../model/accounts";
 import type { Store } from "../model/store/Store";
 import type { ApprovalRecord } from "../model/types";
 import type {
@@ -34,6 +35,8 @@ export interface AuthServiceOptions {
   fallbackCodeTtlSeconds?: number;
   defaultApprovalTtlSeconds?: number;
   now?: () => Date;
+  /** Approval decisions go to the audit log. A failed audit write never blocks a decision. */
+  audit?: (entry: AuditEntry) => Promise<void>;
 }
 
 const STANDALONE_NUMERIC_CODE_RE = /^\d{4,8}$/;
@@ -67,6 +70,7 @@ export class AuthServiceImpl implements AuthService {
   private readonly fallbackCodeTtlSeconds: number;
   private readonly defaultApprovalTtlSeconds: number;
   private readonly now: () => Date;
+  private readonly audit: (entry: AuditEntry) => Promise<void>;
 
   constructor(options: AuthServiceOptions) {
     if (!options.encryptionKey.trim()) {
@@ -80,6 +84,8 @@ export class AuthServiceImpl implements AuthService {
     this.fallbackCodeTtlSeconds = options.fallbackCodeTtlSeconds ?? 300;
     this.defaultApprovalTtlSeconds = options.defaultApprovalTtlSeconds ?? 300;
     this.now = options.now ?? (() => new Date());
+    const audit = options.audit;
+    this.audit = audit ? (entry) => audit(entry).catch(() => undefined) : async () => undefined;
   }
 
   async setPasscode(passcode: string): Promise<void> {
@@ -271,6 +277,7 @@ export class AuthServiceImpl implements AuthService {
 
     if (input.decision === "deny") {
       const denied = await this.store.approvals.deny(approval.id, "denied");
+      await this.audit({ action: "approval.deny", outcome: denied ? "ok" : "fail", target: approval.id, detail: { level: approval.level } });
       return {
         ok: Boolean(denied),
         status: denied?.status ?? "denied",
@@ -290,6 +297,7 @@ export class AuthServiceImpl implements AuthService {
           approval.id,
           this.maxAttempts
         );
+        await this.audit({ action: "approval.approve", outcome: "fail", target: approval.id, detail: { level: approval.level, status: updated?.status ?? approval.status } });
         return {
           ok: false,
           status: updated?.status ?? approval.status,
@@ -299,6 +307,7 @@ export class AuthServiceImpl implements AuthService {
     }
 
     const approved = await this.store.approvals.approve(approval.id);
+    await this.audit({ action: "approval.approve", outcome: approved ? "ok" : "fail", target: approval.id, detail: { level: approval.level } });
     if (!approved) {
       const current = await this.store.approvals.get(approval.id);
       return {

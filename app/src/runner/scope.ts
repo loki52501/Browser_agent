@@ -49,6 +49,7 @@ export async function classifyScope(
     : ownerText;
   try {
     const response = await llm.completeJson<unknown>({
+      purpose: "scope",
       model: opts?.model,
       system: SCOPE_SYSTEM_PROMPT,
       prompt,

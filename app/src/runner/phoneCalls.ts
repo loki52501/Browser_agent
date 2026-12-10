@@ -1,5 +1,6 @@
 import type { Store } from "../model/store/Store";
-import type { CallRecord, TaskEvent, TerminalTaskStatus } from "../model/types";
+import type { CallRecord, CallUsage, LinkChannel, TaskEvent, TerminalTaskStatus } from "../model/types";
+import { NOOP_TELEMETRY, type Telemetry } from "../monitor/Telemetry";
 import type { Runner } from "./Runner";
 
 /** Inbound Vapi call lifecycle event forwarded into `PhoneCallCoordinator`. */
@@ -12,6 +13,8 @@ export interface PhoneCallEvent {
   transcript?: string;
   startedAt?: string;
   endedAt?: string;
+  /** Talking and standby seconds the provider reported, kept on the calls row. */
+  usage?: CallUsage;
 }
 
 /** Control payload posted to Vapi's per-call `controlUrl`. */
@@ -25,16 +28,28 @@ export type VapiControlPayload =
       type: "end-call";
     };
 
+/**
+ * What the coordinator needs from the voice provider: a system message spoken into a live call.
+ * Structural, so runner/ never imports channels/; every `VoiceProvider` satisfies it.
+ */
+export interface LiveCallVoice {
+  speak(controlUrl: string, content: string): Promise<void>;
+}
+
 /** Dependencies injected into `PhoneCallCoordinator`. */
 export interface PhoneCallCoordinatorDeps {
   store: Store;
   runner: Runner;
+  /** The voice provider that reaches live calls. Without it, Vapi control messages through `postControl`. */
+  voice?: LiveCallVoice;
   postControl?: (controlUrl: string, payload: VapiControlPayload) => Promise<void>;
   now?: () => Date;
   /** Optional threshold override in milliseconds (used mainly by tests). */
   thresholdMs?: number;
   /** False when no Telegram bot is set up: nothing is then queued for Telegram. */
-  telegramConfigured?: () => boolean;
+  telegramConfigured?: () => boolean | Promise<boolean>;
+  /** What is spoken into a live call is a `channel.out`; each call is a `call` span. */
+  telemetry?: Telemetry;
 }
 
 interface TrackedCall {
@@ -115,16 +130,26 @@ function formatFinishedSpeech(
 }
 
 /** Spoken on a call-back when a site needs the owner to pass a security check. */
-export const HANDOFF_CALLBACK_TEXT =
-  "Hi, it's your personal agent. A website needs you to pass a quick security check before I can finish your request. I've sent the Verification Portal link to your Telegram: open it, solve the check, then tap Resume or tell me you're done.";
+export function handoffCallbackText(sentTo: LinkChannel = "telegram"): string {
+  return `Hi, it's your personal agent. A website needs you to pass a quick security check before I can finish your request. I've sent the Verification Portal link to your ${linkPlace(sentTo)}: open it, solve the check, then tap Resume or tell me you're done.`;
+}
+export const HANDOFF_CALLBACK_TEXT = handoffCallbackText("telegram");
+
+/** Where a link went, as spoken. Links themselves are never spoken. */
+function linkPlace(sentTo: LinkChannel | undefined): string {
+  return sentTo === "email" ? "email" : "Telegram";
+}
 
 function formatApprovalSpeech(
   event: Extract<TaskEvent, { type: "approval-requested" }>
 ): string {
+  const place = linkPlace(event.linksSentTo);
   if (event.level === "one_tap") {
-    return `Approval needed: ${event.summary}. An approval link was sent to Telegram. Ask the caller to approve on Telegram or say approve or cancel.`;
+    return event.linksSentTo === "email"
+      ? `Approval needed: ${event.summary}. An approval link was sent to the caller's email. Ask the caller to say approve or cancel; never read the link.`
+      : `Approval needed: ${event.summary}. An approval link was sent to Telegram. Ask the caller to approve on Telegram or say approve or cancel.`;
   }
-  return `Security approval needed: ${event.summary}. Tell the caller that an approval link was sent to their Telegram.`;
+  return `Security approval needed: ${event.summary}. Tell the caller "I sent the approval link to your ${place}"; never read the link.`;
 }
 
 function isTerminalStatus(status: string): status is TerminalTaskStatus {
@@ -137,13 +162,11 @@ function isTerminalStatus(status: string): status is TerminalTaskStatus {
  */
 export class PhoneCallCoordinator {
   private readonly store: Store;
-  private readonly postControl: (
-    controlUrl: string,
-    payload: VapiControlPayload
-  ) => Promise<void>;
+  private readonly voice: LiveCallVoice;
   private readonly now: () => Date;
   private readonly thresholdMs?: number;
-  private readonly telegramConfigured?: () => boolean;
+  private readonly telegramConfigured?: () => boolean | Promise<boolean>;
+  private readonly telemetry: Telemetry;
 
   private readonly calls = new Map<string, TrackedCall>();
   private readonly taskToCallId = new Map<string, string>();
@@ -153,10 +176,15 @@ export class PhoneCallCoordinator {
 
   constructor(deps: PhoneCallCoordinatorDeps) {
     this.store = deps.store;
-    this.postControl = deps.postControl ?? defaultPostControl;
+    const postControl = deps.postControl ?? defaultPostControl;
+    this.voice = deps.voice ?? {
+      speak: (controlUrl, content) =>
+        postControl(controlUrl, { type: "add-message", message: { role: "system", content }, triggerResponseEnabled: true }),
+    };
     this.now = deps.now ?? (() => new Date());
     this.thresholdMs = deps.thresholdMs;
     this.telegramConfigured = deps.telegramConfigured;
+    this.telemetry = deps.telemetry ?? NOOP_TELEMETRY;
     this.unsubscribe = deps.runner.onEvent((event) => {
       void this.enqueueWork(() => this.handleRunnerEvent(event));
     });
@@ -211,12 +239,28 @@ export class PhoneCallCoordinator {
         });
       }
 
-      await this.store.calls.updateEndReport(
+      const ended = await this.store.calls.updateEndReport(
         ev.callId,
         ev.endedAt ?? this.now(),
         ev.endedReason ?? "ended",
         ev.transcript ?? ""
       );
+      if (ev.usage) await this.store.calls.recordUsage(ev.callId, ev.usage);
+      const endedAt = Date.parse(ended?.endedAt ?? ev.endedAt ?? this.now().toISOString());
+      this.telemetry.record({
+        kind: "call",
+        name: ended?.direction ?? existing?.direction ?? "inbound",
+        traceId: tracked.taskId ?? `call:${ev.callId}`,
+        agent: "system",
+        ref: ended ? { table: "calls", id: ended.id } : null,
+        startedAt: Math.min(endedAt, Date.parse(ended?.startedAt ?? existing?.startedAt ?? new Date(endedAt).toISOString())),
+        endedAt,
+        attrs: {
+          callId: ev.callId,
+          answered: tracked.callbackPromised ? "callback" : "live",
+          endedReason: ev.endedReason ?? "ended",
+        },
+      });
     });
   }
 
@@ -380,11 +424,7 @@ export class PhoneCallCoordinator {
 
     if (controlUrl) {
       try {
-        await this.postControl(controlUrl, {
-          type: "add-message",
-          message: { role: "system", content: CALLBACK_NOTICE_PROMPT },
-          triggerResponseEnabled: true,
-        });
+        await this.speak(taskId, "callback_notice", controlUrl, CALLBACK_NOTICE_PROMPT);
       } catch {
         // Call may already have closed; callback enqueue on task finish still proceeds.
         tracked.ended = true;
@@ -396,6 +436,14 @@ export class PhoneCallCoordinator {
       direction: dbCall?.direction ?? "inbound",
       status: "callback-promised",
     });
+  }
+
+  /** A line spoken into a live call, as a `channel.out` on the phone in the task's trace. */
+  private speak(taskId: string, kind: string, controlUrl: string, content: string): Promise<void> {
+    return this.telemetry.span(
+      { kind: "channel.out", name: "phone", traceId: taskId, agent: "system", attrs: { channel: "phone", kind, live: true, final: kind === "answer" } },
+      () => this.voice.speak(controlUrl, content)
+    );
   }
 
   private async handleRunnerEvent(event: TaskEvent): Promise<void> {
@@ -492,7 +540,7 @@ export class PhoneCallCoordinator {
       payload: { ...payload, taskId },
       nextAttemptAt: this.now(),
     });
-    if (telegramCopy && this.telegramConfigured?.() !== false) {
+    if (telegramCopy && (await this.telegramConfigured?.()) !== false) {
       await this.store.outbox.enqueue({
         taskId,
         conversationId,
@@ -517,11 +565,7 @@ export class PhoneCallCoordinator {
 
     if (isLive && controlUrl) {
       try {
-        await this.postControl(controlUrl, {
-          type: "add-message",
-          message: { role: "system", content: formatFinishedSpeech(event) },
-          triggerResponseEnabled: true,
-        });
+        await this.speak(event.taskId, "answer", controlUrl, formatFinishedSpeech(event));
         return;
       } catch {
         if (tracked) {
@@ -530,11 +574,13 @@ export class PhoneCallCoordinator {
       }
     }
 
-    // The full answer, caveats included, goes to Telegram in writing.
+    // The full answer, caveats included, goes to Telegram in writing. The goal travels with the
+    // answer so a live voice can say what the call-back is about before it gives the answer.
+    const goal = (await this.store.tasks.get(event.taskId))?.goal;
     await this.enqueuePhoneCallback(
       event.taskId,
       conversationId,
-      { text: speakableSummary(event.summary), status: event.status },
+      { text: speakableSummary(event.summary), status: event.status, ...(goal ? { goal } : {}) },
       event.summary
     );
   }
@@ -549,14 +595,7 @@ export class PhoneCallCoordinator {
 
     if (isLive && controlUrl) {
       try {
-        await this.postControl(controlUrl, {
-          type: "add-message",
-          message: {
-            role: "system",
-            content: `Ask the caller concisely: ${event.question}`,
-          },
-          triggerResponseEnabled: true,
-        });
+        await this.speak(event.taskId, "question", controlUrl, `Ask the caller concisely: ${event.question}`);
         return;
       } catch {
         if (tracked) {
@@ -583,11 +622,7 @@ export class PhoneCallCoordinator {
 
     if (isLive && controlUrl) {
       try {
-        await this.postControl(controlUrl, {
-          type: "add-message",
-          message: { role: "system", content: formatApprovalSpeech(event) },
-          triggerResponseEnabled: true,
-        });
+        await this.speak(event.taskId, "approval_request", controlUrl, formatApprovalSpeech(event));
       } catch {
         if (tracked) {
           tracked.ended = true;
@@ -606,14 +641,7 @@ export class PhoneCallCoordinator {
 
     if (isLive && controlUrl) {
       try {
-        await this.postControl(controlUrl, {
-          type: "add-message",
-          message: {
-            role: "system",
-            content: `A website needs the caller to pass a security check (${event.reason}). Tell them right away, even if you are in the middle of something else: the Verification Portal link is on their Telegram; they open it, solve the check, then tap Resume or tell you they're done (then call decide with approve).`,
-          },
-          triggerResponseEnabled: true,
-        });
+        await this.speak(event.taskId, "handoff_request", controlUrl, `A website needs the caller to pass a security check (${event.reason}). Tell them right away, even if you are in the middle of something else, and say "I sent the link to your ${linkPlace(event.linksSentTo)}"; never read the link. They open it, solve the check, then tap Resume or tell you they're done (then call decide with approve).`);
         return;
       } catch {
         if (tracked) {
@@ -622,12 +650,12 @@ export class PhoneCallCoordinator {
       }
     }
 
-    // Nobody is on the line: call the owner, or the check expires unseen.
-    // The runner has already sent the portal link to Telegram.
+    // Nobody is on the line: call the task's user back, or the check expires unseen.
+    // The runner has already sent the portal link to Telegram or email.
     await this.enqueuePhoneCallback(
       event.taskId,
       conversationId,
-      { text: HANDOFF_CALLBACK_TEXT, kind: "handoff" },
+      { text: handoffCallbackText(event.linksSentTo), kind: "handoff" },
       null
     );
   }

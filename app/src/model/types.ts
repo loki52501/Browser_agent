@@ -1,3 +1,27 @@
+/** A user's id, parsed once at a boundary (session, token, channel) and passed down as is. */
+export type UserId = string & { readonly __brand: "UserId" };
+
+/** What a `/link <code>` sent from a Telegram chat did. */
+export type TelegramLinkOutcome = "linked" | "already_linked" | "invalid" | "chat_taken" | "throttled";
+
+/** Where a link for a user goes off the panel and the call: their linked Telegram chat or confirmed email. */
+export type LinkChannel = "telegram" | "email";
+
+/** Where an invite link is sent: the requester's own linked chat or confirmed email. */
+export type InviteDelivery = LinkChannel;
+
+/** An invite asked for on a channel, as said or typed (parsed by the accounts service). `role` defaults to member; `deliver` to Telegram, then email. */
+export interface InviteAsk {
+  phone: string;
+  role?: string;
+  deliver?: InviteDelivery;
+}
+
+/** What a channel reports back about an invite it asked for. It never carries the link. */
+export type InviteSent =
+  | { kind: "sent"; to: InviteDelivery; phone: string; role: "member" | "admin"; expiresAt: Date }
+  | { kind: "refused"; reason: string };
+
 /**
  * What the agent expects after a step: a URL (substring, or regex in `/…/`), an element
  * or text that appears, or text on the page. Checked by code after the step settles.
@@ -195,8 +219,22 @@ export interface TypeTextResult {
   focusMovedTo?: string;
 }
 
-/** Supported owner communication channels. */
-export type Channel = "terminal" | "telegram" | "phone" | "panel";
+/** Where tasks come from and messages go. `email` only carries links out (a user's confirmed address); no task starts there. */
+export type Channel = "terminal" | "telegram" | "phone" | "panel" | "email";
+
+/** What a channel may say about one inbound event it is timing (types and ids only, never text). */
+export interface ChannelEdge {
+  set(attrs: Record<string, string | number | boolean | null>): void;
+}
+
+/**
+ * Times one inbound event (a Telegram update, a phone webhook, a voice-assistant tool call) as a
+ * CATScan `channel.edge` span. main.ts passes it into the channels; without it nothing is timed.
+ */
+export type ChannelTap = <T>(edge: { channel: Channel; type: string }, fn: (edge: ChannelEdge) => Promise<T>) => Promise<T>;
+
+/** The tap a channel uses when none is given. */
+export const NO_CHANNEL_TAP: ChannelTap = (_edge, fn) => fn({ set: () => undefined });
 
 /** Full lifecycle states of a persisted task. */
 export type TaskStatus =
@@ -318,6 +356,8 @@ export interface MessageRecord {
 /** Persisted task record. */
 export interface TaskRecord {
   id: string;
+  /** Whose harness the task runs in. */
+  userId: UserId;
   conversationId: string;
   channel: Channel;
   mode: TaskMode;
@@ -448,8 +488,22 @@ export interface CallRecord {
   endedAt: string | null;
   endedReason: string | null;
   transcript: string | null;
+  /** Which voice stack carried the call, once it reported usage. */
+  voiceProvider: string | null;
+  /** Billed seconds talking and in standby, and their cost, as the provider reported them. */
+  activeSeconds: number | null;
+  standbySeconds: number | null;
+  costUsd: number | null;
   createdAt: string;
   updatedAt: string;
+}
+
+/** Seconds a call spent talking and in standby, and what they cost (null when the price is unknown). */
+export interface CallUsage {
+  provider: string;
+  activeSeconds: number;
+  standbySeconds: number;
+  costUsd: number | null;
 }
 
 /** Delivery state of an outbox message. */
@@ -458,6 +512,8 @@ export type OutboxStatus = "pending" | "sent" | "failed";
 /** Persisted transactional outbox message for reliable delivery across restarts. */
 export interface OutboxRecord {
   id: string;
+  /** Whose channels the message may reach. */
+  userId: UserId;
   taskId: string | null;
   conversationId: string | null;
   channel: Channel;
@@ -590,9 +646,8 @@ export interface PersonaPreference {
   updatedAt: string;
 }
 
-/** Singleton table record storing hashed passcode, encrypted TOTP secret, and email fallback hash. */
+/** The owner's approval secrets (on the owner's users row): hashed passcode, encrypted TOTP secret, and email fallback hash. */
 export interface AuthSecretRecord {
-  id: number;
   passcodeHash: string | null;
   totpEncryptedSecret: string | null;
   fallbackCodeHash: string | null;
@@ -600,50 +655,58 @@ export interface AuthSecretRecord {
   updatedAt: string;
 }
 
+export const PAGE_TYPES = [
+  "results_list",
+  "item_page",
+  "cart",
+  "checkout",
+  "login",
+  "form",
+  "seat_map",
+  "article",
+  "error",
+  "other",
+] as const;
+
 /** Coarse classification of the current web page. */
-export type PageType =
-  | "results_list"
-  | "item_page"
-  | "cart"
-  | "checkout"
-  | "login"
-  | "form"
-  | "seat_map"
-  | "article"
-  | "error"
-  | "other";
+export type PageType = (typeof PAGE_TYPES)[number];
+
+export const TASK_PHASES = ["find", "compare", "fill", "pay", "verify"] as const;
 
 /** Current phase of the task workflow. */
-export type TaskPhase = "find" | "compare" | "fill" | "pay" | "verify";
+export type TaskPhase = (typeof TASK_PHASES)[number];
+
+export const SIGNATURE_TAGS = [
+  "cookie_banner",
+  "modal_open",
+  "login_form",
+  "payment_fields",
+  "duplicate_control_names",
+  "date_picker",
+  "pagination",
+  "endless_scroll",
+  "error_banner",
+  "last_step_failed",
+  "same_page_three_turns",
+  "captcha_present",
+  "otp_field",
+  "price_visible",
+  "cart_badge",
+  "out_of_stock",
+  "empty_results",
+  "form_validation_error",
+  "address_form",
+  "shipping_options",
+  "terms_checkbox",
+  "discount_code_field",
+  "external_redirect",
+  "dropdown_select",
+  "multi_step_wizard",
+  "confirmation_number",
+] as const;
 
 /** Deterministic boolean feature tags extracted from page snapshot and task state. */
-export type SignatureTag =
-  | "cookie_banner"
-  | "modal_open"
-  | "login_form"
-  | "payment_fields"
-  | "duplicate_control_names"
-  | "date_picker"
-  | "pagination"
-  | "endless_scroll"
-  | "error_banner"
-  | "last_step_failed"
-  | "same_page_three_turns"
-  | "captcha_present"
-  | "otp_field"
-  | "price_visible"
-  | "cart_badge"
-  | "out_of_stock"
-  | "empty_results"
-  | "form_validation_error"
-  | "address_form"
-  | "shipping_options"
-  | "terms_checkbox"
-  | "discount_code_field"
-  | "external_redirect"
-  | "dropdown_select"
-  | "multi_step_wizard"
-  | "confirmation_number";
+export type SignatureTag = (typeof SIGNATURE_TAGS)[number];
 
 /** Structured page and task signature used for deterministic memory retrieval. */
 export interface PageSignature {
@@ -830,6 +893,8 @@ export type TaskEvent =
       level: ApprovalLevel;
       summary: string;
       approvalUrl?: string;
+      /** On a phone task: where the link was sent besides the call. */
+      linksSentTo?: LinkChannel;
       channel: Channel;
       at: number;
     }
@@ -847,6 +912,8 @@ export type TaskEvent =
       reason: string;
       url: string;
       portalUrl: string;
+      /** On a phone task: where the link was sent besides the call. */
+      linksSentTo?: LinkChannel;
       channel: Channel;
       at: number;
     }

@@ -1,3 +1,5 @@
+import { TaskQueue } from "./taskQueue";
+import { internalHostReason } from "./internalHost";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import type { Engine, ProbeOptions, ProbeResult } from "../adapters/engine/Engine";
@@ -19,7 +21,10 @@ import type {
   SignatureBuilder,
   SkillService,
 } from "../model/memory/Memory";
+import { DEFAULT_AGENT_LIMITS, type AgentLimits } from "../model/providers";
 import type { Store } from "../model/store/Store";
+import type { SpanRef } from "../model/telemetry";
+import { NOOP_TELEMETRY, type ActiveSpan, type Telemetry } from "../monitor/Telemetry";
 import type {
   AppSettings,
   ApprovalDecision,
@@ -35,6 +40,7 @@ import type {
   HandoffOutcome,
   HandoffRecord,
   PageSignature,
+  PersonaFact,
   SkillRecord,
   Snapshot,
   Step,
@@ -43,6 +49,7 @@ import type {
   TaskEvent,
   TaskRecord,
   TaskScope,
+  TaskStatus,
   TerminalTaskStatus,
   ToolCallRecord,
   InputKind,
@@ -50,6 +57,7 @@ import type {
   PageStateRaw,
   PageViewMemory,
   StepExpect,
+  LinkChannel,
 } from "../model/types";
 import { WAIT_FOR_MAX_SECONDS } from "../model/types";
 import {
@@ -87,13 +95,14 @@ import {
   SETTLE_OPTIONS,
   waitAfterStep,
 } from "./primitives/waitAfterStep";
-import { verifyTaskCompletion } from "./completion";
+import { formatOwnerNow, verifyTaskCompletion } from "./completion";
 import { extractAmountFromText } from "./gate";
 import { classifyScope } from "./scope";
 import { formatDecision, formatSearchResults, type DecisionQuestion, type WebTools } from "../adapters/web/parallel";
 import type { HelperRunner } from "./helpers";
-import { MAX_HELPER_ROUNDS, orchestratorRoundNote, previousTaskContext, toolsForTurn } from "./orchestration";
+import { orchestratorRoundNote, previousTaskContext, toolsForTurn } from "./orchestration";
 import { readPages } from "./readPage";
+import { leaksPrompt, leakyUrlCheck, PROMPT_LEAK_REASON, recordLeakBlock, redactPrompt, stepLeak } from "./leakGuard";
 import { RUNNER_TOOLS } from "./tools";
 import { seek } from "./seek";
 import { COMPOSE_MIN_FILL_CHARS, composedApprovalNote, composeOwnerText, uncomposedLongFill } from "./compose";
@@ -129,7 +138,7 @@ const SECRET_REJECTION_REASON =
   "Passcodes and codes must only be entered on the approval page. Please change your passcode now.";
 
 const TELEGRAM_MISSING_REASON =
-  "Approval/verification links require Telegram, which is not configured";
+  "Approval and verification links go to Telegram or a confirmed email, and neither reaches this user (no Telegram chat linked and no email confirmed on their account page)";
 
 const OUTCOME_UNKNOWN_TEXT =
   "Process restarted mid-step; outcome unknown. Do not assume this step succeeded or re-run blindly—inspect the page first.";
@@ -278,6 +287,10 @@ async function probeOrNull<T>(
 
 /** Dependencies injected into `TaskRunner`. */
 export interface TaskRunnerDeps {
+  /** The one task slot shared with every other user's runner (default: a queue of its own). */
+  queue?: TaskQueue;
+  /** The channels send_message may use: the ones that reach this runner's user (default: all). */
+  channels?: ReadonlySet<Channel>;
   store: Store;
   engine: Engine;
   llm: LlmAdapter;
@@ -295,7 +308,14 @@ export interface TaskRunnerDeps {
   skills?: SkillService;
   episodes?: EpisodeWriter;
   learner?: Learner;
-  telegramConfigured?: () => boolean;
+  /** True when Telegram reaches this runner's user (a bot is set up and they linked a chat). */
+  telegramConfigured?: () => boolean | Promise<boolean>;
+  /**
+   * Where a phone task's approval and verification links go besides the call: the user's linked
+   * Telegram, else their confirmed email, else null (the task cannot wait for one). Without it,
+   * `telegramConfigured` decides alone.
+   */
+  linksGoTo?: () => Promise<LinkChannel | null>;
   onAfterTaskFinished?: (taskId: string) => void | Promise<void>;
   now?: () => Date;
   /**
@@ -311,6 +331,12 @@ export interface TaskRunnerDeps {
   helpers?: HelperRunner | null;
   /** The app's own hosts, which read_page refuses: "host", "host:port" or ":port". */
   readOwnHosts?: () => readonly string[];
+  /** CATScan: spans for tasks, turns, tools, scripts, gates and waits. Default: records nothing. */
+  telemetry?: Telemetry;
+  /** The owner's limits (helper rounds, seek moves), read when used; default as before settings. */
+  limits?: () => AgentLimits;
+  /** The owner's IANA time zone, read each turn; the lead's "today" and the finish check's. Default UTC. */
+  timeZone?: () => string;
 }
 
 interface WaiterEntry<T> {
@@ -591,6 +617,11 @@ export function createDefaultGate(shopUrl: string): Gate {
         };
       }
 
+      const internal = parsed.origin === (allowedOrigin ?? defaultShopOrigin) ? null : internalHostReason(parsed);
+      if (internal) {
+        return { allowed: false, origin: parsed.origin, reason: `Navigation to ${parsed.origin} blocked: ${internal}` };
+      }
+
       if (!allowRealWeb) {
         const expected = allowedOrigin ?? defaultShopOrigin;
         if (expected && parsed.origin !== expected) {
@@ -643,14 +674,18 @@ export class TaskRunner implements Runner {
   private readonly skills?: SkillService;
   private readonly episodes?: EpisodeWriter;
   private readonly learner?: Learner;
-  private readonly telegramConfigured?: () => boolean;
+  private readonly telegramConfigured?: () => boolean | Promise<boolean>;
+  private readonly linksGoTo?: () => Promise<LinkChannel | null>;
   private readonly onAfterTaskFinished?: (taskId: string) => void | Promise<void>;
   private readonly now: () => Date;
   private readonly scopeModel?: string;
   private readonly webTools: WebTools | null;
   private readonly readOwnHosts: () => readonly string[];
   private readonly helpers: HelperRunner | null;
+  private readonly limits: () => AgentLimits;
+  private readonly timeZone: () => string;
   private readonly log: (line: string) => void;
+  private readonly telemetry: Telemetry;
 
   /** Pending scope work per task: the start-of-task classification, then any owner upgrades. */
   private readonly scopeWork = new Map<string, Promise<void>>();
@@ -670,15 +705,30 @@ export class TaskRunner implements Runner {
   private readonly pendingSteeringByTask = new Map<string, Array<{ id: string; content: string }>>();
   private readonly consumedSteeringIds = new Set<string>();
 
-  private activeControl: ActiveRunControl | null = null;
+  private activeRunControl: ActiveRunControl | null = null;
   private activeRunPromise: Promise<void> | null = null;
   private lastCompletedSkill: { skillId: string; params: Record<string, string> } | null = null;
-  private mutationQueue: Promise<unknown> = Promise.resolve();
   private liveFrameCache: LiveBrowserFrame | null = null;
   private liveFrameInFlight: Promise<LiveBrowserFrame | null> | null = null;
 
+  private readonly queue: TaskQueue;
+  private readonly channels: ReadonlySet<Channel> | null;
+
+  /** The task this runner is running now; while there is one, it holds the global slot. */
+  private get activeControl(): ActiveRunControl | null {
+    return this.activeRunControl;
+  }
+
+  private set activeControl(control: ActiveRunControl | null) {
+    this.activeRunControl = control;
+    if (control) this.queue.hold(this);
+    else this.queue.release(this);
+  }
+
   constructor(deps: TaskRunnerDeps) {
     this.store = deps.store;
+    this.queue = deps.queue ?? new TaskQueue({ tasks: deps.store.tasks, runnerFor: async () => this });
+    this.channels = deps.channels ?? null;
     this.engine = deps.engine;
     this.llm = deps.llm;
     this.shopUrl = deps.shopUrl;
@@ -696,13 +746,17 @@ export class TaskRunner implements Runner {
     this.episodes = deps.episodes;
     this.learner = deps.learner;
     this.telegramConfigured = deps.telegramConfigured;
+    this.linksGoTo = deps.linksGoTo;
     this.onAfterTaskFinished = deps.onAfterTaskFinished;
     this.now = deps.now ?? (() => new Date());
     this.scopeModel = deps.scopeModel;
     this.webTools = deps.webTools ?? null;
     this.readOwnHosts = deps.readOwnHosts ?? (() => []);
     this.helpers = deps.helpers ?? null;
+    this.limits = deps.limits ?? (() => DEFAULT_AGENT_LIMITS);
+    this.timeZone = deps.timeZone ?? (() => "UTC");
     this.log = deps.log ?? (() => undefined);
+    this.telemetry = deps.telemetry ?? NOOP_TELEMETRY;
   }
 
   onEvent(cb: (event: TaskEvent) => void): () => void {
@@ -723,15 +777,38 @@ export class TaskRunner implements Runner {
   }
 
   private withLock<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.mutationQueue.then(fn, fn);
-    this.mutationQueue = run.then(
-      () => undefined,
-      () => undefined
-    );
-    return run;
+    return this.queue.withLock(fn);
+  }
+
+  /**
+   * An inbound request as a `channel.in` span: how it was routed and, once routing names a task,
+   * in that task's trace. Never the text: its length only (the text is in `messages`).
+   */
+  private inbound<T>(
+    name: string,
+    attrs: Record<string, unknown>,
+    route: (span: ActiveSpan) => Promise<T>,
+    routed: (result: T) => { routing: string; taskId?: string | null }
+  ): Promise<T> {
+    return this.telemetry.span({ kind: "channel.in", name, agent: "system", attrs }, async (span) => {
+      const result = await route(span);
+      const r = routed(result);
+      span.set({ routing: r.routing });
+      if (r.taskId) this.telemetry.joinTrace(r.taskId);
+      return result;
+    });
   }
 
   async submitMessage(msg: RunnerMessageInput): Promise<SubmitMessageResult> {
+    return this.inbound(
+      msg.channel,
+      { entry: "message", channel: msg.channel, textLength: msg.text.length, newRequest: msg.newRequest === true, callId: msg.callId ?? null },
+      () => this.routeMessage(msg),
+      (res) => ({ routing: res.action, taskId: "taskId" in res ? res.taskId : null })
+    );
+  }
+
+  private async routeMessage(msg: RunnerMessageInput): Promise<SubmitMessageResult> {
     return this.withLock(async () => {
       const now = this.now();
       const settings = await this.store.settings.get();
@@ -904,6 +981,15 @@ export class TaskRunner implements Runner {
   }
 
   async startTask(goal: string, channel: Channel): Promise<StartTaskResult> {
+    return this.inbound(
+      channel,
+      { entry: "start", channel, textLength: goal.length },
+      () => this.routeStartTask(goal, channel),
+      (r) => (r.ok ? { routing: r.status === "queued" ? "queued_task" : "started_task", taskId: r.taskId } : { routing: "replied" })
+    );
+  }
+
+  private async routeStartTask(goal: string, channel: Channel): Promise<StartTaskResult> {
     return this.withLock(async () => {
       const settings = await this.store.settings.get();
       const conv = await this.store.conversations.getOrCreateActive(
@@ -926,10 +1012,7 @@ export class TaskRunner implements Runner {
       return { ok: false, reason: "Goal cannot be empty." };
     }
 
-    const active = await this.store.tasks.getActive();
-    const busy = active !== null || this.activeControl !== null;
-
-    if (busy) {
+    if (await this.queue.busy()) {
       const queued = await this.store.transaction(async (tx) => {
         const task = await tx.tasks.create({
           conversationId,
@@ -980,6 +1063,15 @@ export class TaskRunner implements Runner {
   }
 
   async replayLastSkill(channel: Channel): Promise<ReplaySkillResult> {
+    return this.inbound(
+      channel,
+      { entry: "replay", channel },
+      () => this.routeReplay(channel),
+      (r) => (r.ok ? { routing: "replayed_skill", taskId: r.taskId } : { routing: "replied" })
+    );
+  }
+
+  private async routeReplay(channel: Channel): Promise<ReplaySkillResult> {
     return this.withLock(async () => {
       const settings = await this.store.settings.get();
       const conv = await this.store.conversations.getOrCreateActive(
@@ -995,8 +1087,7 @@ export class TaskRunner implements Runner {
     channel: Channel,
     conversationId: string
   ): Promise<ReplaySkillResult> {
-    const active = await this.store.tasks.getActive();
-    if (active !== null || this.activeControl !== null) {
+    if (await this.queue.busy()) {
       return { ok: false, reason: "busy", message: "Another task is currently active." };
     }
 
@@ -1043,7 +1134,13 @@ export class TaskRunner implements Runner {
   }
 
   async cancelActive(): Promise<boolean> {
-    return this.withLock(() => this.cancelActiveInternal());
+    const taskId = this.activeControl?.taskId ?? null;
+    return this.inbound(
+      "cancel",
+      { entry: "cancel", channel: null },
+      () => this.withLock(() => this.cancelActiveInternal()),
+      (ok) => (ok ? { routing: "cancelled", taskId } : { routing: "replied" })
+    );
   }
 
   private async cancelActiveInternal(): Promise<boolean> {
@@ -1103,7 +1200,12 @@ export class TaskRunner implements Runner {
   }
 
   async answerQuestion(taskId: string, answer: string): Promise<boolean> {
-    return this.answerQuestionInternal(taskId, answer, false);
+    return this.inbound(
+      "answer",
+      { entry: "answer", channel: null, textLength: answer.length },
+      () => this.answerQuestionInternal(taskId, answer, false),
+      (ok) => (ok ? { routing: "answered_question", taskId } : { routing: "replied" })
+    );
   }
 
   private async answerQuestionInternal(
@@ -1150,7 +1252,7 @@ export class TaskRunner implements Runner {
    */
   private startScopeClassification(task: TaskRecord): void {
     if (this.scopeModel === undefined) return;
-    const work = classifyScope(this.llm, task.goal, { model: this.scopeModel })
+    const work = this.telemetry.inTrace(task.id, () => classifyScope(this.llm, task.goal, { model: this.scopeModel }))
       .then(async (decision) => {
         if (decision.scope !== task.scope) {
           await this.store.tasks.updateScope(task.id, decision.scope);
@@ -1176,10 +1278,12 @@ export class TaskRunner implements Runner {
       .then(async () => {
         const task = await this.store.tasks.get(taskId);
         if (!task || task.scope !== "lookup") return;
-        const decision = await classifyScope(this.llm, ownerText, {
-          model: this.scopeModel,
-          question,
-        });
+        const decision = await this.telemetry.inTrace(taskId, () =>
+          classifyScope(this.llm, ownerText, {
+            model: this.scopeModel,
+            question,
+          })
+        );
         if (decision.scope === "action" && decision.confident) {
           await this.store.tasks.updateScope(taskId, "action");
         }
@@ -1258,10 +1362,23 @@ export class TaskRunner implements Runner {
     approvalId: string,
     decision: ApprovalDecision
   ): Promise<boolean> {
+    return this.inbound(
+      "approval",
+      { entry: "approval", channel: null, decision },
+      () => this.routeApproval(approvalId, decision),
+      (ok) => ({ routing: ok ? `approval_${decision}` : "replied" })
+    );
+  }
+
+  private async routeApproval(
+    approvalId: string,
+    decision: ApprovalDecision
+  ): Promise<boolean> {
     const approval = await this.store.approvals.get(approvalId);
     if (!approval || approval.status !== "pending") {
       return false;
     }
+    this.telemetry.joinTrace(approval.taskId);
 
     if (approval.level === "full" && decision === "approve") {
       return false;
@@ -1325,10 +1442,23 @@ export class TaskRunner implements Runner {
     handoffId: string,
     outcome: HandoffOutcome
   ): Promise<boolean> {
+    return this.inbound(
+      "handoff",
+      { entry: "handoff", channel: null, outcome },
+      () => this.routeHandoff(handoffId, outcome),
+      (ok) => ({ routing: ok ? `handoff_${outcome}` : "replied" })
+    );
+  }
+
+  private async routeHandoff(
+    handoffId: string,
+    outcome: HandoffOutcome
+  ): Promise<boolean> {
     const handoff = await this.store.handoffs.get(handoffId);
     if (!handoff || handoff.status !== "pending") {
       return false;
     }
+    this.telemetry.joinTrace(handoff.taskId);
 
     const updated = await this.store.handoffs.resolve(handoffId, outcome);
     if (!updated) return false;
@@ -1593,7 +1723,7 @@ export class TaskRunner implements Runner {
       at: this.now().getTime(),
     });
 
-    const promise = (async () => {
+    const promise = this.telemetry.trace(this.traceStart(current, "running"), async () => {
       try {
         const snap = await this.takeLookSnapshot(current.id, current.turnCount + 1, {
           screenshot: "never",
@@ -1626,7 +1756,7 @@ export class TaskRunner implements Runner {
       } finally {
         this.cleanupControl(control);
       }
-    })();
+    });
 
     this.activeRunPromise = promise;
   }
@@ -1670,7 +1800,7 @@ export class TaskRunner implements Runner {
       at: this.now().getTime(),
     });
 
-    const promise = (async () => {
+    const promise = this.telemetry.trace(this.traceStart(task, "waiting_approval"), async () => {
       try {
         const decisionStatus = await this.waitForApproval(
           control,
@@ -1747,7 +1877,7 @@ export class TaskRunner implements Runner {
       } finally {
         this.cleanupControl(control);
       }
-    })();
+    });
 
     this.activeRunPromise = promise;
   }
@@ -1768,7 +1898,7 @@ export class TaskRunner implements Runner {
       at: this.now().getTime(),
     });
 
-    const promise = (async () => {
+    const promise = this.telemetry.trace(this.traceStart(task, "waiting_handoff"), async () => {
       try {
         // A restart left the browser on an empty page: reopen the page the owner was asked to
         // act on, so the portal shows it rather than a blank tab.
@@ -1862,7 +1992,7 @@ export class TaskRunner implements Runner {
       } finally {
         this.cleanupControl(control);
       }
-    })();
+    });
 
     this.activeRunPromise = promise;
   }
@@ -1880,7 +2010,7 @@ export class TaskRunner implements Runner {
       at: this.now().getTime(),
     });
 
-    const promise = (async () => {
+    const promise = this.telemetry.trace(this.traceStart(task, "waiting_user"), async () => {
       try {
         const res = await this.waitForUserAnswer(control);
         if (res.cancelled || control.cancelRequested) {
@@ -1937,9 +2067,18 @@ export class TaskRunner implements Runner {
       } finally {
         this.cleanupControl(control);
       }
-    })();
+    });
 
     this.activeRunPromise = promise;
+  }
+
+  /** A task's trace root: its id is the task id; a resumed task continues the same trace. */
+  private traceStart(task: TaskRecord, resumedFrom?: TaskStatus): { traceId: string; name: string; attrs: Record<string, unknown> } {
+    return {
+      traceId: task.id,
+      name: task.goal,
+      attrs: { channel: task.channel, mode: task.mode, ...(resumedFrom ? { resumed: true, resumedFrom } : {}) },
+    };
   }
 
   private createRunControl(task: TaskRecord): ActiveRunControl {
@@ -1977,7 +2116,7 @@ export class TaskRunner implements Runner {
       at: this.now().getTime(),
     });
 
-    const promise = (async () => {
+    const promise = this.telemetry.trace(this.traceStart(task), async () => {
       try {
         await this.runTaskLoop(task, control);
       } catch (err) {
@@ -1985,7 +2124,7 @@ export class TaskRunner implements Runner {
       } finally {
         this.cleanupControl(control);
       }
-    })();
+    });
 
     this.activeRunPromise = promise;
   }
@@ -2008,7 +2147,7 @@ export class TaskRunner implements Runner {
       at: this.now().getTime(),
     });
 
-    const promise = (async () => {
+    const promise = this.telemetry.trace(this.traceStart(task), async () => {
       try {
         const res = await this.executeSkillSteps(
           task,
@@ -2047,7 +2186,7 @@ export class TaskRunner implements Runner {
       } finally {
         this.cleanupControl(control);
       }
-    })();
+    });
 
     this.activeRunPromise = promise;
   }
@@ -2094,96 +2233,103 @@ export class TaskRunner implements Runner {
       }
 
       const nextTurn = task.turnCount + 1;
-      const { turns, pendingOwnerMessages, latestSnapshot } =
-        await this.buildContextTurnsFromStore(task.id);
+      const turnOutcome = await this.telemetry.span({ kind: "turn", name: `turn ${nextTurn}`, attrs: { turn: nextTurn } }, async (turnSpan) => {
+        const { turns, pendingOwnerMessages, latestSnapshot } =
+          await this.buildContextTurnsFromStore(task.id);
 
-      const currentUrl = await this.safeEngineUrl();
-      if (currentUrl && currentUrl === lastObservedUrl) {
-        samePageTurns += 1;
-      } else {
-        samePageTurns = 1;
-        lastObservedUrl = currentUrl;
-      }
-
-      const retrievedMemoryText = await this.retrieveTurnMemory(
-        task,
-        nextTurn,
-        settings,
-        latestSnapshot ?? { url: currentUrl, title: "", elements: [] },
-        lastStepFailed,
-        samePageTurns,
-        previousSignature,
-        (sig) => {
-          previousSignature = sig;
+        const currentUrl = await this.safeEngineUrl();
+        if (currentUrl && currentUrl === lastObservedUrl) {
+          samePageTurns += 1;
+        } else {
+          samePageTurns = 1;
+          lastObservedUrl = currentUrl;
         }
-      );
 
-      const stablePersonaText = this.persona
-        ? await this.persona.formatStableFactsBlock()
-        : undefined;
+        const retrievedMemoryText = await this.retrieveTurnMemory(
+          task,
+          nextTurn,
+          settings,
+          latestSnapshot ?? { url: currentUrl, title: "", elements: [] },
+          lastStepFailed,
+          samePageTurns,
+          previousSignature,
+          (sig) => {
+            previousSignature = sig;
+          }
+        );
 
-      const context = buildLlmContext({
-        goal: task.goal,
-        checkpoint: task.checkpoint,
-        previousTaskSummary: previousTaskSummary ?? undefined,
-        // Web search first: browser tools unlock after the task's first web_search.
-        tools: toolsForTurn(RUNNER_TOOLS, turns, this.webTools !== null),
-        turns,
-        stablePersonaText,
-        retrievedMemoryText,
-        pendingOwnerMessages,
-        fullTurnsKept: settings.fullTurnsKept,
-        contextTokenBudget: settings.contextTokenBudget,
+        const stablePersonaText = this.persona
+          ? await this.persona.formatStableFactsBlock()
+          : undefined;
+
+        const context = buildLlmContext({
+          goal: task.goal,
+          checkpoint: task.checkpoint,
+          previousTaskSummary: previousTaskSummary ?? undefined,
+          // Web search first: browser tools unlock after the task's first web_search.
+          tools: toolsForTurn(RUNNER_TOOLS, turns, this.webTools !== null),
+          turns,
+          stablePersonaText,
+          retrievedMemoryText,
+          pendingOwnerMessages,
+          now: formatOwnerNow(this.now(), this.timeZone()),
+          fullTurnsKept: settings.fullTurnsKept,
+          contextTokenBudget: settings.contextTokenBudget,
+        });
+
+        const llmResp = await this.llm.call({
+          purpose: "loop",
+          systemBlocks: context.systemBlocks,
+          tools: context.tools,
+          messages: context.messages,
+          effort: "low",
+        });
+
+        this.markSteeringConsumed(task.id, pendingOwnerMessages);
+
+        const llmCall = await this.store.llmCalls.append({
+          taskId: task.id,
+          turn: nextTurn,
+          purpose: "loop",
+          model: llmResp.model,
+          inputTokens: llmResp.usage.inputTokens,
+          outputTokens: llmResp.usage.outputTokens,
+          cacheReadTokens: llmResp.usage.cacheReadTokens,
+          cacheWriteTokens: llmResp.usage.cacheWriteTokens,
+          durationMs: llmResp.durationMs,
+          stopReason: llmResp.stopReason,
+          responseText: llmResp.text,
+        });
+
+        this.emit({
+          type: "ai-call",
+          taskId: task.id,
+          turn: nextTurn,
+          model: llmResp.model,
+          inputTokens: llmResp.usage.inputTokens,
+          outputTokens: llmResp.usage.outputTokens,
+          cacheReadTokens: llmResp.usage.cacheReadTokens,
+          ms: llmResp.durationMs,
+          at: this.now().getTime(),
+        });
+
+        turnSpan.update({ ref: { table: "llm_calls", id: llmCall.id } });
+        if (control.cancelRequested) return null;
+
+        return this.executeTurnTools(
+          task,
+          control,
+          nextTurn,
+          llmCall.id,
+          llmResp,
+          settings
+        );
       });
 
-      const llmResp = await this.llm.call({
-        systemBlocks: context.systemBlocks,
-        tools: context.tools,
-        messages: context.messages,
-        effort: "low",
-      });
-
-      this.markSteeringConsumed(task.id, pendingOwnerMessages);
-
-      const llmCall = await this.store.llmCalls.append({
-        taskId: task.id,
-        turn: nextTurn,
-        purpose: "loop",
-        model: llmResp.model,
-        inputTokens: llmResp.usage.inputTokens,
-        outputTokens: llmResp.usage.outputTokens,
-        cacheReadTokens: llmResp.usage.cacheReadTokens,
-        cacheWriteTokens: llmResp.usage.cacheWriteTokens,
-        durationMs: llmResp.durationMs,
-        stopReason: llmResp.stopReason,
-        responseText: llmResp.text,
-      });
-
-      this.emit({
-        type: "ai-call",
-        taskId: task.id,
-        turn: nextTurn,
-        model: llmResp.model,
-        inputTokens: llmResp.usage.inputTokens,
-        outputTokens: llmResp.usage.outputTokens,
-        cacheReadTokens: llmResp.usage.cacheReadTokens,
-        ms: llmResp.durationMs,
-        at: this.now().getTime(),
-      });
-
-      if (control.cancelRequested) {
+      if (turnOutcome === null) {
         await this.finalizeCancelledTask(task, "Task cancelled by owner.");
         return;
       }
-
-      const turnOutcome = await this.executeTurnTools(
-        task,
-        control,
-        nextTurn,
-        llmCall.id,
-        llmResp,
-        settings
-      );
 
       if (turnOutcome.terminated || turnOutcome.cancelled) {
         return;
@@ -2246,14 +2392,16 @@ export class TaskRunner implements Runner {
       }
 
       const toolCallId = isUuid(toolUse.id) ? toolUse.id : randomUUID();
-      const res = await this.executeSingleTool(
-        task,
-        control,
-        turn,
-        llmCallId,
-        toolCallId,
-        toolUse,
-        settings
+      const res = await this.tracedTool(toolCallId, toolUse.name, { turn }, () =>
+        this.executeSingleTool(
+          task,
+          control,
+          turn,
+          llmCallId,
+          toolCallId,
+          toolUse,
+          settings
+        )
       );
 
       task = (await this.store.tasks.get(task.id)) ?? task;
@@ -2292,6 +2440,24 @@ export class TaskRunner implements Runner {
     const turnFailed =
       !anyNonError || (anyError && !anyBrowserProgress);
     return { terminated: false, turnFailed, cancelled: false };
+  }
+
+  /** One tool call as a `tool` span that points at its tool_calls row (input and result live there). */
+  private tracedTool(
+    toolCallId: string,
+    toolName: string,
+    attrs: Record<string, unknown>,
+    run: () => Promise<ToolRunResult>
+  ): Promise<ToolRunResult> {
+    return this.telemetry.span({ kind: "tool", name: toolName, ref: { table: "tool_calls", id: toolCallId }, attrs }, async (span) => {
+      const res = await run();
+      const url = this.snapshotCache.get(toolCallId)?.url;
+      if (url) span.update({ site: safeHostname(url) });
+      if (res.scriptStop) span.set({ scriptStop: res.scriptStop.status });
+      if (res.cancelled) span.status("cancelled");
+      else if (res.isError) span.status("error");
+      return res;
+    });
   }
 
   private async executeSingleTool(
@@ -2886,6 +3052,13 @@ export class TaskRunner implements Runner {
         );
       }
     }
+    if (step.action === "navigate" || step.action === "fill") {
+      const leak = stepLeak(step, await this.ownerFacts());
+      if (leak) {
+        await recordLeakBlock(this.telemetry, step.action, safeHostname(step.action === "navigate" ? step.url : run.currentUrl) || null, leak);
+        return this.blockActStep(run, step, leak.reason);
+      }
+    }
 
     // After a page change in this act the runner has read the new page: a target the agent
     // wrote before seeing it must be there.
@@ -3264,28 +3437,42 @@ export class TaskRunner implements Runner {
     let needsApproval = false;
     let record: GateDecisionRecord | undefined;
     if (gateStep) {
-      const snapForGate =
-        run.page && run.page.snap.url === run.currentUrl
-          ? run.page.snap
-          : await this.getCurrentSnapshotForGate(run.currentUrl);
-      const signature = await this.buildSignatureForState(
-        run.task,
-        snapForGate,
-        run.currentUrl,
-        run.task.consecutiveFailedTurns > 0,
-        1
+      const { snapForGate, gateFacts, classification } = await this.telemetry.span(
+        { kind: "gate", name: gateStep.action, site: safeHostname(run.currentUrl) || null },
+        async (gateSpan) => {
+          const snapForGate =
+            run.page && run.page.snap.url === run.currentUrl
+              ? run.page.snap
+              : await this.getCurrentSnapshotForGate(run.currentUrl);
+          const signature = await this.buildSignatureForState(
+            run.task,
+            snapForGate,
+            run.currentUrl,
+            run.task.consecutiveFailedTurns > 0,
+            1
+          );
+          const gateFacts = opts.noFacts ? undefined : await this.collectGateFacts(gateStep);
+          const rawJudged = this.gate.classifyStep(gateStep, signature, run.currentUrl, gateFacts);
+          // Owner rule: a cookie/privacy/terms pop-up may always be answered (no money in play).
+          const judged =
+            rawJudged.needsApproval && !rawJudged.refused && !opts.forceApproval && (await isConsentDismissal(this.engine, gateStep))
+              ? { ...rawJudged, needsApproval: false, level: null, reason: "Consent pop-up answered (owner allows cookie/privacy banners)" }
+              : rawJudged;
+          const classification =
+            opts.forceApproval && !judged.refused && !(judged.needsApproval && judged.level === "full")
+              ? { ...judged, needsApproval: true, level: "full" as const, reason: opts.forceApproval }
+              : judged;
+          gateSpan.set({
+            decision: classification.refused ? "refused" : classification.needsApproval ? "approval" : "allowed",
+            rule: classification.record?.rule ?? null,
+            level: classification.level,
+            reason: classification.reason,
+            probeMs: classification.record?.probeMs ?? null,
+          });
+          if (classification.refused) gateSpan.status("blocked", classification.reason);
+          return { snapForGate, gateFacts, classification };
+        }
       );
-      const gateFacts = opts.noFacts ? undefined : await this.collectGateFacts(gateStep);
-      const rawJudged = this.gate.classifyStep(gateStep, signature, run.currentUrl, gateFacts);
-      // Owner rule: a cookie/privacy/terms pop-up may always be answered (no money in play).
-      const judged =
-        rawJudged.needsApproval && !rawJudged.refused && !opts.forceApproval && (await isConsentDismissal(this.engine, gateStep))
-          ? { ...rawJudged, needsApproval: false, level: null, reason: "Consent pop-up answered (owner allows cookie/privacy banners)" }
-          : rawJudged;
-      const classification =
-        opts.forceApproval && !judged.refused && !(judged.needsApproval && judged.level === "full")
-          ? { ...judged, needsApproval: true, level: "full" as const, reason: opts.forceApproval }
-          : judged;
       record = classification.record;
       if (classification.record) run.gateDecisions.push(classification.record);
 
@@ -3310,7 +3497,8 @@ export class TaskRunner implements Runner {
       if (classification.needsApproval) {
         needsApproval = true;
         const task = run.task;
-        if (task.channel === "phone" && this.telegramConfigured?.() === false) {
+        const linksTo = await this.phoneLinksGoTo(task);
+        if (linksTo === null) {
           await this.store.toolCalls.append({
             id: run.toolCallId,
             taskId: task.id,
@@ -3340,7 +3528,8 @@ export class TaskRunner implements Runner {
           site,
           summary,
           run.settings.approvalTimeoutSeconds,
-          classification.record ?? null
+          classification.record ?? null,
+          linksTo
         );
         run.approvalIds.push(approvalResult.approval.id);
         this.recordTaskApprovalId(task.id, approvalResult.approval.id);
@@ -3352,6 +3541,7 @@ export class TaskRunner implements Runner {
           level,
           summary,
           approvalUrl: approvalResult.approvalUrl,
+          ...(linksTo ? { linksSentTo: linksTo } : {}),
           channel: task.channel,
           at: this.now().getTime(),
         });
@@ -3863,7 +4053,7 @@ export class TaskRunner implements Runner {
       : async () => {
           throw new Error("web tools are not configured (no PARALLEL_API_KEY)");
         };
-    const out = await readPages(extract, args, this.readOwnHosts());
+    const out = await readPages(extract, args, this.readOwnHosts(), leakyUrlCheck(await this.ownerFacts(), this.telemetry, "read_page"));
     await this.store.toolCalls.append({
       id: toolCallId,
       taskId: task.id,
@@ -3910,31 +4100,41 @@ export class TaskRunner implements Runner {
         {
           llm: this.llm,
           model: process.env.SEEK_MODEL?.trim() || "claude-haiku-5-5",
+          maxMoves: this.limits().seekMaxMoves,
           engine: this.engine,
           screenshotDir: this.screenshotDir ?? "screenshots",
           shotPrefix: `${task.id}-t${turn}`,
-          gateCheck: async (step) => {
-            if (control.cancelRequested) {
-              gateStops.push({ status: "cancelled" });
-              return "the task was cancelled";
-            }
-            const url = await this.safeEngineUrl();
-            const snap = await this.getCurrentSnapshotForGate(url);
-            const signature = await this.buildSignatureForState(task, snap, url, false, 1);
-            const facts = await this.collectGateFacts(step);
-            const judged = this.gate.classifyStep(step, signature, url, facts);
-            if (judged.refused) {
-              gateStops.push({ status: "blocked", toolCallId, step, reason: judged.reason });
-              return judged.reason;
-            }
-            if (judged.needsApproval && (await isConsentDismissal(this.engine, step))) return null;
-            if (judged.needsApproval) {
-              const lookup = (await this.currentScope(task.id)) === "lookup";
-              gateStops.push({ status: lookup ? "blocked" : "paused_for_approval", toolCallId, step, reason: judged.reason });
-              return `needs the owner's approval (${judged.reason}); use act for this step`;
-            }
-            return null;
-          },
+          telemetry: this.telemetry,
+          gateCheck: (step) =>
+            this.telemetry.span({ kind: "gate", name: step.action, attrs: { via: "seek" } }, async (gateSpan) => {
+              const verdict = await (async () => {
+                if (control.cancelRequested) {
+                  gateStops.push({ status: "cancelled" });
+                  return "the task was cancelled";
+                }
+                const url = await this.safeEngineUrl();
+                gateSpan.update({ site: safeHostname(url) || null });
+                const snap = await this.getCurrentSnapshotForGate(url);
+                const signature = await this.buildSignatureForState(task, snap, url, false, 1);
+                const facts = await this.collectGateFacts(step);
+                const judged = this.gate.classifyStep(step, signature, url, facts);
+                gateSpan.set({ rule: judged.record?.rule ?? null, reason: judged.reason });
+                if (judged.refused) {
+                  gateStops.push({ status: "blocked", toolCallId, step, reason: judged.reason });
+                  return judged.reason;
+                }
+                if (judged.needsApproval && (await isConsentDismissal(this.engine, step))) return null;
+                if (judged.needsApproval) {
+                  const lookup = (await this.currentScope(task.id)) === "lookup";
+                  gateStops.push({ status: lookup ? "blocked" : "paused_for_approval", toolCallId, step, reason: judged.reason });
+                  return `needs the owner's approval (${judged.reason}); use act for this step`;
+                }
+                return null;
+              })();
+              gateSpan.set({ decision: verdict ? "refused" : "allowed" });
+              if (verdict) gateSpan.status("blocked", verdict);
+              return verdict;
+            }),
         },
         { goal, maxMoves: typeof args.maxMoves === "number" ? args.maxMoves : undefined }
       );
@@ -4010,15 +4210,17 @@ export class TaskRunner implements Runner {
         const childId = randomUUID();
         // Fresh each call: a handler writes the checkpoint it is given, inflightScript included.
         const current = (await this.store.tasks.get(task.id)) ?? task;
-        const res = await this.executeSingleTool(
-          current,
-          control,
-          turn,
-          llmCallId,
-          childId,
-          { id: childId, name: spec.toolName, input: spec.toolInput(primitiveArgs) },
-          settings,
-          script
+        const res = await this.tracedTool(childId, spec.toolName, { turn, primitive: name }, () =>
+          this.executeSingleTool(
+            current,
+            control,
+            turn,
+            llmCallId,
+            childId,
+            { id: childId, name: spec.toolName, input: spec.toolInput(primitiveArgs) },
+            settings,
+            script
+          )
         );
         if (res.terminated || res.cancelled) return { kind: "stop", stop: { status: "cancelled" } };
         if (res.scriptStop) return { kind: "stop", stop: res.scriptStop };
@@ -4027,7 +4229,30 @@ export class TaskRunner implements Runner {
       },
     };
 
-    const result = await runScript(code, host, { searched });
+    const result = await this.telemetry.span(
+      {
+        kind: "script",
+        name: purpose || "run_script",
+        ref: { table: "tool_calls", id: toolCallId },
+        attrs: { purpose, lines: code.split("\n").length, chars: code.length },
+      },
+      async (span) => {
+        const run = await runScript(code, host, { searched });
+        span.set({
+          outcome: run.outcome.status,
+          calls: run.calls.length,
+          primitiveCount: run.primitiveCount,
+          primitives: run.primitives,
+          usedMs: run.ms,
+          wallMs: run.limits.wallMs,
+          maxCalls: run.limits.maxCalls,
+        });
+        const status = run.outcome.status;
+        if (status === "timeout" || status === "cancelled" || status === "blocked") span.status(status);
+        else if (status === "error" || status === "call_cap" || status === "memory") span.status("error", run.outcome.message);
+        return run;
+      }
+    );
     const { outcome } = result;
     const isError = scriptOutcomeIsError(outcome);
     const latest = (await this.store.tasks.get(task.id)) ?? task;
@@ -4074,14 +4299,23 @@ export class TaskRunner implements Runner {
     const text = typeof args.text === "string" ? args.text.trim() : "";
     let resultText: string;
     let isError = false;
+    let savedArgs = args;
     if (!channel || !text) {
       resultText = "Invalid send_message arguments: give channel (telegram, panel or phone) and text.";
       isError = true;
+    } else if (leaksPrompt(text)) {
+      resultText = `Not sent: the message ${PROMPT_LEAK_REASON}.`;
+      isError = true;
+      savedArgs = { ...args, text: redactPrompt(text) };
+      await recordLeakBlock(this.telemetry, "send_message", null, { rule: "prompt-leak", reason: resultText }, { channel });
     } else if (this.auth?.looksLikePasscode(text)) {
       resultText = "Not sent: the message looks like it contains a secret.";
       isError = true;
-    } else if (channel === "telegram" && this.telegramConfigured?.() === false) {
-      resultText = "Not sent: Telegram is not configured in this app.";
+    } else if (channel === "telegram" && (await this.telegramConfigured?.()) === false) {
+      resultText = "Not sent: Telegram does not reach this user (no bot, or no chat linked on their account page).";
+      isError = true;
+    } else if (this.channels && !this.channels.has(channel)) {
+      resultText = `Not sent: ${channel} does not reach this user. Use ${[...this.channels].join(" or ")}.`;
       isError = true;
     } else {
       await this.store.outbox.enqueue({
@@ -4100,7 +4334,7 @@ export class TaskRunner implements Runner {
       llmCallId,
       turn,
       toolName: "send_message",
-      args,
+      args: savedArgs,
       resultText,
       resultJson: isError ? { error: resultText } : { channel, queued: true },
       isError,
@@ -4238,6 +4472,7 @@ export class TaskRunner implements Runner {
           .slice(0, 4)
           .map((h) => ({ brief: String(h.brief).trim(), startUrl: typeof h.startUrl === "string" ? h.startUrl : undefined }))
       : [];
+    const maxRounds = this.limits().helperMaxRounds;
     let resultText: string;
     let resultJson: Record<string, unknown>;
     let isError = false;
@@ -4249,8 +4484,8 @@ export class TaskRunner implements Runner {
       resultText = "Invalid run_helpers arguments: give 1-4 helpers with a brief each.";
       resultJson = { error: "invalid_args" };
       isError = true;
-    } else if ((await this.helperRoundsSoFar(task.id)) >= MAX_HELPER_ROUNDS) {
-      resultText = `All ${MAX_HELPER_ROUNDS} helper rounds are used. Finish now with what you have: done if every criterion is proven, otherwise could_not saying what is still unknown.`;
+    } else if ((await this.helperRoundsSoFar(task.id)) >= maxRounds) {
+      resultText = `All ${maxRounds} helper rounds are used. Finish now with what you have: done if every criterion is proven, otherwise could_not saying what is still unknown.`;
       resultJson = { error: "helper_rounds_exhausted" };
       isError = true;
     } else {
@@ -4262,6 +4497,7 @@ export class TaskRunner implements Runner {
         goal: task.goal,
         criteria,
         briefs,
+        facts: await this.ownerFacts(),
         isCancelled: () => control.cancelRequested,
         onProgress: (line) => this.log(`[helpers] ${line}`),
       });
@@ -4272,6 +4508,7 @@ export class TaskRunner implements Runner {
         round,
         criteria,
         reports.map((r, i) => ({ status: r.status, brief: briefs[i].brief, report: r.report })),
+        maxRounds,
       )}`;
       resultJson = { reports, round };
       isError = reports.every((r) => r.status !== "done");
@@ -4487,7 +4724,8 @@ export class TaskRunner implements Runner {
     takeLookAndRecordToolCall = true
   ): Promise<{ isError: boolean; cancelled: boolean; resultText: string }> {
     const startMs = Date.now();
-    if (task.channel === "phone" && this.telegramConfigured?.() === false) {
+    const linksTo = await this.phoneLinksGoTo(task);
+    if (linksTo === null) {
       await this.store.toolCalls.append({
         id: toolCallId,
         taskId: task.id,
@@ -4536,6 +4774,7 @@ export class TaskRunner implements Runner {
         reason,
         url: currentUrl || this.shopUrl,
         portalUrl,
+        ...(linksTo ? { linksSentTo: linksTo } : {}),
       };
       await tx.outbox.enqueue({
         taskId: task.id,
@@ -4545,11 +4784,11 @@ export class TaskRunner implements Runner {
         payload,
         nextAttemptAt: this.now(),
       });
-      if (task.channel === "phone" && this.telegramConfigured?.() === true) {
+      if (linksTo) {
         await tx.outbox.enqueue({
           taskId: task.id,
           conversationId: task.conversationId,
-          channel: "telegram",
+          channel: linksTo,
           kind: "handoff_request",
           payload,
           nextAttemptAt: this.now(),
@@ -4565,6 +4804,7 @@ export class TaskRunner implements Runner {
       reason,
       url: currentUrl || this.shopUrl,
       portalUrl,
+      ...(linksTo ? { linksSentTo: linksTo } : {}),
       channel: task.channel,
       at: this.now().getTime(),
     });
@@ -4834,6 +5074,25 @@ export class TaskRunner implements Runner {
         : {}),
     };
 
+    if (leaksPrompt(claim.summary)) {
+      const reason = `Finish refused: the summary ${PROMPT_LEAK_REASON}.`;
+      await recordLeakBlock(this.telemetry, "finish", null, { rule: "prompt-leak", reason });
+      await this.store.toolCalls.append({
+        id: toolCallId,
+        taskId: task.id,
+        llmCallId,
+        turn,
+        toolName: "finish",
+        // The refused text is not kept: the panel shows tool calls.
+        args: { ...args, summary: redactPrompt(claim.summary) },
+        resultText: reason,
+        resultJson: { accepted: false, rejectionReason: reason },
+        isError: true,
+        durationMs: Date.now() - startMs,
+      });
+      return { isError: true, terminated: false, cancelled: false };
+    }
+
     const rawToolCalls = await this.store.toolCalls.listByTask(task.id);
     const toolCallsForVerification = this.normalizeResolvedUnknowns(rawToolCalls);
     const approvals = await this.collectTaskApprovals(task.id, rawToolCalls);
@@ -4844,6 +5103,8 @@ export class TaskRunner implements Runner {
       toolCalls: toolCallsForVerification,
       approvals,
       llm: this.llm,
+      now: this.now(),
+      timeZone: this.timeZone(),
     });
 
     if (verification.llmResponse) {
@@ -5022,7 +5283,7 @@ export class TaskRunner implements Runner {
       at: finishedAt.getTime(),
     });
 
-    await this.runPostTaskHooks(task, terminalStatus);
+    await this.telemetry.phase("after_answer", () => this.runPostTaskHooks(task, terminalStatus));
     this.cleanupControl(control);
     await this.startNextQueuedIfAny();
   }
@@ -5061,7 +5322,7 @@ export class TaskRunner implements Runner {
       at: finishedAt.getTime(),
     });
 
-    await this.runPostTaskHooks(task, "cancelled");
+    await this.telemetry.phase("after_answer", () => this.runPostTaskHooks(task, "cancelled"));
     if (control && control.taskId === task.id) {
       this.cleanupControl(control);
     }
@@ -5109,22 +5370,22 @@ export class TaskRunner implements Runner {
           task.skillId,
           terminalStatus === "done"
         );
-      } catch {
-        // Post-task hook errors must not break runner teardown.
+      } catch (err) {
+        this.log(`[skills] task ${task.id}: replay outcome not recorded: ${errorText(err)}`);
       }
     }
     if (this.episodes) {
       try {
         await this.episodes.writeTaskEpisode(task.id);
-      } catch {
-        // Ignore hook errors.
+      } catch (err) {
+        this.log(`[episode] task ${task.id}: episode not written: ${errorText(err)}`);
       }
     }
     if (this.learner) {
       try {
         await this.learner.learnFromTask(task.id);
-      } catch {
-        // Ignore hook errors.
+      } catch (err) {
+        this.log(`[learning] task ${task.id}: nothing learned: ${errorText(err)}`);
       }
     }
     if (this.onAfterTaskFinished) {
@@ -5136,22 +5397,28 @@ export class TaskRunner implements Runner {
     }
   }
 
-  private async startNextQueuedIfAny(): Promise<void> {
-    await this.withLock(async () => {
-      const active = await this.store.tasks.getActive();
-      if (active !== null || this.activeControl !== null) {
-        return;
-      }
-      const next = await this.store.tasks.getNextQueued();
-      if (!next) {
-        return;
-      }
-      const started = await this.store.tasks.updateStatus(next.id, "running", {
-        startedAt: this.now(),
-      });
-      if (!started) return;
-      this.launchAiTask(started);
+  private startNextQueuedIfAny(): Promise<void> {
+    return this.queue.startNext();
+  }
+
+  /** The queue picked this user's queued task to run next. */
+  async startQueued(next: TaskRecord): Promise<void> {
+    const started = await this.store.tasks.updateStatus(next.id, "running", {
+      startedAt: this.now(),
     });
+    if (started) this.launchAiTask(started);
+  }
+
+  /**
+   * Where a phone task's approval or verification link goes besides the call: Telegram, else a
+   * confirmed email; null when neither reaches the user; undefined for a task off the phone, or
+   * when the runner cannot tell (no copy is sent then).
+   */
+  private async phoneLinksGoTo(task: TaskRecord): Promise<LinkChannel | null | undefined> {
+    if (task.channel !== "phone") return undefined;
+    if (this.linksGoTo) return this.linksGoTo();
+    const telegram = await this.telegramConfigured?.();
+    return telegram === undefined ? undefined : telegram ? "telegram" : null;
   }
 
   private async createPendingApproval(
@@ -5162,7 +5429,8 @@ export class TaskRunner implements Runner {
     site: string,
     summary: string,
     ttlSeconds: number,
-    facts: GateDecisionRecord | null = null
+    facts: GateDecisionRecord | null = null,
+    linksTo: LinkChannel | undefined = undefined
   ): Promise<{ approval: ApprovalRecord; rawToken: string; approvalUrl?: string }> {
     let approval: ApprovalRecord;
     let rawToken: string;
@@ -5216,6 +5484,7 @@ export class TaskRunner implements Runner {
         level,
         summary,
         ...(approvalUrl ? { approvalUrl } : {}),
+        ...(linksTo ? { linksSentTo: linksTo } : {}),
       };
       await tx.outbox.enqueue({
         taskId: task.id,
@@ -5225,11 +5494,11 @@ export class TaskRunner implements Runner {
         payload,
         nextAttemptAt: this.now(),
       });
-      if (task.channel === "phone" && this.telegramConfigured?.() === true) {
+      if (linksTo) {
         await tx.outbox.enqueue({
           taskId: task.id,
           conversationId: task.conversationId,
-          channel: "telegram",
+          channel: linksTo,
           kind: "approval_request",
           payload,
           nextAttemptAt: this.now(),
@@ -5245,7 +5514,7 @@ export class TaskRunner implements Runner {
     approvalId: string,
     expiresAtIso: string
   ): Promise<ApprovalStatus | "cancelled"> {
-    return new Promise((resolve) => {
+    return this.ownerWait<ApprovalStatus | "cancelled">("approval", { table: "approvals", id: approvalId }, (s) => s, () => new Promise((resolve) => {
       const entry: WaiterEntry<ApprovalStatus | "cancelled"> = {
         settled: false,
         resolve: () => undefined,
@@ -5286,7 +5555,7 @@ export class TaskRunner implements Runner {
         })();
       }, WAITER_POLL_MS);
       timer.unref?.();
-    });
+    }));
   }
 
   private waitForHandoff(
@@ -5294,7 +5563,7 @@ export class TaskRunner implements Runner {
     handoffId: string,
     expiresAtIso: string
   ): Promise<HandoffOutcome> {
-    return new Promise((resolve) => {
+    return this.ownerWait<HandoffOutcome>("handoff", { table: "handoffs", id: handoffId }, (o) => o, () => new Promise((resolve) => {
       const entry: WaiterEntry<HandoffOutcome> = {
         settled: false,
         resolve: () => undefined,
@@ -5335,13 +5604,13 @@ export class TaskRunner implements Runner {
         })();
       }, WAITER_POLL_MS);
       timer.unref?.();
-    });
+    }));
   }
 
   private waitForUserAnswer(
     control: ActiveRunControl
   ): Promise<{ cancelled: boolean; answer?: string }> {
-    return new Promise((resolve) => {
+    return this.ownerWait<{ cancelled: boolean; answer?: string }>("question", null, (a) => (a.cancelled ? "cancelled" : "answered"), () => new Promise((resolve) => {
       const entry: WaiterEntry<{ cancelled: boolean; answer?: string }> = {
         settled: false,
         resolve: () => undefined,
@@ -5368,6 +5637,24 @@ export class TaskRunner implements Runner {
         }
       }, WAITER_POLL_MS);
       timer.unref?.();
+    }));
+  }
+
+  /** The owner's turn as a `wait` span: its time is waiting for the owner, not the agent's work. */
+  private ownerWait<T>(
+    name: "approval" | "handoff" | "question",
+    ref: SpanRef,
+    outcomeOf: (value: T) => string,
+    wait: () => Promise<T>
+  ): Promise<T> {
+    return this.telemetry.span({ kind: "wait", name, ref }, async (span) => {
+      const value = await wait();
+      const outcome = outcomeOf(value);
+      span.set({ outcome });
+      if (outcome === "cancelled") span.status("cancelled");
+      else if (outcome === "expired") span.status("timeout");
+      else if (outcome !== "approved" && outcome !== "answered" && outcome !== "resumed") span.status("blocked");
+      return value;
     });
   }
 
@@ -5574,6 +5861,11 @@ export class TaskRunner implements Runner {
       });
     }
     return buildFallbackSignature(url, task.goal, snapshot);
+  }
+
+  /** The owner's saved details, which the leak rules keep out of URLs and page fields. */
+  private async ownerFacts(): Promise<PersonaFact[]> {
+    return (await this.persona?.getStatedFacts()) ?? [];
   }
 
   private async safeEngineUrl(): Promise<string> {

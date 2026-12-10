@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import type { AuditEntry } from "../model/accounts";
 import type { Store } from "../model/store/Store";
 import type { HandoffRecord, HandoffStatus, Snapshot } from "../model/types";
 
@@ -75,7 +76,8 @@ function sha256Hex(raw: string): string {
 export class HandoffManager {
   constructor(
     private readonly store: Store,
-    private readonly defaultTtlSeconds: number = 600
+    private readonly defaultTtlSeconds: number = 600,
+    private readonly audit: (entry: AuditEntry) => Promise<void> = async () => undefined
   ) {}
 
   async create(
@@ -130,7 +132,9 @@ export class HandoffManager {
     if (!verified) {
       return null;
     }
-    return this.store.handoffs.resolve(verified.id, outcome);
+    const resolved = await this.store.handoffs.resolve(verified.id, outcome);
+    await this.audit({ action: `handoff.${outcome}`, outcome: resolved ? "ok" : "fail", target: verified.id }).catch(() => undefined);
+    return resolved;
   }
 
   async getPendingForTask(taskId: string): Promise<HandoffRecord | null> {

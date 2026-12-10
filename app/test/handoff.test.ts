@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
 import type { Router } from "express";
 import { describe, expect, it, vi } from "vitest";
+import type { AuditEntry } from "../src/model/accounts";
 import type { Snapshot } from "../src/model/types";
 import { detectVerificationGate, HandoffManager } from "../src/runner/handoff";
 import { createPortalRouter } from "../src/runner/portal/router";
@@ -236,6 +237,16 @@ describe("HandoffManager (§6 & §7)", () => {
     expect((await manager2.getPendingForTask("task-ho-1"))?.id).toBe(handoff.id);
   });
 
+  it("writes the hand-off outcome to the audit log once, and only for a valid token", async () => {
+    const entries: AuditEntry[] = [];
+    const manager = new HandoffManager(new FakeStore(), 600, async (e) => void entries.push(e));
+    const { handoff, rawToken } = await manager.create({ taskId: "task-ho-a", reason: "2FA", url: "https://shop.example.com/2fa" });
+    await manager.resolveByToken("wrong-token", "resumed");
+    await manager.resolveByToken(rawToken, "resumed");
+    await manager.resolveByToken(rawToken, "cancelled");
+    expect(entries.map((e) => [e.action, e.outcome, e.target])).toEqual([["handoff.resumed", "ok", handoff.id]]);
+  });
+
   it("rejects invalid or expired tokens and resolves pending -> resumed/cancelled once", async () => {
     const store = new FakeStore();
     const manager = new HandoffManager(store);
@@ -298,7 +309,7 @@ describe("createPortalRouter (§6)", () => {
         "/signin": { title: "Sign In", elements: [] },
       },
     });
-    const router = createPortalRouter({ handoffs, engine });
+    const router = createPortalRouter({ forToken: async () => ({ handoffs, engine }) });
 
     const { handoff, rawToken } = await handoffs.create({
       taskId: "task-portal-1",

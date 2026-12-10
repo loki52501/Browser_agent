@@ -32,6 +32,11 @@ export interface AnthropicLlmOptions {
   apiKey: string;
   model: string;
   client?: AnthropicClientLike;
+  /** Another Anthropic-protocol endpoint (host root, e.g. https://api.anthropic.com). */
+  baseUrl?: string;
+  headers?: Record<string, string>;
+  timeoutMs?: number;
+  maxRetries?: number;
 }
 
 function ephemeralCacheControl(): Anthropic.CacheControlEphemeral {
@@ -182,7 +187,15 @@ export class AnthropicLlm implements LlmAdapter {
   constructor(opts: AnthropicLlmOptions) {
     // A hung connection gives up after 2 minutes and is retried (up to 4 times with backoff),
     // so a brief API or network stall does not fail the whole task.
-    this.client = opts.client ?? new Anthropic({ apiKey: opts.apiKey, timeout: 120_000, maxRetries: 4 });
+    this.client =
+      opts.client ??
+      new Anthropic({
+        apiKey: opts.apiKey,
+        timeout: opts.timeoutMs ?? 120_000,
+        maxRetries: opts.maxRetries ?? 4,
+        ...(opts.baseUrl ? { baseURL: opts.baseUrl } : {}),
+        ...(opts.headers ? { defaultHeaders: opts.headers } : {}),
+      });
     this.model = opts.model;
   }
 
@@ -266,6 +279,7 @@ export class AnthropicLlm implements LlmAdapter {
 
     return {
       data,
+      stopReason: response.stop_reason ?? "end_turn",
       usage: toUsage(response.usage),
       durationMs,
       model: response.model ?? model,

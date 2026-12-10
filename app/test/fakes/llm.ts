@@ -147,6 +147,7 @@ export class FakeLlm implements LlmAdapter {
     }
     return {
       data: structuredClone(next.data) as T,
+      ...(next.stopReason ? { stopReason: next.stopReason } : {}),
       usage: next.usage ? { ...next.usage } : { ...DEFAULT_USAGE },
       durationMs: next.durationMs ?? 5,
       model: next.model ?? "claude-haiku-4-5",

@@ -1,8 +1,11 @@
+import type { UserId } from "../model/accounts";
 import type { Store } from "../model/store/Store";
-import type { ApprovalLevel, Channel, OutboxRecord } from "../model/types";
+import type { ApprovalLevel, Channel, LinkChannel, OutboxRecord } from "../model/types";
+import { NOOP_TELEMETRY, type Telemetry } from "../monitor/Telemetry";
 
-/** Optional metadata attached to an outbound channel text delivery. */
+/** An outbound text delivery: the user it is for, and optional metadata. */
 export interface OutboxSendOptions {
+  userId: UserId;
   taskId?: string;
   conversationId?: string;
   kind?: string;
@@ -11,24 +14,31 @@ export interface OutboxSendOptions {
 
 /** Payload for delivering an approval prompt through an outbox sender. */
 export interface OutboxApprovalPrompt {
+  userId: UserId;
   approvalId: string;
   taskId: string;
   level: ApprovalLevel;
   summary: string;
   approvalUrl?: string;
+  linksSentTo?: LinkChannel;
 }
 
 /** Payload for delivering a human handoff portal link through an outbox sender. */
 export interface OutboxHandoffPrompt {
+  userId: UserId;
   handoffId: string;
   taskId: string;
   reason: string;
   portalUrl: string;
+  linksSentTo?: LinkChannel;
 }
 
 /** Payload for placing an outbound callback phone call. */
 export interface OutboxCallRequest {
+  userId: UserId;
   text: string;
+  /** On a call-back that brings an answer: the request and the answer, heard in full first. */
+  callback?: { goal: string; answer: string };
   taskId?: string;
   conversationId?: string;
 }
@@ -47,7 +57,7 @@ export interface OutboxCallResult {
 export interface OutboxSender {
   readonly channel: Channel;
   isConfigured(): boolean;
-  sendText(text: string, opts?: OutboxSendOptions): Promise<void>;
+  sendText(text: string, opts: OutboxSendOptions): Promise<void>;
   sendApprovalRequest?(prompt: OutboxApprovalPrompt): Promise<void>;
   sendHandoffRequest?(prompt: OutboxHandoffPrompt): Promise<void>;
   placeOutboundCall?(req: OutboxCallRequest): Promise<OutboxCallResult>;
@@ -55,13 +65,22 @@ export interface OutboxSender {
 
 /** Configuration options for `OutboxWorker`. */
 export interface OutboxWorkerOptions {
+  /** Claims every user's pending rows. */
   store: Store;
+  /**
+   * The channels that reach a row's user, and that user's store for retries. Each sender
+   * addresses the row's user (their linked chat, their verified phone, their live call).
+   * Default: every channel, and `store`.
+   */
+  userOf?: (userId: UserId) => { channels: ReadonlySet<Channel> | "all"; store: Store } | Promise<{ channels: ReadonlySet<Channel> | "all"; store: Store }>;
   batchSize?: number;
   pollIntervalMs?: number;
   baseBackoffMs?: number;
   maxBackoffMs?: number;
   now?: () => Date;
   onError?: (err: unknown, row?: OutboxRecord) => void;
+  /** Each delivery attempt is a `channel.out` span in its task's trace. */
+  telemetry?: Telemetry;
 }
 
 const DEFAULT_BATCH_SIZE = 20;
@@ -79,6 +98,11 @@ function stringField(
 ): string | undefined {
   const val = payload[key];
   return typeof val === "string" && val.length > 0 ? val : undefined;
+}
+
+function linkChannelField(payload: Record<string, unknown>): LinkChannel | undefined {
+  const val = payload.linksSentTo;
+  return val === "telegram" || val === "email" ? val : undefined;
 }
 
 function extractText(payload: Record<string, unknown>): string {
@@ -119,7 +143,9 @@ export class OutboxWorker {
   private readonly maxBackoffMs: number;
   private readonly clock: () => Date;
   private readonly onError?: (err: unknown, row?: OutboxRecord) => void;
+  private readonly telemetry: Telemetry;
   private readonly senders = new Map<Channel, OutboxSender>();
+  private readonly userOf: NonNullable<OutboxWorkerOptions["userOf"]>;
 
   private running = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
@@ -133,6 +159,8 @@ export class OutboxWorker {
     this.maxBackoffMs = opts.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
     this.clock = opts.now ?? (() => new Date());
     this.onError = opts.onError;
+    this.telemetry = opts.telemetry ?? NOOP_TELEMETRY;
+    this.userOf = opts.userOf ?? (() => ({ channels: "all", store: this.store }));
   }
 
   /** Registers or replaces the outbound sender for a channel. */
@@ -211,21 +239,39 @@ export class OutboxWorker {
     }
   }
 
-  private async dispatchRow(row: OutboxRecord, now: Date): Promise<boolean> {
-    try {
-      const sender = this.senders.get(row.channel);
-      if (!sender || !sender.isConfigured()) {
-        throw new Error(`No configured sender for channel "${row.channel}"`);
-      }
+  private dispatchRow(row: OutboxRecord, now: Date): Promise<boolean> {
+    // The answer itself carries the task's final status; a row with no task is its own trace.
+    const attrs = {
+      channel: row.channel,
+      kind: row.kind,
+      attempt: row.attempts + 1,
+      queueMs: Math.max(0, now.getTime() - Date.parse(row.createdAt)),
+      final: typeof row.payload.status === "string",
+    };
+    return this.telemetry.forUser(row.userId).span(
+      { kind: "channel.out", name: row.channel, traceId: row.taskId ?? row.id, agent: "system", ref: { table: "outbox", id: row.id }, attrs },
+      async (span) => {
+        try {
+          const sender = this.senders.get(row.channel);
+          if (!sender || !sender.isConfigured()) {
+            throw new Error(`No configured sender for channel "${row.channel}"`);
+          }
+          const { channels } = await this.userOf(row.userId);
+          if (channels !== "all" && !channels.has(row.channel)) {
+            throw new Error(`Channel "${row.channel}" is not one of this user's channels`);
+          }
 
-      await this.deliverToSender(row, sender);
-      await this.store.outbox.markSent(row.id, now);
-      return true;
-    } catch (err) {
-      this.onError?.(err, row);
-      await this.handleFailure(row, now, formatError(err));
-      return false;
-    }
+          await this.deliverToSender(row, sender);
+          await this.store.outbox.markSent(row.id, now);
+          return true;
+        } catch (err) {
+          span.status("error", formatError(err));
+          this.onError?.(err, row);
+          await this.handleFailure(row, now, formatError(err));
+          return false;
+        }
+      }
+    );
   }
 
   private async deliverToSender(
@@ -240,6 +286,7 @@ export class OutboxWorker {
         const text = extractText(payload);
         const metadata = isRecord(payload.metadata) ? payload.metadata : payload;
         await sender.sendText(text, {
+          userId: row.userId,
           taskId: row.taskId ?? undefined,
           conversationId: row.conversationId ?? undefined,
           kind: row.kind,
@@ -250,11 +297,13 @@ export class OutboxWorker {
 
       case "approval_request": {
         const prompt: OutboxApprovalPrompt = {
+          userId: row.userId,
           approvalId: stringField(payload, "approvalId") ?? "",
           taskId: stringField(payload, "taskId") ?? row.taskId ?? "",
           level: payload.level === "full" ? "full" : "one_tap",
           summary: stringField(payload, "summary") ?? extractText(payload),
           approvalUrl: stringField(payload, "approvalUrl"),
+          linksSentTo: linkChannelField(payload),
         };
         if (sender.sendApprovalRequest) {
           await sender.sendApprovalRequest(prompt);
@@ -262,6 +311,7 @@ export class OutboxWorker {
         }
         const suffix = prompt.approvalUrl ? `\n${prompt.approvalUrl}` : "";
         await sender.sendText(`${prompt.summary}${suffix}`, {
+          userId: row.userId,
           taskId: row.taskId ?? undefined,
           conversationId: row.conversationId ?? undefined,
           kind: row.kind,
@@ -271,10 +321,12 @@ export class OutboxWorker {
 
       case "handoff_request": {
         const prompt: OutboxHandoffPrompt = {
+          userId: row.userId,
           handoffId: stringField(payload, "handoffId") ?? "",
           taskId: stringField(payload, "taskId") ?? row.taskId ?? "",
           reason: stringField(payload, "reason") ?? extractText(payload),
           portalUrl: stringField(payload, "portalUrl") ?? "",
+          linksSentTo: linkChannelField(payload),
         };
         if (sender.sendHandoffRequest) {
           await sender.sendHandoffRequest(prompt);
@@ -282,6 +334,7 @@ export class OutboxWorker {
         }
         const suffix = prompt.portalUrl ? `\n${prompt.portalUrl}` : "";
         await sender.sendText(`${prompt.reason}${suffix}`, {
+          userId: row.userId,
           taskId: row.taskId ?? undefined,
           conversationId: row.conversationId ?? undefined,
           kind: row.kind,
@@ -296,8 +349,11 @@ export class OutboxWorker {
           );
         }
         const text = extractText(payload);
+        const goal = stringField(payload, "goal");
         const res = await sender.placeOutboundCall({
+          userId: row.userId,
           text,
+          ...(goal ? { callback: { goal, answer: text } } : {}),
           taskId: row.taskId ?? undefined,
           conversationId: row.conversationId ?? undefined,
         });
@@ -325,7 +381,8 @@ export class OutboxWorker {
     );
     const nextAttemptAt = new Date(now.getTime() + backoffMs);
 
-    await this.store.transaction(async (tx) => {
+    const { store } = await this.userOf(row.userId);
+    await store.transaction(async (tx) => {
       await tx.outbox.markRetryOrFailed(
         row.id,
         nextAttemptAt,

@@ -1,3 +1,4 @@
+export { anyCaller, singleChat } from "./channels";
 export { FakeAuth, type FakeAuthOptions } from "./auth";
 export {
   FakeEngine,
@@ -12,5 +13,5 @@ export {
   type ScriptedJsonResponse,
 } from "./llm";
 export { FakeMail, type SentMailRecord } from "./mail";
-export { FakeStore, type FakeStoreState } from "./store";
+export { FAKE_USER_ID, FakeStore, type FakeStoreState } from "./store";
 export { FakeWebTools, type FakeWebToolsOptions } from "./web";

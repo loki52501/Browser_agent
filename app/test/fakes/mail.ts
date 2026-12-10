@@ -1,4 +1,4 @@
-import type { MailAdapter } from "../../src/adapters/mail/Mail";
+import type { MailAdapter, MailMessage } from "../../src/adapters/mail/Mail";
 
 /** Recorded outbound verification email entry. */
 export interface SentMailRecord {
@@ -7,9 +7,10 @@ export interface SentMailRecord {
   summary: string;
 }
 
-/** In-memory `MailAdapter` recording sent verification codes. */
+/** In-memory `MailAdapter` recording sent verification codes and other messages. */
 export class FakeMail implements MailAdapter {
   public readonly sent: SentMailRecord[] = [];
+  public readonly messages: MailMessage[] = [];
   private configured: boolean;
   private nextError: Error | null = null;
 
@@ -29,7 +30,17 @@ export class FakeMail implements MailAdapter {
     return this.configured;
   }
 
+  async send(message: MailMessage): Promise<void> {
+    this.check();
+    this.messages.push(message);
+  }
+
   async sendCode(to: string, code: string, summary: string): Promise<void> {
+    this.check();
+    this.sent.push({ to, code, summary });
+  }
+
+  private check(): void {
     if (!this.configured) {
       throw new Error("FakeMail: mail adapter is not configured");
     }
@@ -38,6 +49,5 @@ export class FakeMail implements MailAdapter {
       this.nextError = null;
       throw err;
     }
-    this.sent.push({ to, code, summary });
   }
 }

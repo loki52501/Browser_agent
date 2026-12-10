@@ -10,12 +10,13 @@ import type {
 import { verifyTaskCompletion } from "../src/runner/completion";
 import { OutboxWorker, type OutboxSender } from "../src/runner/outbox";
 import { FakeLlm } from "./fakes/llm";
-import { FakeStore } from "./fakes/store";
+import { FAKE_USER_ID, FakeStore } from "./fakes/store";
 
 function makeTask(overrides: Partial<TaskRecord> = {}): TaskRecord {
   const now = "2026-12-01T10:00:00.000Z";
   return {
     id: "task-1",
+    userId: FAKE_USER_ID,
     conversationId: "conv-1",
     channel: "telegram",
     mode: "ai",
@@ -83,11 +84,15 @@ function makeApproval(overrides: Partial<ApprovalRecord> = {}): ApprovalRecord {
 }
 
 describe("verifyTaskCompletion (§6 two-stage completion verifier)", () => {
-  it("rejects when checkpoint criteria are missing without calling LLM", async () => {
-    const llm = new FakeLlm();
+  it("with no criteria noted, checks the claim against the owner's goal instead of refusing it", async () => {
+    const llm = new FakeLlm().queueJsonData<CompletionVerdict>({
+      verdict: "met",
+      reason: "The product page shows $129.00.",
+    });
     const task = makeTask({
+      goal: "Find the price of the Grade-A bat",
       checkpoint: {
-        goal: "Find price",
+        goal: "Find the price of the Grade-A bat",
         criteria: [],
         checked: [],
         next: "",
@@ -98,28 +103,40 @@ describe("verifyTaskCompletion (§6 two-stage completion verifier)", () => {
     const claim: FinishClaim = {
       status: "done",
       summary: "Price is $129.00",
-      evidence: [
-        {
-          criterion: "Price",
-          toolCallId: "tc-look-1",
-          quote: "Price: $129.00",
-        },
-      ],
+      evidence: [{ criterion: "Price", toolCallId: "tc-look-1", quote: "Price: $129.00" }],
     };
 
-    const result = await verifyTaskCompletion({
-      task,
-      claim,
-      toolCalls: [makeToolCall()],
-      approvals: [],
-      llm,
+    const result = await verifyTaskCompletion({ task, claim, toolCalls: [makeToolCall()], approvals: [], llm });
+
+    expect(result).toMatchObject({ accepted: true, terminalStatus: "done" });
+    expect(llm.jsonRequests).toHaveLength(1);
+    const payload = JSON.parse(llm.jsonRequests[0].prompt.slice(llm.jsonRequests[0].prompt.indexOf("{")));
+    expect(payload.criteria).toEqual(["Fully answer the owner's request: Find the price of the Grade-A bat"]);
+  });
+
+  it("with no criteria noted, still refuses an order goal that has no used approval", async () => {
+    const llm = new FakeLlm();
+    const task = makeTask({
+      goal: "Order one Grade-A cricket bat",
+      checkpoint: {
+        goal: "Order one Grade-A cricket bat",
+        criteria: [],
+        checked: [],
+        next: "",
+        inflightStep: null,
+        finishRejections: 0,
+      },
     });
+    const claim: FinishClaim = {
+      status: "done",
+      summary: "Order placed.",
+      evidence: [{ criterion: "Order", toolCallId: "tc-look-1", quote: "Price: $129.00" }],
+    };
+
+    const result = await verifyTaskCompletion({ task, claim, toolCalls: [makeToolCall()], approvals: [], llm });
 
     expect(result.accepted).toBe(false);
-    if (!result.accepted) {
-      expect(result.rejectionReason).toMatch(/criteria/i);
-      expect(result.rejectionReason).toMatch(/note/i);
-    }
+    if (!result.accepted) expect(result.rejectionReason).toMatch(/approval/i);
     expect(llm.jsonRequests).toHaveLength(0);
   });
 
@@ -629,6 +646,79 @@ describe("verifyTaskCompletion (§6 two-stage completion verifier)", () => {
     expect(req.prompt).toContain("Find the cheapest Grade-A cricket bat price");
     expect(req.prompt).toContain("Price: $129.00");
     expect(req.prompt).toContain("finalPageView");
+  });
+
+  it("tells the checker which tool and pages each quote came from, and today's date", async () => {
+    const llm = new FakeLlm().queueJsonData<CompletionVerdict>({ verdict: "met", reason: "ok" });
+    const criterion = "Report today's Louvre opening hours from louvre.fr";
+    const louvre = "https://www.louvre.fr/en/visit/hours-admission";
+    const toolCalls = [
+      makeToolCall({
+        id: "tc-read",
+        toolName: "read_page",
+        resultText: `[page 1] read · ${louvre}\nThe museum is closed all day`,
+        resultJson: {
+          reads: [
+            { url: louvre, status: "read", title: "Hours", chars: 30 },
+            { url: "https://app.example/shell", status: "needs_browser", title: null, chars: 0 },
+          ],
+          refused: [],
+        },
+      }),
+      makeToolCall({
+        id: "tc-search",
+        toolName: "web_search",
+        resultText: "Closed Tuesday",
+        resultJson: { urls: [louvre, "https://travel.example/louvre"], results: [] },
+      }),
+      makeToolCall({
+        id: "tc-script",
+        toolName: "run_script",
+        resultText: "Script value: open 9:00 a.m. to 6:00 p.m.",
+        resultJson: { status: "ok", calls: [] },
+      }),
+      makeToolCall({
+        id: "tc-script-read",
+        toolName: "read_page",
+        parentToolCallId: "tc-script",
+        resultText: "9:00 a.m. to 6:00 p.m.",
+        resultJson: { reads: [{ url: "https://www.louvre.fr/en/visit", status: "read", title: "Visit", chars: 22 }] },
+      }),
+      makeToolCall({
+        id: "tc-observe",
+        toolName: "observe",
+        resultText: "Last entry: 1 hour before closing",
+        resultJson: { snapshot: { url: louvre, title: "Hours", elements: [] } },
+      }),
+    ];
+
+    await verifyTaskCompletion({
+      task: makeTask({ scope: "lookup" }),
+      claim: {
+        status: "done",
+        summary: "The Louvre is closed all day today.",
+        evidence: [
+          { criterion, toolCallId: "tc-read", quote: "The museum is closed all day" },
+          { criterion, toolCallId: "tc-search", quote: "Closed Tuesday" },
+          { criterion, toolCallId: "[toolCallId: tc-script]", quote: "open 9:00 a.m. to 6:00 p.m." },
+          { criterion, toolCallId: "tc-observe", quote: "Last entry: 1 hour before closing" },
+        ],
+      },
+      toolCalls,
+      approvals: [],
+      llm,
+      now: new Date("2026-12-08T12:00:00.000Z"),
+    });
+
+    const prompt = llm.jsonRequests[0].prompt;
+    const payload = JSON.parse(prompt.slice(prompt.indexOf("{")));
+    expect(payload.evidence.map((e: { tool: string; urls: string[] }) => [e.tool, e.urls])).toEqual([
+      ["read_page", [louvre]],
+      ["web_search", [louvre, "https://travel.example/louvre"]],
+      ["run_script", ["https://www.louvre.fr/en/visit"]],
+      ["observe", [louvre]],
+    ]);
+    expect(prompt).toMatch(/Tuesday,? 8 December 2026/);
   });
 });
 

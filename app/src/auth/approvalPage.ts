@@ -9,8 +9,11 @@ import type { AuthService } from "./Auth";
 
 /** Dependencies for {@link createApprovalRouter}. */
 export interface ApprovalRouterOptions {
-  auth: AuthService;
-  store: Store;
+  /**
+   * The approval service and store of the user whose task the token belongs to, or null. The
+   * page has no session: the token is the boundary that names the user.
+   */
+  forToken(rawToken: string): Promise<{ auth: AuthService; store: Store } | null>;
   onResolved?: (approval: ApprovalRecord) => void | Promise<void>;
 }
 
@@ -119,7 +122,7 @@ function renderApprovalHtml(approval: ApprovalRecord): string {
  * Requires a valid single-use `rawToken` on every route and sets `Cache-Control: no-store`.
  */
 export function createApprovalRouter(options: ApprovalRouterOptions): Router {
-  const { auth, store, onResolved } = options;
+  const { forToken, onResolved } = options;
   const router = express.Router();
 
   router.use((_req, res, next) => {
@@ -131,17 +134,18 @@ export function createApprovalRouter(options: ApprovalRouterOptions): Router {
 
   async function authenticateRequest(
     req: Request
-  ): Promise<{ rawToken: string; approval: ApprovalRecord } | null> {
+  ): Promise<{ rawToken: string; approval: ApprovalRecord; auth: AuthService; store: Store } | null> {
     const approvalId = String(req.params.id ?? "").trim();
     const rawToken = extractToken(req);
     if (!approvalId || !rawToken) {
       return null;
     }
-    const approval = await auth.verifyApprovalPageToken(rawToken);
-    if (!approval || approval.id !== approvalId) {
+    const owner = await forToken(rawToken);
+    const approval = owner ? await owner.auth.verifyApprovalPageToken(rawToken) : null;
+    if (!owner || !approval || approval.id !== approvalId) {
       return null;
     }
-    return { rawToken, approval };
+    return { rawToken, approval, auth: owner.auth, store: owner.store };
   }
 
   router.get("/:id", async (req, res) => {
@@ -191,7 +195,7 @@ export function createApprovalRouter(options: ApprovalRouterOptions): Router {
       return;
     }
 
-    const result = await auth.submitApprovalDecision({
+    const result = await authed.auth.submitApprovalDecision({
       approvalId: authed.approval.id,
       rawToken: authed.rawToken,
       decision,
@@ -205,7 +209,7 @@ export function createApprovalRouter(options: ApprovalRouterOptions): Router {
 
     if (result.status !== "pending" && onResolved) {
       const updated =
-        (await store.approvals.get(authed.approval.id)) ?? {
+        (await authed.store.approvals.get(authed.approval.id)) ?? {
           ...authed.approval,
           status: result.status,
         };
@@ -242,7 +246,7 @@ export function createApprovalRouter(options: ApprovalRouterOptions): Router {
       return;
     }
 
-    const result = await auth.sendEmailFallbackCode(authed.approval.id);
+    const result = await authed.auth.sendEmailFallbackCode(authed.approval.id);
     if (!result.sent) {
       res.status(400).json({
         sent: false,

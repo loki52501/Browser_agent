@@ -15,7 +15,8 @@ import {
   verifyPasscodeHash,
   verifyTotpCode,
 } from "../src/auth/crypto";
-import { AuthServiceImpl } from "../src/auth/service";
+import { AuthServiceImpl, type AuthServiceOptions } from "../src/auth/service";
+import type { AuditEntry } from "../src/model/accounts";
 import type { ApprovalRecord } from "../src/model/types";
 import { TaskRunner } from "../src/runner/taskRunner";
 import { FakeEngine, FakeLlm, FakeMail, FakeStore } from "./fakes";
@@ -225,6 +226,7 @@ describe("AuthServiceImpl (§9 & §11)", () => {
     maxAttempts?: number;
     fallbackCodeTtlSeconds?: number;
     mail?: FakeMail;
+    audit?: AuthServiceOptions["audit"];
   } = {}) {
     let currentMs = opts.nowMs ?? 1_700_000_000_000;
     const store = new FakeStore();
@@ -237,6 +239,7 @@ describe("AuthServiceImpl (§9 & §11)", () => {
       maxAttempts: opts.maxAttempts ?? 5,
       fallbackCodeTtlSeconds: opts.fallbackCodeTtlSeconds ?? 300,
       now: () => new Date(currentMs),
+      audit: opts.audit,
     });
 
     await auth.setPasscode("739104");
@@ -322,6 +325,32 @@ describe("AuthServiceImpl (§9 & §11)", () => {
     });
     expect(okRes.ok).toBe(true);
     expect(okRes.status).toBe("approved");
+  });
+
+  it("writes each approval decision to the audit log, and still decides when the audit write fails", async () => {
+    const entries: AuditEntry[] = [];
+    const { auth, totpSecret, getNowMs } = await createConfiguredAuth({ audit: async (e) => void entries.push(e) });
+    const step = { action: "click" as const, role: "button", name: "Pay now" };
+    const full = await auth.createApprovalRequest({ taskId: "t", level: "full", step, site: "s", summary: "Pay" });
+    await auth.submitApprovalDecision({ approvalId: full.approval.id, rawToken: full.rawToken, decision: "approve", passcode: "000000" });
+    await auth.submitApprovalDecision({
+      approvalId: full.approval.id,
+      rawToken: full.rawToken,
+      decision: "approve",
+      passcode: "739104",
+      secondFactorCode: generateTotpCode(totpSecret, getNowMs()),
+    });
+    const denied = await auth.createApprovalRequest({ taskId: "t", level: "one_tap", step, site: "s", summary: "Pay" });
+    await auth.submitApprovalDecision({ approvalId: denied.approval.id, rawToken: denied.rawToken, decision: "deny" });
+    expect(entries.map((e) => [e.action, e.outcome, e.target])).toEqual([
+      ["approval.approve", "fail", full.approval.id],
+      ["approval.approve", "ok", full.approval.id],
+      ["approval.deny", "ok", denied.approval.id],
+    ]);
+
+    const broken = await createConfiguredAuth({ audit: async () => Promise.reject(new Error("db down")) });
+    const req = await broken.auth.createApprovalRequest({ taskId: "t", level: "one_tap", step, site: "s", summary: "Pay" });
+    expect((await broken.auth.submitApprovalDecision({ approvalId: req.approval.id, rawToken: req.rawToken, decision: "approve" })).ok).toBe(true);
   });
 
   it("allows one_tap approval without passcode or TOTP", async () => {
@@ -614,7 +643,7 @@ describe("createApprovalRouter (§9)", () => {
     await auth.setPasscode("739104");
     const totp = await auth.setupTotp("owner@example.com", "AgentBrowser");
     const onResolved = vi.fn();
-    const router = createApprovalRouter({ auth, store, onResolved });
+    const router = createApprovalRouter({ forToken: async () => ({ auth, store }), onResolved });
     return {
       store,
       auth,

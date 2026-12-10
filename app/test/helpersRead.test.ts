@@ -1,3 +1,4 @@
+import { DeterministicGate } from "../src/runner/gate";
 import { describe, expect, it } from "vitest";
 import type { Engine } from "../src/adapters/engine/Engine";
 import type { LlmCallResponse } from "../src/adapters/llm/Llm";
@@ -32,7 +33,7 @@ describe("a helper that only reads", () => {
     const web = new FakeWebTools({ pages: { [PAGE]: { title: "Showtimes", text: TEXT } } });
     const helpers = new ParallelHelperRunner({
       llm,
-      gate: {} as Gate,
+      gate: new DeterministicGate({}),
       webTools: web,
       screenshotDir: "/tmp",
       memory: { ...guard, admitTab: (c) => (admits++, guard.admitTab(c)) },
@@ -60,7 +61,7 @@ describe("a helper that only reads", () => {
     let engines = 0;
     const helpers = new ParallelHelperRunner({
       llm,
-      gate: {} as Gate,
+      gate: new DeterministicGate({}),
       webTools: new FakeWebTools(),
       screenshotDir: "/tmp",
       memory: createMemoryGuard({ floorMb: 400, tabMb: 250, waitMs: 0, freeMb: () => 500 }),

@@ -47,6 +47,13 @@ describe("AgentBrowserEngine with cdp", () => {
     expect(calls.some((c) => c.includes("keep"))).toBe(false);
   });
 
+  it("headless launches its own browser without a window", async () => {
+    const { calls, exec } = recorder();
+    const engine = new AgentBrowserEngine({ allowedOrigin: "*", chromePath: "", profileDir: "/tmp/p", session: "s", headless: true, exec });
+    await engine.open("https://example.com/");
+    expect(calls[0]).toEqual(["--session", "s", "--profile", "/tmp/p", "open", "about:blank"]);
+  });
+
   it("opens a new tab and retries when its pinned tab was closed (tab_gone)", async () => {
     const calls: string[] = [];
     let gone = true;

@@ -1,3 +1,4 @@
+import type { UserId } from "../../src/model/accounts";
 import { randomUUID } from "node:crypto";
 import type {
   AppendLlmCallInput,
@@ -13,6 +14,9 @@ import type {
   EnqueueOutboxInput,
   InsertMessageInput,
   KnowledgeProposer,
+  SaveProviderInput,
+  StoredModelSettings,
+  StoredProvider,
   KnowledgeStatsDelta,
   SkillStatsDelta,
   Store,
@@ -28,6 +32,7 @@ import type {
   ApprovalStatus,
   AuthSecretRecord,
   CallRecord,
+  CallUsage,
   Channel,
   Checkpoint,
   ConversationRecord,
@@ -51,9 +56,21 @@ import type {
   TerminalTaskStatus,
   ToolCallRecord,
 } from "../../src/model/types";
+import type { MetricPoint, SpanPayload, SpanRecord, TraceSummary } from "../../src/model/telemetry";
+import { decodeCursor, pageOf } from "../../src/model/store/pgTelemetry";
+import type { AgentLimits, ProviderId, RoleAssignment } from "../../src/model/providers";
 
-/** Serializable snapshot of all 18 tables held by `FakeStore`. */
+/** The four telemetry tables (migration 006). */
+export interface FakeTelemetryState {
+  spans: SpanRecord[];
+  payloads: Array<SpanPayload & { createdAt: number }>;
+  summaries: TraceSummary[];
+  metrics: MetricPoint[];
+}
+
+/** Serializable snapshot of all 18 tables (and the telemetry tables) held by `FakeStore`. */
 export interface FakeStoreState {
+  telemetry: FakeTelemetryState;
   conversations: ConversationRecord[];
   messages: MessageRecord[];
   tasks: TaskRecord[];
@@ -72,6 +89,8 @@ export interface FakeStoreState {
   retrievalLogs: RetrievalLogRecord[];
   authSecrets: AuthSecretRecord | null;
   settings: AppSettings;
+  modelProviders: StoredProvider[];
+  modelSettings: { roles: RoleAssignment[]; limits: Partial<AgentLimits> | null; timeZone: string | null; updatedAt: string };
 }
 
 const ACTIVE_TASK_STATUSES: ReadonlySet<TaskStatus> = new Set([
@@ -150,6 +169,7 @@ function createDefaultSettings(now = new Date().toISOString()): AppSettings {
 
 function createDefaultState(): FakeStoreState {
   return {
+    telemetry: { spans: [], payloads: [], summaries: [], metrics: [] },
     conversations: [],
     messages: [],
     tasks: [],
@@ -168,6 +188,8 @@ function createDefaultState(): FakeStoreState {
     retrievalLogs: [],
     authSecrets: null,
     settings: createDefaultSettings(),
+    modelProviders: [],
+    modelSettings: { roles: [], limits: null, timeZone: null, updatedAt: new Date().toISOString() },
   };
 }
 
@@ -212,6 +234,9 @@ function applyKnowledgeSnapshot(
   entry.updatedAt = now;
 }
 
+/** The one user whose harness a FakeStore holds. */
+export const FAKE_USER_ID = "00000000-0000-4000-8000-000000000001" as UserId;
+
 /**
  * In-memory `Store` implementation with transactional snapshot rollback,
  * idempotent message insertion, single-use approvals, and restart cloning.
@@ -239,11 +264,13 @@ export class FakeStore implements Store {
   }
 
   async transaction<T>(fn: (tx: Store) => Promise<T>): Promise<T> {
-    const snapshot = structuredClone(this.state);
+    // Telemetry is written outside task transactions (as in Postgres): a rollback keeps it.
+    const { telemetry: _telemetry, ...tables } = this.state;
+    const snapshot = structuredClone(tables);
     try {
       return await fn(this);
     } catch (err) {
-      this.state = snapshot;
+      this.state = { ...snapshot, telemetry: this.state.telemetry };
       throw err;
     }
   }
@@ -364,6 +391,7 @@ export class FakeStore implements Store {
       const now = new Date().toISOString();
       const task: TaskRecord = {
         id: input.id ?? randomUUID(),
+        userId: FAKE_USER_ID,
         conversationId: input.conversationId,
         channel: input.channel,
         mode: input.mode,
@@ -779,6 +807,10 @@ export class FakeStore implements Store {
         endedAt: null,
         endedReason: null,
         transcript: null,
+        voiceProvider: null,
+        activeSeconds: null,
+        standbySeconds: null,
+        costUsd: null,
         createdAt: now,
         updatedAt: now,
       };
@@ -815,6 +847,17 @@ export class FakeStore implements Store {
       record.updatedAt = new Date().toISOString();
       return structuredClone(record);
     },
+
+    recordUsage: async (vapiCallId: string, usage: CallUsage): Promise<CallRecord | null> => {
+      const record = this.state.calls.find((c) => c.vapiCallId === vapiCallId);
+      if (!record) return null;
+      record.voiceProvider = usage.provider;
+      record.activeSeconds = usage.activeSeconds;
+      record.standbySeconds = usage.standbySeconds;
+      record.costUsd = usage.costUsd;
+      record.updatedAt = new Date().toISOString();
+      return structuredClone(record);
+    },
   };
 
   outbox: Store["outbox"] = {
@@ -822,6 +865,7 @@ export class FakeStore implements Store {
       const now = new Date().toISOString();
       const record: OutboxRecord = {
         id: input.id ?? randomUUID(),
+        userId: FAKE_USER_ID,
         taskId: input.taskId ?? null,
         conversationId: input.conversationId ?? null,
         channel: input.channel,
@@ -1431,6 +1475,139 @@ export class FakeStore implements Store {
     },
   };
 
+  telemetry: Store["telemetry"] = {
+    write: async (input) => {
+      const t = this.state.telemetry;
+      for (const span of input.spans) {
+        if (!t.spans.some((s) => s.spanId === span.spanId)) t.spans.push(structuredClone(span));
+      }
+      for (const p of input.payloads) {
+        const createdAt = p.createdAt ?? Date.now();
+        const existing = t.payloads.find((x) => x.spanId === p.spanId);
+        if (existing) existing.createdAt = Math.max(existing.createdAt, createdAt);
+        else t.payloads.push({ ...structuredClone(p), createdAt });
+      }
+      for (const m of input.metrics) {
+        const existing = t.metrics.find((x) => x.name === m.name && x.minute === m.minute);
+        if (existing) {
+          existing.value += m.value;
+          existing.count += m.count;
+        } else {
+          t.metrics.push({ ...m });
+        }
+      }
+    },
+    listSpans: async (traceId) =>
+      this.state.telemetry.spans
+        .filter((s) => s.traceId === traceId)
+        .sort((a, b) => a.startedAt - b.startedAt || a.spanId.localeCompare(b.spanId))
+        .map((s) => structuredClone(s)),
+    querySpans: async (q) =>
+      this.state.telemetry.spans
+        .filter((s) => s.startedAt >= q.from && s.startedAt < q.to)
+        .filter((s) => !q.kinds || q.kinds.length === 0 || q.kinds.includes(s.kind))
+        .sort((a, b) => a.startedAt - b.startedAt || a.spanId.localeCompare(b.spanId))
+        .slice(0, q.limit)
+        .map((s) => structuredClone(s)),
+    stats: async ({ from, to }) => {
+      const s = this.state;
+      const sized = (table: string, rows: unknown[]) => ({ table, rows: rows.length, bytes: JSON.stringify(rows).length });
+      const tables = [
+        sized("approvals", s.approvals),
+        sized("auth_secrets", s.authSecrets ? [s.authSecrets] : []),
+        sized("calls", s.calls),
+        sized("conversations", s.conversations),
+        sized("episodes", s.episodes),
+        sized("handoffs", s.handoffs),
+        sized("knowledge_entries", s.knowledge),
+        sized("knowledge_history", s.knowledgeHistory),
+        sized("llm_calls", s.llmCalls),
+        sized("messages", s.messages),
+        sized("monitor_metrics", s.telemetry.metrics),
+        sized("outbox", s.outbox),
+        sized("persona_facts", s.personaFacts),
+        sized("persona_preferences", s.personaPreferences),
+        sized("retrieval_logs", s.retrievalLogs),
+        sized("settings", [s.settings]),
+        sized("skills", s.skills),
+        sized("tasks", s.tasks),
+        sized("tool_calls", s.toolCalls),
+        sized("trace_payloads", s.telemetry.payloads),
+        sized("trace_spans", s.telemetry.spans),
+        sized("trace_summaries", s.telemetry.summaries),
+      ];
+      const telemetryBytes = tables.filter((t) => t.table.startsWith("trace_") || t.table === "monitor_metrics").reduce((n, t) => n + t.bytes, 0);
+      return {
+        tables,
+        outboxPending: s.outbox.filter((o) => o.status === "pending").length,
+        retrievals: s.retrievalLogs
+          .filter((r) => Date.parse(r.createdAt) >= from && Date.parse(r.createdAt) < to)
+          .map((r) => ({ totalTokens: r.totalTokens, packed: r.packedItemIds.length })),
+        telemetry: {
+          spans: s.telemetry.spans.length,
+          payloads: s.telemetry.payloads.length,
+          bytes: telemetryBytes,
+          oldestSpan: s.telemetry.spans.length ? Math.min(...s.telemetry.spans.map((x) => x.startedAt)) : null,
+        },
+      };
+    },
+    getSpan: async (spanId) => {
+      const span = this.state.telemetry.spans.find((s) => s.spanId === spanId);
+      return span ? structuredClone(span) : null;
+    },
+    getPayload: async (id) => {
+      const p = this.state.telemetry.payloads.find((x) => x.spanId === id);
+      if (!p) return null;
+      const { createdAt: _createdAt, ...payload } = structuredClone(p);
+      return payload;
+    },
+    upsertSummary: async (summary) => {
+      const t = this.state.telemetry;
+      t.summaries = [...t.summaries.filter((s) => s.traceId !== summary.traceId), structuredClone(summary)];
+    },
+    getSummary: async (traceId) => {
+      const s = this.state.telemetry.summaries.find((x) => x.traceId === traceId);
+      return s ? structuredClone(s) : null;
+    },
+    listSummaries: async (q) => {
+      const cursor = decodeCursor(q.cursor);
+      const words = q.q?.toLowerCase();
+      const rows = this.state.telemetry.summaries
+        .filter((s) => s.startedAt >= q.from && s.startedAt < q.to)
+        .filter((s) => !q.status || s.status === q.status)
+        .filter((s) => !q.channel || s.channel === q.channel)
+        .filter((s) => !q.codeVersion || s.codeVersion === q.codeVersion)
+        .filter((s) => !q.settingsHash || s.settingsHash === q.settingsHash)
+        .filter((s) => !words || s.goal.toLowerCase().includes(words))
+        .sort((a, b) => b.startedAt - a.startedAt || (b.traceId < a.traceId ? -1 : b.traceId > a.traceId ? 1 : 0))
+        .filter((s) => !cursor || s.startedAt < cursor.startedAt || (s.startedAt === cursor.startedAt && s.traceId < cursor.traceId))
+        .slice(0, q.limit + 1)
+        .map((s) => structuredClone(s));
+      return pageOf(rows, q.limit);
+    },
+    listMetrics: async ({ from, to }) =>
+      this.state.telemetry.metrics
+        .filter((m) => m.minute >= from && m.minute < to)
+        .sort((a, b) => a.minute - b.minute || a.name.localeCompare(b.name))
+        .map((m) => ({ ...m })),
+    taskWaits: async (taskId) => ({
+      approvals: this.state.approvals.filter((a) => a.taskId === taskId).map((a) => structuredClone(a)),
+      handoffs: this.state.handoffs.filter((h) => h.taskId === taskId).map((h) => structuredClone(h)),
+    }),
+    deleteBefore: async (cut) => {
+      const t = this.state.telemetry;
+      const before = { spans: t.spans.length, payloads: t.payloads.length, metrics: t.metrics.length };
+      t.spans = t.spans.filter((s) => s.startedAt >= cut.spans.getTime());
+      t.payloads = t.payloads.filter((p) => p.createdAt >= cut.payloads.getTime());
+      t.metrics = t.metrics.filter((m) => m.minute >= cut.metrics.getTime());
+      return {
+        spans: before.spans - t.spans.length,
+        payloads: before.payloads - t.payloads.length,
+        metrics: before.metrics - t.metrics.length,
+      };
+    },
+  };
+
   settings: Store["settings"] = {
     get: async (): Promise<AppSettings> => {
       return structuredClone(this.state.settings);
@@ -1480,10 +1657,59 @@ export class FakeStore implements Store {
     },
   };
 
+  modelSettings: Store["modelSettings"] = {
+    load: async (): Promise<StoredModelSettings> => {
+      const { roles, limits, timeZone, updatedAt } = this.state.modelSettings;
+      const times = [updatedAt, ...this.state.modelProviders.map((p) => p.updatedAt)];
+      return structuredClone({
+        providers: [...this.state.modelProviders].sort((a, b) => Number(b.builtin) - Number(a.builtin)),
+        roles,
+        limits,
+        timeZone,
+        updatedAt: times.reduce((a, b) => (Date.parse(b) > Date.parse(a) ? b : a)),
+      });
+    },
+
+    saveProvider: async (input: SaveProviderInput): Promise<StoredProvider> => {
+      const now = new Date().toISOString();
+      const existing = this.state.modelProviders.findIndex((p) => p.id === input.id);
+      const row: StoredProvider = {
+        ...structuredClone(input),
+        createdAt: existing >= 0 ? this.state.modelProviders[existing].createdAt : now,
+        updatedAt: now,
+      };
+      if (existing >= 0) this.state.modelProviders[existing] = row;
+      else this.state.modelProviders.push(row);
+      return structuredClone(row);
+    },
+
+    deleteProvider: async (id: ProviderId): Promise<boolean> => {
+      const before = this.state.modelProviders.length;
+      this.state.modelProviders = this.state.modelProviders.filter((p) => p.id !== id);
+      if (this.state.modelProviders.length === before) return false;
+      this.state.modelSettings.updatedAt = new Date().toISOString();
+      return true;
+    },
+
+    saveRoles: async (roles: RoleAssignment[]): Promise<void> => {
+      this.state.modelSettings.roles = structuredClone(roles);
+      this.state.modelSettings.updatedAt = new Date().toISOString();
+    },
+
+    saveLimits: async (limits: AgentLimits): Promise<void> => {
+      this.state.modelSettings.limits = structuredClone(limits);
+      this.state.modelSettings.updatedAt = new Date().toISOString();
+    },
+
+    saveTimeZone: async (timeZone: string): Promise<void> => {
+      this.state.modelSettings.timeZone = timeZone;
+      this.state.modelSettings.updatedAt = new Date().toISOString();
+    },
+  };
+
   private ensureAuthSecrets(): AuthSecretRecord {
     if (!this.state.authSecrets) {
       this.state.authSecrets = {
-        id: 1,
         passcodeHash: null,
         totpEncryptedSecret: null,
         fallbackCodeHash: null,

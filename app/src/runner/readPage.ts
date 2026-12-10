@@ -1,3 +1,4 @@
+import { internalHostReason } from "./internalHost";
 /**
  * read_page: reading pages through Parallel Extract instead of a browser tab. URL checks,
  * the Extract request, the read-or-needs-browser verdict and the result text. No SDK, no
@@ -60,39 +61,12 @@ export function checkReadUrl(raw: string, ownHosts: readonly string[]): UrlVerdi
   if (hadCredentials) return refuse("the URL carries a user name or password");
   if (carriesToken) return refuse("the URL carries a token");
   const host = u.hostname.toLowerCase().replace(/\.$/, "");
-  if (host === "localhost" || host.endsWith(".localhost") || host === "localhost.localdomain") return refuse("localhost is not readable");
-  if (host.endsWith(".local") || host.endsWith(".internal")) return refuse("a local network name is not readable");
-  const ipReason = privateIpReason(host);
-  if (ipReason) return refuse(ipReason);
-  if (!host.includes(".") && !host.startsWith("[")) return refuse("not a public host name");
+  const internal = internalHostReason(u);
+  if (internal) return refuse(internal.replace("reachable", "readable"));
   if (isOwnHost(host, u, ownHosts) || /^\/(?:approve|portal)(?:\/|$)/i.test(u.pathname)) {
     return refuse("this is the app's own page");
   }
   return { ok: true, url };
-}
-
-/** Why an IP literal host is not public, or null when it is not one or is public. */
-function privateIpReason(host: string): string | null {
-  if (host.startsWith("[")) {
-    // IPv6: only global unicast (2000::/3) is public; loopback, link-local, unique-local,
-    // IPv4-mapped and the rest are refused.
-    const first = Number.parseInt(host.slice(1).split(":")[0] || "0", 16);
-    return first >= 0x2000 && first <= 0x3fff ? null : "a private, loopback or link-local address is not readable";
-  }
-  const m = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(host);
-  if (!m) return null;
-  const [a, b] = [Number(m[1]), Number(m[2])];
-  const isPrivate =
-    a === 0 ||
-    a === 10 ||
-    a === 127 ||
-    (a === 100 && b >= 64 && b <= 127) ||
-    (a === 169 && b === 254) ||
-    (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 168) ||
-    (a === 198 && (b === 18 || b === 19)) ||
-    a >= 224;
-  return isPrivate ? "a private, loopback or link-local address is not readable" : null;
 }
 
 /** `host`: lower case, without a trailing dot, so "Example.COM." matches "example.com". */
@@ -210,12 +184,18 @@ export async function readPages(
   extract: (input: ExtractInput) => Promise<ExtractResponse>,
   rawArgs: Record<string, unknown>,
   ownHosts: readonly string[],
+  /** A further reason to refuse a URL the checks allow (it carries the owner's details), or null. */
+  refuse: (url: string) => string | null = () => null,
 ): Promise<ReadOutcome> {
   const args = parseReadArgs(rawArgs);
   if (typeof args === "string") {
     return { text: `Invalid read_page arguments: ${args}.`, json: { error: "invalid_args" }, isError: true, savedArgs: {} };
   }
-  const verdicts = args.urls.map((u) => checkReadUrl(u, ownHosts));
+  const verdicts = args.urls.map((u): UrlVerdict => {
+    const v = checkReadUrl(u, ownHosts);
+    const reason = v.ok ? refuse(u) : null;
+    return reason ? { ok: false, url: v.url, reason } : v;
+  });
   const allowed = [...new Set(verdicts.filter((v) => v.ok).map((v) => v.url))];
   const refused = verdicts.flatMap((v) => (v.ok ? [] : [{ url: v.url, reason: v.reason }]));
   const savedArgs = { ...args, urls: verdicts.map((v) => v.url) };

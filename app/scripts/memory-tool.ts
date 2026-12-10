@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createPgStore } from "../src/model/store/pgStore";
+import { createPgStores, ownerUserId } from "../src/model/store/pgStore";
 import type { Store } from "../src/model/store/Store";
 import type {
   EpisodeRecord,
@@ -388,12 +388,13 @@ async function main(): Promise<void> {
     return;
   }
 
-  const store = createPgStore(databaseUrl);
+  // The owner's memory, on the superuser connection.
+  const stores = createPgStores({ connectionString: databaseUrl, appRole: false });
   try {
-    const code = await runMemoryCli(store, args);
+    const code = await runMemoryCli(stores.forUser(await ownerUserId(stores.allPool)), args);
     process.exitCode = code;
   } finally {
-    await store.close?.();
+    await stores.close();
   }
 }
 

@@ -15,7 +15,7 @@ import { PersonaManager } from "../src/model/memory/persona";
 import { TwoStageRetriever } from "../src/model/memory/retrieval";
 import { DefaultSignatureBuilder } from "../src/model/memory/signature";
 import { SkillManager } from "../src/model/memory/skills";
-import { createPgStore } from "../src/model/store/pgStore";
+import { createPgStores, ownerUserId } from "../src/model/store/pgStore";
 import type { Store } from "../src/model/store/Store";
 import type { PageElement, Snapshot, Step, StepOutcome } from "../src/model/types";
 import { DeterministicGate } from "../src/runner/gate";
@@ -735,7 +735,9 @@ async function runAiSmoke(): Promise<void> {
   const screenshotDir = path.resolve(APP_ROOT, process.env.SCREENSHOT_DIR?.trim() || "screenshots");
   const databaseUrl = process.env.DATABASE_URL?.trim();
 
-  const store: Store = databaseUrl ? createPgStore(databaseUrl) : new FakeStore();
+  // The smoke run is the owner's task, on the superuser connection.
+  const stores = databaseUrl ? createPgStores({ connectionString: databaseUrl, appRole: false }) : null;
+  const store: Store = stores ? stores.forUser(await ownerUserId(stores.allPool)) : new FakeStore();
   const encryptionKey =
     process.env.AUTH_ENCRYPTION_KEY?.trim() || randomBytes(32).toString("hex");
   const auth = new AuthServiceImpl({ store, encryptionKey });
@@ -849,7 +851,7 @@ async function runAiSmoke(): Promise<void> {
     rl.close();
     await engine.stop();
     await shop.close();
-    await store.close?.();
+    await (stores ? stores.close() : store.close?.());
   }
 }
 

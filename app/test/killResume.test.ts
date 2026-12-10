@@ -10,7 +10,7 @@ import { createApprovalRouter } from "../src/auth/approvalPage";
 import { generateTotpCode } from "../src/auth/crypto";
 import { AuthServiceImpl } from "../src/auth/service";
 import { runMigrations } from "../src/model/store/migrator";
-import { PgStore } from "../src/model/store/pgStore";
+import { ownerUserId, PgStore } from "../src/model/store/pgStore";
 import type { Store } from "../src/model/store/Store";
 import type { TaskEvent } from "../src/model/types";
 import { DeterministicGate } from "../src/runner/gate";
@@ -541,7 +541,7 @@ describe("§11 End-to-end kill-and-resume at every waiting point", () => {
       auth: auth2,
     });
 
-    const approvalRouter = createApprovalRouter({ auth: auth2, store: store2 });
+    const approvalRouter = createApprovalRouter({ forToken: async () => ({ auth: auth2, store: store2 }) });
 
     await runner2.resumePending();
 
@@ -716,8 +716,7 @@ describe("§11 End-to-end kill-and-resume at every waiting point", () => {
     });
 
     const portalRouter = createPortalRouter({
-      handoffs: handoffs2,
-      engine: engine2,
+      forToken: async () => ({ handoffs: handoffs2, engine: engine2 }),
       onResolved: async (h) => {
         await runner2.resolveHandoff(h.id, "resumed");
       },
@@ -1032,7 +1031,7 @@ describe.skipIf(!pgAvailable)("6. Real Postgres kill-and-resume (waiting_approva
   });
 
   it("kills runner1 in waiting_approval on PgStore #1, resumes on PgStore #2, approves with Argon2id passcode + TOTP, and marks task done + approval used", async () => {
-    const pgStore1 = new PgStore(pool1);
+    const pgStore1 = new PgStore(pool1, await ownerUserId(pool1));
     const { store: killableStore1, kill: killRunner1 } = createKillableStore(pgStore1);
 
     const shopUrl = "http://127.0.0.1:4100";
@@ -1101,7 +1100,7 @@ describe.skipIf(!pgAvailable)("6. Real Postgres kill-and-resume (waiting_approva
     await pgStore1.close();
 
     // Open brand-new PgStore #2, AuthServiceImpl #2, and TaskRunner #2.
-    const pgStore2 = new PgStore(pool2);
+    const pgStore2 = new PgStore(pool2, await ownerUserId(pool2));
     const auth2 = new AuthServiceImpl({
       store: pgStore2,
       encryptionKey: TEST_ENCRYPTION_KEY,
@@ -1167,7 +1166,7 @@ describe.skipIf(!pgAvailable)("6. Real Postgres kill-and-resume (waiting_approva
       auth: auth2,
     });
 
-    const approvalRouter = createApprovalRouter({ auth: auth2, store: pgStore2 });
+    const approvalRouter = createApprovalRouter({ forToken: async () => ({ auth: auth2, store: pgStore2 }) });
 
     await runner2.resumePending();
 

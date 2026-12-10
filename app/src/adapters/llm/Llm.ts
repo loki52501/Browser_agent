@@ -104,6 +104,8 @@ export type LlmJsonRequest = {
 /** Response from a structured JSON completion. */
 export type LlmJsonResponse<T> = {
   data: T;
+  /** Why the model stopped (end_turn, max_tokens, ...), when the provider says. */
+  stopReason?: string;
   usage: LlmUsage;
   durationMs: number;
   model: string;

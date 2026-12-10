@@ -8,7 +8,9 @@
 import path from "node:path";
 import type { Engine } from "../adapters/engine/Engine";
 import type { LlmAdapter, LlmContentBlock, LlmToolDefinition } from "../adapters/llm/Llm";
+import { DEFAULT_AGENT_LIMITS } from "../model/providers";
 import type { Snapshot, Step } from "../model/types";
+import { NOOP_TELEMETRY, type ActiveSpan, type Telemetry } from "../monitor/Telemetry";
 import { formatSnapshotText } from "./snapshotText";
 
 export interface SeekDeps {
@@ -20,6 +22,10 @@ export interface SeekDeps {
   screenshotDir: string;
   /** Prefix for screenshot file names. */
   shotPrefix: string;
+  /** Each move is a `seek.move` span. */
+  telemetry?: Telemetry;
+  /** Most moves a seek may take (the owner's limit); a seek that names no number takes up to 8. */
+  maxMoves?: number;
 }
 
 export interface SeekInput {
@@ -102,7 +108,9 @@ const SEEK_TOOLS: LlmToolDefinition[] = [
 
 export async function seek(deps: SeekDeps, input: SeekInput): Promise<SeekResult> {
   const started = Date.now();
-  const maxMoves = Math.min(Math.max(input.maxMoves ?? 8, 1), 15);
+  const telemetry = deps.telemetry ?? NOOP_TELEMETRY;
+  const cap = deps.maxMoves ?? DEFAULT_AGENT_LIMITS.seekMaxMoves;
+  const maxMoves = Math.min(Math.max(input.maxMoves ?? Math.min(8, cap), 1), cap);
   const moves: string[] = [];
   let lastShot: string | undefined;
   const done = (status: SeekResult["status"], report: string): SeekResult => ({
@@ -113,7 +121,8 @@ export async function seek(deps: SeekDeps, input: SeekInput): Promise<SeekResult
     ...(lastShot ? { lastScreenshotPath: lastShot } : {}),
   });
 
-  for (let i = 1; i <= maxMoves; i++) {
+  /** One move of the loop: a result ends the seek, null goes on to the next move. */
+  const move = async (i: number, span: ActiveSpan): Promise<SeekResult | null> => {
     let snap: Snapshot;
     const shotPath = path.join(deps.screenshotDir, `${deps.shotPrefix}-seek${i}.png`);
     try {
@@ -135,6 +144,7 @@ export async function seek(deps: SeekDeps, input: SeekInput): Promise<SeekResult
     let use: { name: string; input: Record<string, unknown> } | undefined;
     try {
       const res = await deps.llm.call({
+        purpose: "seek.move",
         model: deps.model,
         systemBlocks: [{ text: SEEK_SYSTEM, cache: true }],
         tools: SEEK_TOOLS,
@@ -148,8 +158,9 @@ export async function seek(deps: SeekDeps, input: SeekInput): Promise<SeekResult
     }
     if (!use) {
       moves.push("no move chosen");
-      continue;
+      return null;
     }
+    span.set({ move: use.name });
     const a = use.input;
     if (use.name === "found") return done("found", String(a.report ?? ""));
     if (use.name === "not_found") return done("not_found", String(a.reason ?? ""));
@@ -172,7 +183,7 @@ export async function seek(deps: SeekDeps, input: SeekInput): Promise<SeekResult
     }
     if (!step) {
       moves.push(`invalid move ${use.name}`);
-      continue;
+      return null;
     }
     const label = describe(step);
     const refusal = await deps.gateCheck(step);
@@ -189,6 +200,17 @@ export async function seek(deps: SeekDeps, input: SeekInput): Promise<SeekResult
     } catch (err) {
       moves.push(`failed ${label}: ${err instanceof Error ? err.message : String(err)}`);
     }
+    return null;
+  };
+
+  for (let i = 1; i <= maxMoves; i++) {
+    const result = await telemetry.span({ kind: "seek.move", name: `move ${i}` }, async (span) => {
+      const r = await move(i, span);
+      span.set({ outcome: r?.status ?? moves[moves.length - 1] ?? null });
+      if (r?.status === "blocked" || r?.status === "error") span.status(r.status, r.report);
+      return r;
+    });
+    if (result) return result;
   }
   return done("not_found", `Did not reach the goal in ${maxMoves} moves.`);
 }
