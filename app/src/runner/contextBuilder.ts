@@ -389,7 +389,9 @@ function assembleMessages(
 ): LlmMessage[] {
   const messages: LlmMessage[] = [];
 
-  // Part 2: Checkpoint rendered as text (plus optional previous task summary) in the first user message.
+  // Part 2: the first user message. What repeats from turn to turn of a task comes first (the
+  // previous task's summary, the retrieved memory) and ends in a cache mark, so every turn after
+  // the first reads it from the prompt cache. The checkpoint changes each turn and follows it.
   const initialUserBlocks: LlmContentBlock[] = [];
   if (input.previousTaskSummary && input.previousTaskSummary.trim().length > 0) {
     initialUserBlocks.push({
@@ -397,6 +399,14 @@ function assembleMessages(
       text: `[Previous task summary]\n${input.previousTaskSummary.trim()}`,
     });
   }
+  if (input.retrievedMemoryText && input.retrievedMemoryText.trim().length > 0) {
+    initialUserBlocks.push({
+      type: "text",
+      text: `[Memory notes (advisory)]\n${input.retrievedMemoryText.trim()}`,
+    });
+  }
+  const lastStable = initialUserBlocks[initialUserBlocks.length - 1];
+  if (lastStable?.type === "text") lastStable.cache = true;
   initialUserBlocks.push({
     type: "text",
     text: renderCheckpointText(input.checkpoint),
@@ -483,7 +493,7 @@ function assembleMessages(
     }
   }
 
-  // Part 4: Pending owner steering messages, the owner's local time and retrieved memory attached to the newest user turn.
+  // Part 4: Pending owner steering messages and the owner's local time, attached to the newest user turn.
   const trailingUserBlocks: LlmContentBlock[] = [];
   for (const msg of input.pendingOwnerMessages ?? []) {
     const trimmed = msg.trim();
@@ -496,12 +506,6 @@ function assembleMessages(
   }
   if (input.now) {
     trailingUserBlocks.push({ type: "text", text: `[Now] ${input.now}, the owner's local time.` });
-  }
-  if (input.retrievedMemoryText && input.retrievedMemoryText.trim().length > 0) {
-    trailingUserBlocks.push({
-      type: "text",
-      text: `[Memory notes (advisory)]\n${input.retrievedMemoryText.trim()}`,
-    });
   }
 
   if (trailingUserBlocks.length > 0) {
@@ -516,9 +520,10 @@ function assembleMessages(
 /**
  * Build the 4-part prompt-cached LLM context according to §7:
  * 1. Cached front part (`systemBlocks` + `RUNNER_TOOLS`), invariant across turns
- * 2. Code-owned `Checkpoint` rendered as text
+ * 2. The task's own cached part (previous task summary, advisory retrieved memory), the same
+ *    from turn to turn unless retrieval changes, then the code-owned `Checkpoint` as text
  * 3. Trimmed conversation (newest `look` full; older `look`s and turns compacted)
- * 4. Advisory retrieved memory attached to the newest user turn
+ * 4. Pending owner messages and the owner's local time on the newest user turn
  */
 export function buildLlmContext(input: BuildContextInput): BuildContextOutput {
   const systemText = (input.systemPrompt ?? DEFAULT_SYSTEM_PROMPT).trim();

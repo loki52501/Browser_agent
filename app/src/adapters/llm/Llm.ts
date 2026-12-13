@@ -25,6 +25,8 @@ export type LlmImageContent = {
 export type LlmTextContent = {
   type: "text";
   text: string;
+  /** Ends a part of the conversation that repeats from call to call, so it is read from the prompt cache. */
+  cache?: boolean;
 };
 
 /** Structured block inside an LLM conversation message. */

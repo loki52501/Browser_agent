@@ -436,6 +436,19 @@ describe("AnthropicLlm", () => {
     });
   });
 
+  it("attaches cache_control to a message text block marked for caching, and to no other", async () => {
+    const { client, requests } = createMockClient(() => makeFakeMessage());
+    const llm = new AnthropicLlm({ apiKey: "test-key", model: "claude-opus-5-5", client });
+    await llm.call({
+      systemBlocks: [],
+      tools: [],
+      messages: [{ role: "user", content: [{ type: "text", text: "notes", cache: true }, { type: "text", text: "checkpoint" }] }],
+    });
+    expect((requests[0] as { messages: unknown }).messages).toEqual([
+      { role: "user", content: [{ type: "text", text: "notes", cache_control: { type: "ephemeral" } }, { type: "text", text: "checkpoint" }] },
+    ]);
+  });
+
   it("sends the same request with or without a purpose tag", async () => {
     const { client, requests } = createMockClient(() => makeFakeMessage());
     const llm = new AnthropicLlm({ apiKey: "test-key", model: "claude-opus-5-5", client });

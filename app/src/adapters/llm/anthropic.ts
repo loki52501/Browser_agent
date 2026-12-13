@@ -54,7 +54,7 @@ function toTextOrImageBlock(
   block: LlmTextContent | LlmImageContent,
 ): Anthropic.TextBlockParam | Anthropic.ImageBlockParam {
   if (block.type === "text") {
-    return { type: "text", text: block.text };
+    return { type: "text", text: block.text, ...(block.cache ? { cache_control: ephemeralCacheControl() } : {}) };
   }
   return {
     type: "image",

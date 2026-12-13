@@ -314,7 +314,7 @@ describe("contextBuilder", () => {
     expect(sysText).not.toContain("Prefer whole bean");
   });
 
-  it("places checkpoint first, advisory memory on the newest user turn, and supports steering & previous task summary", () => {
+  it("places the task's repeating part first with a cache mark, then the checkpoint, and supports steering", () => {
     let cp = createInitialCheckpoint("Book train ticket");
     cp = addCriterion(cp, "Morning train to Boston").checkpoint;
 
@@ -348,8 +348,31 @@ describe("contextBuilder", () => {
     expect(lastMsg.role).toBe("user");
     const lastUserText = extractText(lastMsg);
     expect(lastUserText).toContain("Also check window seat");
-    expect(lastUserText).toContain("[Memory notes (advisory)]");
-    expect(lastUserText).toContain("SiteFact: Refundable fare is column 2.");
+    expect(lastUserText).not.toContain("[Memory notes (advisory)]");
+
+    // Previous summary, then memory (the cache mark), then the checkpoint.
+    const first = out.messages[0].content;
+    expect(first[0]).toMatchObject({ type: "text", text: expect.stringContaining("[Previous task summary]") });
+    expect(first[0]).not.toHaveProperty("cache");
+    expect(first[1]).toEqual({ type: "text", text: "[Memory notes (advisory)]\nSiteFact: Refundable fare is column 2.", cache: true });
+    expect(first[2]).toMatchObject({ type: "text", text: expect.stringContaining("[Checkpoint]") });
+    const marks = out.messages.flatMap((m) => m.content).filter((b) => b.type === "text" && b.cache === true);
+    expect(marks).toHaveLength(1);
+  });
+
+  it("keeps the task's repeating part byte-identical from turn to turn, and marks nothing when there is none", () => {
+    const cp1 = createInitialCheckpoint("Book train ticket");
+    const cp2 = setNextIntention(addCheckedItem(cp1, "07:10 train", "sold out").checkpoint, "Check the 08:05");
+    const shared = { previousTaskSummary: "Previously checked bus schedules.", retrievedMemoryText: "SiteFact: Refundable fare is column 2." };
+    const turn1 = buildLlmContext({ goal: cp1.goal, checkpoint: cp1, turns: [], ...shared, now: "Mon 09:00" });
+    const turn2 = buildLlmContext({ goal: cp2.goal, checkpoint: cp2, turns: [makeLookTurn(1, "https://rail.example/search", 12)], ...shared, now: "Mon 09:01" });
+    expect(JSON.stringify(turn2.messages[0].content.slice(0, 2))).toBe(JSON.stringify(turn1.messages[0].content.slice(0, 2)));
+    expect(turn1.messages[0].content[1]).toMatchObject({ cache: true });
+
+    const onlySummary = buildLlmContext({ goal: cp1.goal, checkpoint: cp1, turns: [], previousTaskSummary: "Earlier bought filters." });
+    expect(onlySummary.messages[0].content[0]).toMatchObject({ cache: true });
+    const bare = buildLlmContext({ goal: cp1.goal, checkpoint: cp1, turns: [] });
+    expect(bare.messages.flatMap((m) => m.content).some((b) => b.type === "text" && b.cache === true)).toBe(false);
   });
 
   it("keeps only the newest look in full (with screenshot only if !hasSensitiveValue) and stubs all older looks", () => {
