@@ -528,79 +528,99 @@ describe("verifyTaskCompletion (§6 two-stage completion verifier)", () => {
     }
   });
 
-  it("ends as unconfirmed when second opinion returns cannot_tell", async () => {
-    const llm = new FakeLlm().queueJsonData<CompletionVerdict>({
-      verdict: "cannot_tell",
-      reason: "The page shows a generic error banner instead of a confirmation.",
-    });
+  describe("a cannot_tell verdict", () => {
+    const doneClaim: FinishClaim = {
+      status: "done",
+      summary: "Submitted request.",
+      evidence: [
+        {
+          criterion: "Price for Grade-A cricket bat is confirmed on the product page",
+          toolCallId: "tc-look-1",
+          quote: "Price: $129.00",
+        },
+      ],
+    };
+    const reason = "Only one evidence quote is cited; the other listed items have no cited evidence.";
 
-    const result = await verifyTaskCompletion({
-      task: makeTask(),
-      claim: {
-        status: "done",
-        summary: "Submitted request.",
-        evidence: [
-          {
-            criterion: "Price for Grade-A cricket bat is confirmed on the product page",
-            toolCallId: "tc-look-1",
-            quote: "Price: $129.00",
-          },
-        ],
-      },
-      toolCalls: [makeToolCall()],
-      approvals: [],
-      llm,
-    });
-
-    expect(result.accepted).toBe(true);
-    if (result.accepted) {
-      expect(result.terminalStatus).toBe("unconfirmed");
-      expect(result.summary).toContain("Submitted request.");
-      expect(result.summary).toContain(
-        "The page shows a generic error banner instead of a confirmation."
-      );
+    async function verifyAfterRejections(finishRejections: number) {
+      const task = makeTask();
+      task.checkpoint.finishRejections = finishRejections;
+      return verifyTaskCompletion({
+        task,
+        claim: doneClaim,
+        toolCalls: [makeToolCall()],
+        approvals: [],
+        llm: new FakeLlm().queueJsonData<CompletionVerdict>({ verdict: "cannot_tell", reason }),
+      });
     }
+
+    it("sends the checker's reason back to the lead while under the rejection cap", async () => {
+      expect(await verifyAfterRejections(1)).toMatchObject({ accepted: false, rejectionReason: reason });
+    });
+
+    it("ends as unconfirmed once the rejection cap is reached", async () => {
+      const result = await verifyAfterRejections(2);
+      expect(result).toMatchObject({ accepted: true, terminalStatus: "unconfirmed" });
+      if (result.accepted) {
+        expect(result.summary).toContain("Submitted request.");
+        expect(result.summary).toContain(reason);
+      }
+    });
   });
 
-  it("supports could_not claims backed by checked items", async () => {
-    const llm = new FakeLlm().queueJsonData<CompletionVerdict>({
-      verdict: "met",
-      reason: "All listed Grade-A bats were verified out of stock.",
+  describe("a could_not claim", () => {
+    function couldNotTask(): TaskRecord {
+      return makeTask({
+        checkpoint: {
+          goal: "Find an in-stock Grade-A cricket bat",
+          criteria: ["Find an in-stock Grade-A cricket bat"],
+          checked: [
+            {
+              item: "Grade-A Short Handle",
+              result: "Out of stock",
+              addedAt: "2026-12-01T10:01:00.000Z",
+            },
+          ],
+          next: "",
+          inflightStep: null,
+          finishRejections: 0,
+        },
+      });
+    }
+
+    function verifyCouldNot(llm: FakeLlm) {
+      return verifyTaskCompletion({
+        task: couldNotTask(),
+        claim: {
+          status: "could_not",
+          summary: "No Grade-A cricket bats are currently in stock.",
+          evidence: [],
+          checkedRefs: ["Grade-A Short Handle"],
+        },
+        toolCalls: [makeToolCall({ resultText: "Grade-A Short Handle: Out of stock" })],
+        approvals: [],
+        llm,
+      });
+    }
+
+    it("ends as could_not when the checker finds the claim accurate", async () => {
+      const llm = new FakeLlm().queueJsonData<CompletionVerdict>({
+        verdict: "met",
+        reason: "All listed Grade-A bats were verified out of stock.",
+      });
+      expect(await verifyCouldNot(llm)).toMatchObject({ accepted: true, terminalStatus: "could_not" });
     });
 
-    const task = makeTask({
-      checkpoint: {
-        goal: "Find an in-stock Grade-A cricket bat",
-        criteria: ["Find an in-stock Grade-A cricket bat"],
-        checked: [
-          {
-            item: "Grade-A Short Handle",
-            result: "Out of stock",
-            addedAt: "2026-12-01T10:01:00.000Z",
-          },
-        ],
-        next: "",
-        inflightStep: null,
-        finishRejections: 0,
-      },
+    it("is sent back to the lead when the checker finds the goal was reachable", async () => {
+      const reason = "The final page view shows a Grade-A bat in stock.";
+      const llm = new FakeLlm().queueJsonData<CompletionVerdict>({ verdict: "not_met", reason });
+      expect(await verifyCouldNot(llm)).toMatchObject({ accepted: false, rejectionReason: reason });
     });
 
-    const result = await verifyTaskCompletion({
-      task,
-      claim: {
-        status: "could_not",
-        summary: "No Grade-A cricket bats are currently in stock.",
-        evidence: [],
-        checkedRefs: ["Grade-A Short Handle"],
-      },
-      toolCalls: [makeToolCall({ resultText: "Grade-A Short Handle: Out of stock" })],
-      approvals: [],
-      llm,
-    });
-
-    expect(result).toMatchObject({
-      accepted: true,
-      terminalStatus: "could_not",
+    it("asks the checker to judge the claimed status, not the criteria alone", async () => {
+      const llm = new FakeLlm().queueJsonData<CompletionVerdict>({ verdict: "met", reason: "ok" });
+      await verifyCouldNot(llm);
+      expect(llm.jsonRequests[0].system).toMatch(/verdict judges the claimed status/i);
     });
   });
 
