@@ -14,6 +14,8 @@ import { BUILTIN_PROVIDER_ID, type RoleAssignment } from "../model/providers";
 import type { UserId } from "../model/accounts";
 import type { Store } from "../model/store/Store";
 import { NO_CHANNEL_TAP, type ChannelTap } from "../model/types";
+import { storeResolver } from "./export/refs";
+import { TraceRootExporter, tracerootConfig } from "./export/traceroot";
 import { createMonitorRouter } from "./http/router";
 import { LiveHub } from "./liveHub";
 import { MetricBuffer } from "./metrics";
@@ -112,6 +114,8 @@ export interface Monitor {
   readonly config: MonitorConfig;
   readonly telemetry: Telemetry;
   readonly channelTap: ChannelTap;
+  /** Where spans also go, when TRACEROOT_API_KEY is set: the TraceRoot host. Null: nowhere else. */
+  readonly traceroot: string | null;
   llm(inner: LlmAdapter): LlmAdapter;
   engine<E extends Engine>(inner: E): E;
   /** Times a user's store the way the main store is timed (in place). */
@@ -133,6 +137,7 @@ export function createMonitor(opts: MonitorOptions): Monitor {
       config,
       telemetry: NOOP_TELEMETRY,
       channelTap: NO_CHANNEL_TAP,
+      traceroot: null,
       llm: (inner) => inner,
       engine: (inner) => inner,
       store: (inner) => inner,
@@ -153,11 +158,16 @@ export function createMonitor(opts: MonitorOptions): Monitor {
   const startedAt = Date.now();
   metrics.add("monitor.started", 1, 1);
   const recorder = new Recorder({ write: (batch) => store.telemetry.write(batch), metrics });
+  const tracerootCfg = tracerootConfig(opts.env);
+  const traceroot = tracerootCfg ? new TraceRootExporter({ config: tracerootCfg, metrics, resolve: storeResolver(store), payloads: config.payloads }) : null;
   const summarizer = new Summarizer({
     store,
     flush: () => recorder.flush(),
     onError: () => metrics.add("monitor.summary_errors", 1, 1),
-    onSummary: (summary) => hub.traceSummarized(summary),
+    onSummary: (summary) => {
+      hub.traceSummarized(summary);
+      traceroot?.summarized(summary);
+    },
   });
   const tracer = new Tracer({
     metrics,
@@ -176,8 +186,12 @@ export function createMonitor(opts: MonitorOptions): Monitor {
       recorder.push({ span, payload });
       summarizer.spanRecorded(span);
       hub.spanEnded(span);
+      traceroot?.push(span, payload);
     },
-    onStart: (span) => hub.spanStarted(span),
+    onStart: (span) => {
+      hub.spanStarted(span);
+      traceroot?.started(span);
+    },
     onRootEnd: (traceId) => summarizer.rootEnded(traceId),
   });
   instrumentStore(store, tracer);
@@ -185,6 +199,7 @@ export function createMonitor(opts: MonitorOptions): Monitor {
     // The same reading the memory guard makes before it admits a helper's tab.
     { name: "memory.free_mb", read: () => Math.floor(os.freemem() / 2 ** 20) },
     { name: "monitor.queue", read: () => recorder.queued },
+    ...(traceroot ? [{ name: "traceroot.queue", read: () => traceroot.queued }] : []),
     ...(opts.gauges ?? []),
   ]);
   const stopRetention = startRetention(store, config.days, metrics);
@@ -193,12 +208,14 @@ export function createMonitor(opts: MonitorOptions): Monitor {
     await recorder.flush();
     await summarizer.flush();
     await recorder.flush();
+    await traceroot?.flush();
   };
   return {
     mode: "on",
     config,
     telemetry: tracer,
     channelTap: channelTap(tracer),
+    traceroot: tracerootCfg?.hostUrl ?? null,
     llm: (inner) => new TracedLlm(inner, tracer),
     engine: (inner) => traceEngine(inner, tracer),
     store: (inner) => instrumentStore(inner, tracer),
@@ -221,6 +238,7 @@ export function createMonitor(opts: MonitorOptions): Monitor {
       stopRetention();
       await Promise.race([flush(), new Promise((r) => setTimeout(r, 2_000).unref?.())]);
       await recorder.stop();
+      await traceroot?.stop();
     },
   };
 }

@@ -23,6 +23,7 @@
     "seed:monitor": "tsx scripts/seed-monitor.ts",
     "monitor:live": "tsx scripts/monitor-live.ts",
     "console:live": "tsx scripts/console-live.ts",
+    "traceroot:backfill": "tsx scripts/traceroot-backfill.ts",
     "monitor:overhead": "node --expose-gc --import tsx scripts/monitor-overhead.ts",
     "staging": "tsx scripts/staging.ts start",
     "staging:stop": "tsx scripts/staging.ts stop",
@@ -38,6 +39,7 @@
   "dependencies": {
     "@anthropic-ai/sdk": "^1.15.0",
     "@node-rs/argon2": "^2.0.2",
+    "@opentelemetry/exporter-trace-otlp-proto": "^0.302.0",
     "express": "^5.3.0",
     "nodemailer": "^7.0.10",
     "pg": "^8.16.3",

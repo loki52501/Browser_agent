@@ -317,10 +317,41 @@ SELECT id, name, kind, base_url, key_hint, enabled FROM model_providers;
 | `npm run monitor:report -- <task id or last>` | Prints one trace as a tree with its totals, then checks the totals against the task's `llm_calls` and `tool_calls` rows. It only reads the database (`DATABASE_URL` from `app/.env`). |
 | `npm run monitor:live -- --smoke` | Seeds a throwaway Postgres schema, serves CATScan on the app's real routers, runs `web/scripts/smoke.mjs --live` against it, and drops the schema. Needs the web build and `TEST_DATABASE_URL` (or `DATABASE_URL`) set in the shell. This script does not read `app/.env`. Without `--smoke` it serves the site on port 5191 (`PORT`) until Ctrl-C. |
 | `npm run console:live -- --smoke` | Runs a real task runner on the fakes (scripted model, fake browser, in-memory store, no database), serves the console, and runs `web/scripts/console-smoke.mjs`. The test answers the task's question, taps its approval and opens the run in CATScan. Needs the web build. Without `--smoke` it serves on port 5192 (`PORT`) until Ctrl-C. |
+| `npm run traceroot:backfill -- <task id, last or all>` | Sends stored traces to TraceRoot. See "Sending traces to TraceRoot". |
 | `npm run monitor:overhead` | Measures what monitoring costs a task. See the next section. |
 | `npm run harness:overhead -- --before-dir <dir>` | Measures what per-user scoping (the RLS role, a user filter on every query) costs the owner's task in Postgres. `<dir>` is a copy of `app/` from before P3 with this script copied in. Needs `TEST_DATABASE_URL`. |
 
 Both smoke tests start a headless Chromium of their own (`CHROME_PATH`, else `/usr/bin/chromium`). They do not use the shared browser on `BROWSER_CDP`.
+
+### Sending traces to TraceRoot
+
+With `TRACEROOT_API_KEY` in `app/.env`, every span CATScan records is also sent to [TraceRoot](https://traceroot.ai) as an OpenTelemetry span. The app then logs `TraceRoot export: on (https://app.traceroot.ai)` at start. Postgres stays the record `/monitor` reads; TraceRoot is a copy.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `TRACEROOT_API_KEY` | none | The project key. Without it nothing is sent. |
+| `TRACEROOT_ENABLED` | `true` | `false` stops the export and keeps the key. |
+| `TRACEROOT_HOST_URL` | `https://app.traceroot.ai` | The API origin, for a self-hosted TraceRoot. |
+| `TRACEROOT_ENVIRONMENT` | none | A label on every span, for example `live`. |
+| `TRACEROOT_GIT_REPO` | none | The GitHub `owner/name`. With it, each trace carries the repository and the commit it ran at, which TraceRoot's root-cause analysis uses. |
+
+What is sent:
+
+- **One trace per task**, named by the task's goal. Its id is the task id without the dashes, so a trace there is the task here. The root span carries the goal as input, the task's final summary as output, and the trace's totals as metadata (status, channel, wall and work time, time per layer, turns, model and tool calls, tool errors, helpers, scripts, gate blocks, approvals, hand-offs, cost). It is tagged `status:<status>` and `channel:<channel>`. The root waits up to 15 seconds for the totals, so it arrives last.
+- **Model calls** (`llm <purpose>`): the system prompt, the messages, the names of the tools offered, the reply, the model, the four token counts and the cost.
+- **Tool calls, scripts, helpers, gate checks and web searches**, each as a tool span under the turn that made it, with its arguments and result. For a span that points at an app row, the row is read when the span is sent, as `/monitor` reads it: a tool call's arguments and result text, the message that went out, the approval or hand-off that was asked for and how it ended.
+- **Browser commands** (`browser.<command>`): what was asked (the steps of an `act`, an address without its query, a click's point, a key) and what came of it (each step's outcome and wait, the number of elements in a snapshot, the loading signs). Text typed into a page is sent as a length, never as the text.
+- **Status**: a span that ended `error`, `timeout` or `stalled` is an error there. Every span carries its CATScan status, agent, phase and site.
+
+Prompts and replies follow `MONITOR_PAYLOADS`, and are scrubbed the same way as the stored ones (pictures become references; link tokens and API keys are removed). Each side is cut at 128 KB. With `MONITOR=off` nothing is sent. Staging (`ENV_FILE`) does not read `app/.env`, so it sends nothing unless its own file has a key.
+
+Spans go out every 5 seconds, or sooner once 100 are waiting. A batch TraceRoot does not accept is dropped: the first failure is logged, and `monitor_metrics` counts `traceroot.exported_spans`, `traceroot.export_errors` and `traceroot.dropped_spans`.
+
+Per-minute counters (`monitor_metrics`: store time per method, free memory, queue lengths, browser commands under 25 ms) are not spans and stay in Postgres.
+
+To send traces stored before the key was set, run `npm run traceroot:backfill -- <task id | last | all> [--days 14]`. It reads the database and writes nothing to it. Prompts and replies go with a trace while they are still kept (`MONITOR_PAYLOAD_DAYS`). Send a trace once: TraceRoot stores what it is sent, and each trace can use a detector run.
+
+Detectors and signals are set up in TraceRoot, not here. A detector reads each finished trace with a model and answers yes or no for one problem (a failed task, a hallucination, a logic error); TraceRoot groups the findings into signals. A project key can read them (`GET /api/v1/public/signals`) but only a signed-in user can create a detector.
 
 ### What monitoring costs
 
