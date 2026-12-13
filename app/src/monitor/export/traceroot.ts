@@ -143,6 +143,7 @@ function inputOutput(span: SpanRecord, payload: PendingPayload | null, resolved:
 function spanName(span: SpanRecord): string {
   if (span.kind === "task") return span.name.length > 120 ? `${span.name.slice(0, 120)}…` : span.name;
   if (span.kind === "engine") return `browser.${span.name}`;
+  if (span.kind === "web") return `web.${span.name}`;
   if (span.kind === "turn" || span.kind === "seek.move") return span.name;
   return `${span.kind} ${span.name}`;
 }
@@ -176,7 +177,7 @@ export function toOtelSpan(span: SpanRecord, payload: PendingPayload | null, ctx
     "catscan.trace_id": span.traceId,
     "catscan.span_id": span.spanId,
   };
-  if (type === "tool") attributes["tool.name"] = span.kind === "engine" ? `browser.${span.name}` : span.name;
+  if (type === "tool") attributes["tool.name"] = span.kind === "engine" || span.kind === "web" ? name : span.name;
   if (type === "agent") attributes["agent.name"] = span.agent;
   if (span.userId !== null) attributes["user.id"] = String(span.userId);
   if (span.site) attributes["catscan.site"] = span.site;

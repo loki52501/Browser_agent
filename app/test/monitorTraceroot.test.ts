@@ -264,6 +264,28 @@ describe("the browser tap's action data", () => {
     expect(JSON.stringify(describeResult("typeText", { ok: true, readBack: "4111111111111111" }))).toBe('{"ok":true}');
   });
 
+  it("puts a web search's queries and the pages it found on the web span, for code mode's primitives too", async () => {
+    const m = memoryTracer();
+    const web = m.web({
+      search: async () => ({ results: [{ url: "https://bart.example/nbrk", title: "North Berkeley", excerpts: ["12:50 PM"] }] }),
+      extract: async () => ({ extractId: "e", results: [{ url: "https://bart.example/nbrk", title: "North Berkeley", publishDate: null, excerpts: ["12:50 PM"], fullContent: null }], errors: [], warnings: [], usage: [] }),
+      decide: async () => ({ answers: {}, citations: [] }),
+    });
+    await m.tracer.trace({ traceId: TRACE, name: "goal" }, async () => {
+      await web.search({ queries: ["bart north berkeley red line"] });
+      await web.extract({ urls: ["https://bart.example/nbrk"], objective: "weekday times", mode: { kind: "excerpts", maxChars: 2000 } });
+    });
+    const search = m.spans.find((s) => s.kind === "web" && s.name === "search")!;
+    expect(search.attrs.action).toEqual({ queries: ["bart north berkeley red line"] });
+    expect(search.attrs.result).toEqual({ pages: [{ url: "https://bart.example/nbrk", title: "North Berkeley" }] });
+    const read = m.spans.find((s) => s.kind === "web" && s.name === "extract")!;
+    expect(read.attrs.action).toEqual({ urls: ["https://bart.example/nbrk"], objective: "weekday times" });
+    expect(read.attrs.result).toEqual({ pages: [{ url: "https://bart.example/nbrk", title: "North Berkeley", chars: 8 }] });
+    const otel = toOtelSpan(search, null, CTX);
+    expect(otel.name).toBe("web.search");
+    expect(JSON.parse(otel.attributes["input.value"] as string)).toEqual({ queries: ["bart north berkeley red line"] });
+  });
+
   it("puts the action and its result on the engine span", async () => {
     const m = memoryTracer();
     const fake = {
