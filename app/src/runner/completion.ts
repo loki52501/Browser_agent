@@ -26,7 +26,7 @@ function asksForGatedAction(text: string): boolean {
   return GATED_INTENT_PATTERN.test(text.replace(NEGATED_INTENT_PATTERN, " ").replace(SELF_DELIVERY_PATTERN, " "));
 }
 
-const COMPLETION_VERDICT_SCHEMA: Record<string, unknown> = {
+export const COMPLETION_VERDICT_SCHEMA: Record<string, unknown> = {
   type: "object",
   additionalProperties: false,
   properties: {
@@ -41,14 +41,18 @@ const COMPLETION_VERDICT_SCHEMA: Record<string, unknown> = {
   required: ["verdict", "reason"],
 };
 
-const SECOND_OPINION_SYSTEM = [
+export const SECOND_OPINION_SYSTEM = [
   "You are an independent completion verifier for a browser assistant task.",
-  "You receive only the current date and time in the owner's time zone (now), the owner's goal, success criteria, claimed outcome and summary, cited evidence quotes, checked items, and the final observed page view.",
+  "You receive only the current date and time in the owner's time zone (now), the owner's goal, success criteria, claimed status and summary, cited evidence quotes, checked items, and the final observed page view.",
   "Each evidence item names the tool of the call it cites (tool) and the pages that call read (urls).",
-  "Decide whether the success criteria were actually met based strictly on the provided evidence and final page view.",
-  'Return verdict "met" only if the evidence and final page view clearly support the claimed outcome.',
-  'Return verdict "not_met" if the criteria are clearly not satisfied, contradicted by the final page view, or missing key requirements.',
-  'Return verdict "cannot_tell" if the evidence is ambiguous or insufficient to confirm either way.',
+  "Your verdict judges the claimed status, based strictly on the provided evidence, checked items and final page view.",
+  'For a "done" claim, return verdict "met" only if the evidence and final page view clearly show the success criteria were met.',
+  'For a "done" claim, return verdict "not_met" if the criteria are clearly not satisfied, contradicted by the final page view, or missing key requirements.',
+  'For a "done" claim, return verdict "cannot_tell" if the evidence is ambiguous or insufficient to confirm either way.',
+  'A "could_not" claim says the agent could not meet the success criteria, so unmet criteria alone do not make the claim wrong.',
+  'For a "could_not" claim, return verdict "met" if the evidence, checked items or final page view show the agent tried and was stopped, such as by a block, an expired hand-off or approval, a page that would not load, or nothing found after a real search.',
+  'For a "could_not" claim, return verdict "not_met" if the evidence or final page view shows the goal was in fact achieved or reachable, or if the summary names a path the agent did not try.',
+  'For a "could_not" claim, return verdict "cannot_tell" if the evidence does not show what stopped the agent.',
   'Evidence with source "screenshot" is the agent\'s description of a screenshot that code confirmed was taken on that page (seat maps and other drawn content have no text). Treat it as observed unless the page view or other evidence contradicts it.',
   "Evidence citing run_helpers quotes reports from helper agents that browsed other pages in their own browsers; the final page view will not show those pages.",
   "Evidence citing read_page quotes page text read without the browser; the final page view will not show those pages.",
@@ -416,10 +420,7 @@ export async function verifyTaskCompletion(
     };
   }
 
-  if (
-    verdict.verdict === "not_met" &&
-    task.checkpoint.finishRejections < maxRejections
-  ) {
+  if (task.checkpoint.finishRejections < maxRejections) {
     return {
       accepted: false,
       rejectionReason: verdict.reason,

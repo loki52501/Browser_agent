@@ -324,10 +324,11 @@ describe("§11 Completion fixture (checkout $89.00 -> Place order -> payment dec
     expect(finalTask?.summary).toContain("Unconfirmed:");
   });
 
-  it("3. Second-opinion verifier (cannot_tell) immediately downgrades done claim on error page to unconfirmed, never done", async () => {
+  it("3. Second-opinion verifier (cannot_tell) sends done claims on error page back to the lead, then ends unconfirmed, never done", async () => {
     const llm = new FakeLlm();
     const { store, runner } = await setupCheckoutFixture(llm);
     const criterion = "Place order for $89.00";
+    const reason = "Order placement cannot be confirmed due to payment authorization failure.";
 
     llm.queueToolCall("note", { kind: "criteria", text: criterion });
     llm.queueToolCall("look", {});
@@ -336,39 +337,40 @@ describe("§11 Completion fixture (checkout $89.00 -> Place order -> payment dec
     });
     llm.queueToolCall("look", {});
 
-    llm.queueCall((req) => {
-      const checkoutLookId = findToolCallIdAt(req, "look", "first");
-      return {
-        contentBlocks: [],
-        text: "",
-        toolUses: [
-          {
-            id: randomUUID(),
-            name: "finish",
-            input: {
-              status: "done",
-              summary: "Order placed for $89.00.",
-              evidence: [
-                {
-                  criterion,
-                  toolCallId: checkoutLookId,
-                  quote: "Order Total: $89.00",
-                },
-              ],
+    let checkoutLookId = "";
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      llm.queueCall((req) => {
+        if (!checkoutLookId) {
+          checkoutLookId = findToolCallIdAt(req, "look", "first");
+        }
+        return {
+          contentBlocks: [],
+          text: "",
+          toolUses: [
+            {
+              id: randomUUID(),
+              name: "finish",
+              input: {
+                status: "done",
+                summary: "Order placed for $89.00.",
+                evidence: [
+                  {
+                    criterion,
+                    toolCallId: checkoutLookId,
+                    quote: "Order Total: $89.00",
+                  },
+                ],
+              },
             },
-          },
-        ],
-        stopReason: "tool_use",
-        usage: { inputTokens: 85, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0 },
-        durationMs: 2,
-        model: "claude-sonnet-4-5",
-      };
-    });
-
-    llm.queueJsonData({
-      verdict: "cannot_tell",
-      reason: "Order placement cannot be confirmed due to payment authorization failure.",
-    });
+          ],
+          stopReason: "tool_use",
+          usage: { inputTokens: 85, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          durationMs: 2,
+          model: "claude-sonnet-4-5",
+        };
+      });
+      llm.queueJsonData({ verdict: "cannot_tell", reason });
+    }
 
     const started = await runner.submitMessage({
       channel: "telegram",
@@ -377,8 +379,14 @@ describe("§11 Completion fixture (checkout $89.00 -> Place order -> payment dec
     const taskId = (started as { taskId: string }).taskId;
     await runner.waitForIdle();
 
+    const finishCalls = (await store.toolCalls.listByTask(taskId)).filter((c) => c.toolName === "finish");
+    expect(finishCalls.map((c) => c.resultText)).toEqual([
+      `Finish rejected: ${reason}`,
+      `Finish rejected: ${reason}`,
+      expect.stringContaining("Unconfirmed:"),
+    ]);
+
     const finalTask = await store.tasks.get(taskId);
     expect(finalTask?.status).toBe("unconfirmed");
-    expect(finalTask?.status).not.toBe("done");
   });
 });
