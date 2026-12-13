@@ -318,6 +318,7 @@ SELECT id, name, kind, base_url, key_hint, enabled FROM model_providers;
 | `npm run monitor:live -- --smoke` | Seeds a throwaway Postgres schema, serves CATScan on the app's real routers, runs `web/scripts/smoke.mjs --live` against it, and drops the schema. Needs the web build and `TEST_DATABASE_URL` (or `DATABASE_URL`) set in the shell. This script does not read `app/.env`. Without `--smoke` it serves the site on port 5191 (`PORT`) until Ctrl-C. |
 | `npm run console:live -- --smoke` | Runs a real task runner on the fakes (scripted model, fake browser, in-memory store, no database), serves the console, and runs `web/scripts/console-smoke.mjs`. The test answers the task's question, taps its approval and opens the run in CATScan. Needs the web build. Without `--smoke` it serves on port 5192 (`PORT`) until Ctrl-C. |
 | `npm run traceroot:backfill -- <task id, last or all>` | Sends stored traces to TraceRoot. See "Sending traces to TraceRoot". |
+| `npm run traceroot:signals -- [--all]` | Lists TraceRoot's open signals with the findings behind them and the task each is about (goal and how it ended). The work list for improving the agent. It only reads. |
 | `npm run monitor:overhead` | Measures what monitoring costs a task. See the next section. |
 | `npm run harness:overhead -- --before-dir <dir>` | Measures what per-user scoping (the RLS role, a user filter on every query) costs the owner's task in Postgres. `<dir>` is a copy of `app/` from before P3 with this script copied in. Needs `TEST_DATABASE_URL`. |
 
