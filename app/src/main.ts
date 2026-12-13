@@ -411,6 +411,7 @@ async function main(): Promise<void> {
   });
   const tracedLlm = monitor.llm(llm);
   console.log(`CATScan monitoring: ${monitor.mode} (payloads ${monitor.config.payloads})`);
+  if (monitor.traceroot) console.log(`TraceRoot export: on (${monitor.traceroot})`);
   const judge = new RuleJudge();
 
   const signatureBuilder = new DefaultSignatureBuilder({
